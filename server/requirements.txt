@@ -4,7 +4,11 @@
 fastapi>=0.115,<1.0
 uvicorn[standard]>=0.34,<1.0
 sqlalchemy>=2.0.36,<2.1
-aiosqlite>=0.20,<1.0
+# <0.22.1：0.22.1 起 Connection 有 stop()，SQLAlchemy 据此启用 terminate()
+# 优雅关闭：terminate 先 stop() 一次让 worker 线程退出，close() 的 finally
+# 再 stop() 一次——第二个哨兵永远没人消费，future 永久挂起。TestClient 拆除
+# 时 portal 线程 join 卡满 3 分钟（0.3.29 CI 实录）。钉回无 stop() 的版本。
+aiosqlite>=0.20,<0.22.1
 greenlet>=3.1,<4.0
 pydantic>=2.10,<3.0
 pydantic-settings>=2.7,<3.0
