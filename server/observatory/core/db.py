@@ -24,6 +24,7 @@ from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from anyio import CancelScope
 from fastapi import Request
 from sqlalchemy import event, text
 from sqlalchemy.pool import NullPool
@@ -880,13 +881,7 @@ def _on_connect(dbapi_connection: object, _record: object) -> None:
 
 
 async def get_session(request: Request) -> AsyncIterator[AsyncSession]:
-    """FastAPI dependency: one AsyncSession per request.
-
-    会话关闭必须**不受请求取消影响**（0.3.29 CI 实录）：浏览器/TestClient 在
-    响应返回时取消请求任务，取消点若落进 aiosqlite 的 ``connection.close()``，
-    会留下一个永不完成的孤儿任务；NullPool 下 shutdown 的 ``engine.dispose()``
-    等它，portal 线程 join 卡满 3 分钟超时。``shield`` 让关闭在取消后继续跑完。
-    """
+    """FastAPI dependency: one AsyncSession per request."""
 
     database: Database | None = getattr(request.app.state, "db", None)
     if database is None:
@@ -895,7 +890,10 @@ async def get_session(request: Request) -> AsyncIterator[AsyncSession]:
     try:
         yield session
     finally:
-        await asyncio.shield(session.close())
+        # ASGI cancellation must not interrupt SQLite's close or detach it from
+        # the request. Wait for it here so lifespan shutdown can drain the loop.
+        with CancelScope(shield=True):
+            await session.close()
 
 
 __all__ = [

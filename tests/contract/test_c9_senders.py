@@ -48,7 +48,7 @@ def _heartbeat(msg_id: str, agent_version: str) -> dict:
 def test_c9_update_offer_flows_on_welcome_and_heartbeat(tmp_dir: Path) -> None:
     """新包 + auto_update + 版本更低 → welcome.update_offer 与 update_offer 信封。"""
 
-    with running_app(tmp_dir) as client:
+    with running_app(tmp_dir, wait_on_empty_polls=False) as client:
         seed_device(client, uid="OBS-V3-TEST", token="v3-test-token", agent_version="0.3.0")
         # 测试设备的 settings 默认为空 → auto_update 走默认 True
         seed_agent_package(client, version="9.9.9")
@@ -97,7 +97,7 @@ def test_c9_update_offer_flows_on_welcome_and_heartbeat(tmp_dir: Path) -> None:
 def test_c9_no_offer_when_up_to_date_or_auto_update_off(tmp_dir: Path) -> None:
     """已是最新版本 → 无 offer；auto_update=False → 永不 offer（C8 有消费者）。"""
 
-    with running_app(tmp_dir) as client:
+    with running_app(tmp_dir, wait_on_empty_polls=False) as client:
         seed_device(client, uid="OBS-V3-TEST", token="v3-test-token", agent_version="9.9.9")
         seed_agent_package(client, version="9.9.9")
         response = client.post(

@@ -18,11 +18,11 @@ import pytest
 pytestmark = pytest.mark.integration
 
 
-@pytest.fixture(scope="module")
-def client(tmp_path_factory):
+@pytest.fixture
+def client(tmp_dir):
     from tests.helpers import running_app  # noqa: PLC0415
 
-    with running_app(tmp_path_factory.mktemp("agent-skill")) as running:
+    with running_app(tmp_dir) as running:
         yield running
 
 
@@ -32,6 +32,50 @@ def _admin(client) -> dict[str, str]:
     response = client.post("/api/v1/auth/login", json={"password": TEST_ADMIN_PASSWORD})
     assert response.status_code == 200, response.text
     return {"Authorization": f"Bearer {response.json()['data']['token']}"}
+
+
+@pytest.mark.asyncio
+async def test_request_cancellation_waits_for_session_cleanup() -> None:
+    from types import SimpleNamespace
+
+    import anyio
+    from fastapi import Request
+
+    from observatory.core.db import get_session
+
+    close_started = anyio.Event()
+    release_close = anyio.Event()
+    close_finished = anyio.Event()
+    request_finished = anyio.Event()
+
+    async def close() -> None:
+        close_started.set()
+        await release_close.wait()
+        close_finished.set()
+
+    db = SimpleNamespace(sessionmaker=lambda: SimpleNamespace(close=close))
+    request = Request({"type": "http", "app": SimpleNamespace(state=SimpleNamespace(db=db))})
+
+    async def serve(*, task_status=anyio.TASK_STATUS_IGNORED) -> None:
+        with anyio.CancelScope() as scope:
+            session = get_session(request)
+            await anext(session)
+            task_status.started(scope)
+            await session.aclose()
+        request_finished.set()
+
+    with anyio.fail_after(5):
+        async with anyio.create_task_group() as tasks:
+            cancel = await tasks.start(serve)
+            try:
+                await close_started.wait()
+                cancel.cancel()
+                await anyio.wait_all_tasks_blocked()
+                assert not request_finished.is_set(), "请求不能留下仍在关闭的数据库会话"
+            finally:
+                release_close.set()
+    assert close_finished.is_set()
+    assert request_finished.is_set()
 
 
 def test_skill_status_requires_auth(client) -> None:
@@ -58,7 +102,6 @@ def test_skill_status_reflects_api_key_without_leaking(client) -> None:
 
 
 def test_skill_download_requires_auth(client) -> None:
-    client.cookies.clear()  # 模块级 client：前面用例的登录 cookie 不能算认证
     assert client.get("/api/v1/console/agent-skill/download").status_code == 401
 
 

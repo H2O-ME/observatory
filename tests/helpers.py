@@ -12,6 +12,8 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Iterator
 
+from pytest import MonkeyPatch
+
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SERVER_DIR = REPO_ROOT / "server"
 
@@ -30,19 +32,22 @@ def require_server_importable() -> None:
         sys.path.insert(0, str(SERVER_DIR))
 
 
-def prepare_env(tmp_dir: Path) -> None:
-    """把 app 指向临时目录并设置测试凭据；必须在 create_app 之前调用。"""
+def prepare_env(tmp_dir: Path, *, patch: MonkeyPatch | None = None) -> None:
+    """配置测试数据目录；传入 patch 时环境只在夹具内有效。"""
 
     require_server_importable()
-    os.environ.update(
-        {
-            "OBS_DATA_DIR": str(tmp_dir),
-            "OBS_SECRET_KEY": TEST_SECRET_KEY,
-            "OBS_ADMIN_PASSWORD": TEST_ADMIN_PASSWORD,
-            "OBS_CONSOLE_HOST": TEST_CONSOLE_HOST,
-            "OBS_AGENT_HOSTS": TEST_AGENT_HOSTS,
-        }
-    )
+    env = {
+        "OBS_DATA_DIR": str(tmp_dir),
+        "OBS_SECRET_KEY": TEST_SECRET_KEY,
+        "OBS_ADMIN_PASSWORD": TEST_ADMIN_PASSWORD,
+        "OBS_CONSOLE_HOST": TEST_CONSOLE_HOST,
+        "OBS_AGENT_HOSTS": TEST_AGENT_HOSTS,
+    }
+    if patch is None:
+        os.environ.update(env)
+    else:
+        for name, value in env.items():
+            patch.setenv(name, value)
     # settings 是 lru_cache 单例；每个用例换 data_dir 前必须清掉
     from observatory.core.config import reset_settings_cache  # noqa: PLC0415
 
@@ -50,36 +55,29 @@ def prepare_env(tmp_dir: Path) -> None:
 
 
 @contextmanager
-def running_app(tmp_dir: Path) -> Iterator[object]:
-    """在临时目录里起一个真 app（lifespan 已启动：DB 迁移、media worker）。
+def running_app(tmp_dir: Path, *, wait_on_empty_polls: bool = True) -> Iterator[object]:
+    """真实 ASGI lifespan、独立 SQLite 和按作用域恢复的测试配置。"""
 
-    HostSplit 默认 fail-closed，TestClient 默认 Host=testserver 会被 404；
-    这里统一用 loopback（默认允许）作为 Host。
+    require_server_importable()
+    from observatory.core import config  # noqa: PLC0415
 
-    CI flake（0.3.29 实录）：用例里 WebSocket 断开与 DELETE 请求让 TestClient
-    在响应返回时取消请求任务，取消点落进 aiosqlite 的 ``connection.close()``，
-    留下一个永不完成的孤儿任务；app 关闭时 NullPool 的 ``dispose()`` 等它，
-    portal 线程 ``join()`` 卡满 3 分钟超时。这里在**请求全部结束后、loop 仍
-    健康时**先手动 dispose 一次 engine，让连接在正常上下文里关干净；lifespan
-    退出时的 dispose 再跑一次就是空操作。
-    """
+    try:
+        with MonkeyPatch.context() as patch:
+            prepare_env(tmp_dir, patch=patch)
+            from fastapi.testclient import TestClient  # noqa: PLC0415
 
-    prepare_env(tmp_dir)
-    from fastapi.testclient import TestClient  # noqa: PLC0415
+            from observatory.main import create_app  # noqa: PLC0415
 
-    from observatory.main import create_app  # noqa: PLC0415
-
-    app = create_app()
-    with TestClient(app, headers={"host": "localhost"}) as client:
-        try:
-            yield client
-        finally:
-            database = getattr(app.state, "db", None)
-            if database is not None:
-                try:
-                    client.portal.call(database.engine.dispose)  # type: ignore[union-attr]
-                except Exception:  # noqa: BLE001 - 夹具清理不得掩盖用例自身的失败
-                    pass
+            settings = config.get_settings()
+            if not wait_on_empty_polls:
+                # Tests of response contents need no hold. Zero is deliberately test-only.
+                settings = settings.model_copy(update={"poll_hold_s": 0})
+            # HostSplit 默认拒绝 testserver；localhost 是允许的测试 Host。
+            with TestClient(create_app(settings), headers={"host": "localhost"}) as client:
+                yield client
+    finally:
+        # MonkeyPatch 已恢复环境，不能把测试 Settings 留给下一个用例。
+        config.reset_settings_cache()
 
 
 def enroll_device(

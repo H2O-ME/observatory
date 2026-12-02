@@ -187,7 +187,7 @@ def test_last_ack_id_suppresses_downlink_redelivery(tmp_dir: Path) -> None:
         "ts_ms": 1_730_000_000_100,
         "body": {"agent_version": "0.3.0", "boot_id": "boot-1", "state": {"transport": "http"}},
     }
-    with running_app(tmp_dir) as client:
+    with running_app(tmp_dir, wait_on_empty_polls=False) as client:
         seed_device(client, uid="OBS-ACK2", token="ack2-token")
         first = client.post(
             "/api/v1/agent/link",

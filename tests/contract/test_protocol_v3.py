@@ -181,7 +181,7 @@ def test_last_ack_id_suppresses_downlink_redelivery(tmp_dir: Path) -> None:
 
     from tests.helpers import running_app  # noqa: PLC0415
 
-    with running_app(tmp_dir) as client:
+    with running_app(tmp_dir, wait_on_empty_polls=False) as client:
         token = _enrolled_token(client)
         headers = {"X-Device-Token": token}
         hello = {

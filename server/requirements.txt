@@ -2,6 +2,7 @@
 # (python:3.12-slim) and for local development on whatever Python is installed,
 # and those two need different wheel sets. Locking happens at image build time.
 fastapi>=0.115,<1.0
+anyio>=4.0,<5.0
 uvicorn[standard]>=0.34,<1.0
 sqlalchemy>=2.0.36,<2.1
 # <0.22.1：0.22.1 起 Connection 有 stop()，SQLAlchemy 据此启用 terminate()

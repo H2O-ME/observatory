@@ -572,7 +572,7 @@ def test_a10_command_delivery_closure_after_reconnect(tmp_dir: Path) -> None:
 
     from tests.helpers import running_app, seed_device
 
-    with running_app(tmp_dir) as client:
+    with running_app(tmp_dir, wait_on_empty_polls=False) as client:
         device_id = seed_device(client, uid="OBS-A10", token="a10-token")
 
         async def create_pending_command() -> str:
