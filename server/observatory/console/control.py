@@ -67,6 +67,8 @@ class Grant:
     quality: int
     expires_at_ms: int
     actor: str
+    #: 0.3.29 触控板模式：False 时受控端不采集、不上行画面，只注入输入。
+    video: bool = True
     revoked: bool = False
     viewer: Any = None
     send_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
@@ -90,6 +92,7 @@ class ControlSessions:
         quality: int,
         ttl_s: int,
         actor: str,
+        video: bool = True,
     ) -> Grant:
         token = secrets.token_urlsafe(24)
         grant = Grant(
@@ -100,6 +103,7 @@ class ControlSessions:
             quality=quality,
             expires_at_ms=now_ms() + ttl_s * 1000,
             actor=actor,
+            video=video,
         )
         with self._lock:
             self._grants[token] = grant
@@ -287,6 +291,10 @@ async def create_control_grant(
         raise AppError.bad_request("ttl_s 必须是整数") from exc
     if ttl_s < MIN_TTL_S or ttl_s > MAX_TTL_S:
         raise AppError.bad_request(f"ttl_s 必须在 {MIN_TTL_S}..{MAX_TTL_S} 秒之间")
+    # 0.3.29：video=false = 触控板模式，受控端不采集、不上行画面。
+    video = payload.get("video", True)
+    if not isinstance(video, bool):
+        raise AppError.bad_request("video 必须是布尔值")
 
     effective = await store().effective(session, device.settings or {})
     if not effective.get("control_enabled", True):
@@ -296,7 +304,10 @@ async def create_control_grant(
     from .devices import device_state_for
 
     _effective, snapshot = await device_state_for(session, device)
-    if not snapshot.get("capabilities", {}).get("control"):
+    capabilities = snapshot.get("capabilities", {})
+    if not capabilities.get("control" if video else "control_input"):
+        if not video:
+            raise AppError.unsupported("触控板模式需要受控端 0.3.29 或更高版本，且必须有已登录的桌面会话")
         raise AppError.unsupported(str(snapshot.get("reason") or "设备当前不可实时控制"))
     agent_session = get_links(request).get(device.id)
     if agent_session is None:
@@ -313,6 +324,7 @@ async def create_control_grant(
         quality=int(effective.get("control_quality", 55)),
         ttl_s=ttl_s,
         actor="console",
+        video=video,
     )
     # F23: the TTL watchdog is armed at grant time, not at socket time — a
     # token that never reaches the WS used to live in the table forever.
@@ -326,7 +338,13 @@ async def create_control_grant(
         ip=client_ip(request),
         # F17: only a short fingerprint — the audit table lives up to 10 years
         # and anyone who can read it must not be able to replay the live token.
-        detail={"ttl_s": ttl_s, "fps": grant.fps, "quality": grant.quality, "token_hint": grant.token[:8]},
+        detail={
+            "ttl_s": ttl_s,
+            "fps": grant.fps,
+            "quality": grant.quality,
+            "video": grant.video,
+            "token_hint": grant.token[:8],
+        },
     )
     return stamp(
         {
@@ -334,6 +352,7 @@ async def create_control_grant(
             "expires_at_ms": grant.expires_at_ms,
             "fps": grant.fps,
             "quality": grant.quality,
+            "video": grant.video,
             "ws_path": f"/api/v1/devices/{device.uid}/control",
             # 观看端 WS 的候选域名（优先序，非锁定）：不同设备/网络到各域名的
             # 质量不同，客户端应逐个尝试并在失败时切换（2026-10-25 生产事故：
@@ -431,6 +450,7 @@ async def control_socket(websocket: WebSocket, uid: str) -> None:
             "action": "start",
             "fps": grant.fps,
             "quality": grant.quality,
+            "video": grant.video,
             "ttl_s": max(1, (grant.expires_at_ms - now_ms()) // 1000),
         },
     )

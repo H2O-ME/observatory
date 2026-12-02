@@ -442,6 +442,21 @@ def mouse_move_normalized(
     return mouse_move(x, y, desktop=layout)
 
 
+def mouse_move_relative(dx: int, dy: int) -> bool:
+    """相对移动光标（0.3.29 触控板模式）。
+
+    与绝对定位不同，这里不碰虚拟桌面坐标：``dx/dy`` 是设备像素增量，
+    交给 Windows 的指针加速曲线处理，手感才像本机触控板。没有屏幕画面
+    可参照时，相对移动是唯一有意义的输入方式。
+    """
+
+    dx = int(dx)
+    dy = int(dy)
+    if dx == 0 and dy == 0:
+        return True
+    return _send(_mouse_input(MOUSEEVENTF_MOVE, dx, dy))
+
+
 def mouse_button(button: int, down: bool) -> bool:
     flags = BUTTON_FLAGS.get(int(button) or 1)
     if flags is None:
@@ -637,9 +652,16 @@ def handle_event(
     ledger = state if state is not None else DEFAULT_INPUT_STATE
     kind = event.get("kind")
     if kind == "mouse":
-        x, y = event_target(event, desktop=desktop, desktop_provider=desktop_provider)
-        if not mouse_move(x, y, desktop=desktop if desktop is not None else desktop_provider()):
-            return False
+        if event.get("relative"):
+            # 0.3.29 触控板模式：事件只带增量，不依赖任何屏幕坐标。
+            dx = int(round(float(event.get("dx", 0) or 0)))
+            dy = int(round(float(event.get("dy", 0) or 0)))
+            if not mouse_move_relative(dx, dy):
+                return False
+        else:
+            x, y = event_target(event, desktop=desktop, desktop_provider=desktop_provider)
+            if not mouse_move(x, y, desktop=desktop if desktop is not None else desktop_provider()):
+                return False
         action = str(event.get("action") or "move")
         if action == "move":
             return True
@@ -696,6 +718,7 @@ __all__ = [
     "mouse_button",
     "mouse_move",
     "mouse_move_normalized",
+    "mouse_move_relative",
     "mouse_wheel",
     "normalized_10000_to_virtual",
     "normalized_to_absolute",

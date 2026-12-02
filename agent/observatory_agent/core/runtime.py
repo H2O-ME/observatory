@@ -2261,6 +2261,8 @@ class WorkerRuntime:
                 fps=int(body.get("fps") or 0),
                 quality=int(body.get("quality") or 0),
                 lease_ms=int(body.get("lease_ms") or 0),
+                # 0.3.29：video=false 是触控板模式——只注入输入，不采集画面。
+                video=bool(body.get("video", True)),
             )
         elif action == "input":
             # A3（严格 session 匹配）：只接受**当前**控制会话的输入。旧实现
@@ -2300,7 +2302,9 @@ class WorkerRuntime:
                 return
             self._cleanup_control(reason=f"stop:{action}", notify=False)
 
-    def _start_control(self, *, session: str, fps: int, quality: int, lease_ms: int = 0) -> None:
+    def _start_control(
+        self, *, session: str, fps: int, quality: int, lease_ms: int = 0, video: bool = True
+    ) -> None:
         self._cleanup_control(reason="restart", notify=False)
         if not session:
             log.warning("控制启动缺少 session 令牌，忽略")
@@ -2317,16 +2321,19 @@ class WorkerRuntime:
         engine = self._engine
         self._control_thread = threading.Thread(
             target=self._control_loop,
-            args=(control_fps, control_quality),
+            args=(control_fps, control_quality, video),
             name="control",
             daemon=True,
         )
-        engine.set_control_active(True)
+        # 触控板模式不采集画面：只保留租约、输入注入与 TTL 看守（线程仍
+        # 需要跑，否则 stop 丢失时租约没有本地到期兜底）。
+        engine.set_control_active(video)
         self._control_thread.start()
         log.info(
-            "实时控制流开始 fps=%s quality=%s session=%s 租约=%.0fs",
+            "实时控制流开始 fps=%s quality=%s video=%s session=%s 租约=%.0fs",
             control_fps,
             control_quality,
+            video,
             session,
             self._control_deadline - time.monotonic(),
         )
@@ -2374,7 +2381,7 @@ class WorkerRuntime:
                 fatal=False,
             )
 
-    def _control_loop(self, fps: int, quality: int) -> None:
+    def _control_loop(self, fps: int, quality: int, video: bool = True) -> None:
         interval = 1.0 / max(1, fps)
         while not self._control_stop.is_set() and not self._stop.is_set():
             # A3：租约到期由**执行端**自己判定——即使服务进程的 stop 丢了、
@@ -2382,6 +2389,10 @@ class WorkerRuntime:
             if self._control_expired():
                 self._cleanup_control(reason="lease_expired", notify=True)
                 return
+            if not video:
+                # 触控板模式：不采集、不上行画面，只保留每秒一次的租约看守。
+                self._control_stop.wait(1.0)
+                continue
             started = time.monotonic()
             try:
                 frame = self._engine.capture_control_frame(session_id=self.session_id, quality=quality)

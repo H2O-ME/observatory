@@ -79,12 +79,37 @@ def test_online_ws_capabilities() -> None:
     capabilities = snapshot["capabilities"]
     assert capabilities == {
         "control": True,
+        # agent 0.3.0 还不支持仅输入模式（0.3.29+）
+        "control_input": False,
         "files": True,
         "screenshot": True,
         "timeline": True,
         "update": False,  # 没有新包
         "uninstall": True,
     }
+
+
+def test_input_only_capability_requires_new_agent_and_desktop_session() -> None:
+    """触控板模式：0.3.29+；采屏失败仍可用，没有桌面会话则不可用。"""
+
+    context = _context({1: FakeSession("ws", NOW - 1_000)})
+    new_agent = context.snapshot(_device(agent_version="0.3.29"))
+    assert new_agent["capabilities"]["control_input"] is True
+    assert new_agent["capabilities"]["control"] is True
+
+    old_agent = context.snapshot(_device(agent_version="0.3.28"))
+    assert old_agent["capabilities"]["control_input"] is False
+
+    blocked = context.snapshot(
+        _device(agent_version="0.3.29", capture={"state": "blocked", "at_ms": NOW})
+    )
+    assert blocked["capabilities"]["control"] is False, "画面模式要求采屏可用"
+    assert blocked["capabilities"]["control_input"] is True, "仅输入模式不依赖采屏"
+
+    no_session = context.snapshot(
+        _device(agent_version="0.3.29", capture={"state": "no_session", "at_ms": NOW})
+    )
+    assert no_session["capabilities"]["control_input"] is False, "没有桌面会话时输入无处可注入"
 
 
 def test_control_disabled_and_no_channel() -> None:

@@ -51,6 +51,8 @@ export type TransportKind = "ws" | "poll" | "none";
  */
 export interface Capabilities {
   control: boolean;
+  /** 0.3.29：触控板（仅输入、不传画面）是否可用。 */
+  control_input?: boolean;
   files: boolean;
   screenshot: boolean;
   timeline: boolean;
@@ -346,6 +348,8 @@ export interface ControlGrant {
   expires_at_ms: number;
   fps: number;
   quality: number;
+  /** false = 触控板模式（受控端不采集、不上行画面）。 */
+  video?: boolean;
   ws_path: string;
   /** 观看端 WS 候选域名（优先序，非锁定）。不同网络到各域名质量不同，
    *  客户端逐个尝试并在失败时切换；同源 host 作为最终回退。 */

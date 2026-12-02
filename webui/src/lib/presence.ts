@@ -35,6 +35,19 @@ export function controlUnavailableReason(presence: Presence): string {
   return reason ? `实时控制不可用：${reason}` : "实时控制不可用";
 }
 
+/**
+ * Why the input-only trackpad mode cannot be offered right now.
+ *
+ * It needs a live carrier and an agent new enough to skip capture (0.3.29+).
+ * Unlike video control it does not require a working screen capture — the
+ * whole point is to save the uplink.
+ */
+export function inputControlUnavailableReason(presence: Presence): string {
+  if (isPollMode(presence)) return "当前为轮询模式，触控板控制不可用";
+  if (presence.capabilities.control_input) return "";
+  return "触控板模式需要受控端 0.3.29 或更高版本";
+}
+
 /** Why this agent cannot upgrade itself, or an empty string when it can. */
 export function selfUpdateBlockedReason(presence: Presence): string {
   const reason = presence.self_update_blocked;

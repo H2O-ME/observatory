@@ -9,7 +9,7 @@ import { Textarea } from "@/components/ui/textarea";
 import { api, isApiError } from "@/lib/api";
 import { cn } from "@/lib/utils";
 import { serverNow, serverTimeLeft, useServerNow } from "@/store/clock";
-import { controlUnavailableReason, isPollMode } from "@/lib/presence";
+import { controlUnavailableReason, inputControlUnavailableReason, isPollMode } from "@/lib/presence";
 import { useViewport } from "@/hooks/use-viewport";
 import type { Device } from "@/lib/types";
 
@@ -24,7 +24,16 @@ const DOUBLE_TAP_MS = 300;
 const DOUBLE_TAP_SLOP_PX = 40;
 const WHEEL_STEP_PX = 36;
 
+/** 触控板模式参数（0.3.29）。 */
+const PAD_MOVE_SLOP_PX = 8;
+const PAD_LONG_PRESS_MS = 500;
+const PAD_WHEEL_STEP_PX = 36;
+const PAD_TOUCH_SENSITIVITY = 1.8;
+const PAD_MOUSE_SENSITIVITY = 1.0;
+const PAD_MOVE_THROTTLE_MS = 16;
+
 type ControlStatus = "idle" | "granting" | "connecting" | "streaming" | "error" | "closed";
+type ControlMode = "video" | "pad";
 
 interface ControlSession {
   token: string;
@@ -32,6 +41,8 @@ interface ControlSession {
   expiresAtMs: number;
   fps: number;
   quality: number;
+  /** false = 触控板模式（不传输画面）。 */
+  video: boolean;
 }
 
 const STATUS_LABEL: Record<ControlStatus, string> = {
@@ -135,6 +146,48 @@ interface Props {
   device: Device;
 }
 
+/** 画面 / 触控板模式切换。切换会结束当前会话（两种模式的 grant 不同）。 */
+function ControlModeToggle({
+  mode,
+  onChange,
+  disabled,
+}: {
+  mode: ControlMode;
+  onChange: (next: ControlMode) => void;
+  disabled?: boolean;
+}) {
+  const options: { value: ControlMode; label: string }[] = [
+    { value: "video", label: "画面" },
+    { value: "pad", label: "触控板" },
+  ];
+  return (
+    <div
+      role="tablist"
+      aria-label="控制模式"
+      className="inline-flex min-h-9 items-center rounded-md border border-border bg-card p-0.5"
+    >
+      {options.map((option) => (
+        <button
+          key={option.value}
+          type="button"
+          role="tab"
+          aria-selected={mode === option.value}
+          disabled={disabled}
+          onClick={() => onChange(option.value)}
+          className={cn(
+            "min-h-8 rounded-sm px-3 text-xs font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-50",
+            mode === option.value
+              ? "bg-foreground text-background"
+              : "text-muted-foreground hover:text-foreground",
+          )}
+        >
+          {option.label}
+        </button>
+      ))}
+    </div>
+  );
+}
+
 /**
  * Real-time control.
  *
@@ -169,6 +222,11 @@ export function LiveView({ device }: Props) {
   // W5: stage 节点也暴露成 state。初始不可控制（polling/offline）时 stage 根本
   // 没渲染，滚轮监听不能只依赖稳定的 send；节点出现/消失时 effect 需要重绑。
   const [stageNode, setStageNode] = useState<HTMLDivElement | null>(null);
+  // 0.3.29：控制模式。切换模式会结束当前会话（grant 的 video 标志不同）。
+  const [mode, setMode] = useState<ControlMode>("video");
+  const [padNode, setPadNode] = useState<HTMLDivElement | null>(null);
+  // 触控板每秒输入事件数（触控板模式唯一的"传输"指标）。
+  const [inputRate, setInputRate] = useState(0);
 
   const socketRef = useRef<WebSocket | null>(null);
   const sessionRef = useRef<ControlSession | null>(null);
@@ -207,9 +265,36 @@ export function LiveView({ device }: Props) {
     wheelY: 0,
     wheelAccum: 0,
   });
+  // 触控板模式状态（相对位移、双击拖拽、长按右键、双指滚轮）。
+  const padRef = useRef({
+    pointers: new Map<number, { x: number; y: number }>(),
+    lastX: 0,
+    lastY: 0,
+    startX: 0,
+    startY: 0,
+    moved: false,
+    downAt: 0,
+    longPress: 0,
+    longPressed: false,
+    secondTap: false,
+    lastTapAt: 0,
+    lastTapX: 0,
+    lastTapY: 0,
+    dragging: false,
+    mouseDown: false,
+    twoFinger: false,
+    twoFingerMoved: false,
+    wheelY: 0,
+    wheelAccum: 0,
+    accX: 0,
+    accY: 0,
+  });
+  const lastPadMoveRef = useRef(0);
+  const inputCountRef = useRef(0);
 
   const uid = device.uid;
   const issue = controlUnavailableReason(device.presence);
+  const padIssue = inputControlUnavailableReason(device.presence);
   // W1: 授权请求在途时设备可能失去实时能力。这种情况下世代号不会变（没有
   // 调用 stop），但 start 的闭包拿到的是发起时的旧 issue，所以用 ref 读"当前"
   // 可用性，授权返回后再判一次。在 effect 里同步，避免渲染期写 ref。
@@ -217,6 +302,10 @@ export function LiveView({ device }: Props) {
   useEffect(() => {
     issueRef.current = issue;
   }, [issue]);
+  const padIssueRef = useRef(padIssue);
+  useEffect(() => {
+    padIssueRef.current = padIssue;
+  }, [padIssue]);
   const viewport = useViewport();
   const watch = viewport === "watch";
   // Subscribes to the single 1 Hz ticker so the countdown ages while visible.
@@ -267,8 +356,15 @@ export function LiveView({ device }: Props) {
    */
   const releaseAllInputs = useCallback(() => {
     const point = lastPointRef.current;
+    // 触控板会话没有绝对坐标：释放帧必须用相对增量，否则会把远端光标
+    // 拽到上次画面坐标（画面模式才有的值）。
+    const relative = sessionRef.current?.video === false;
+    const releaseEvent = (button: number) =>
+      relative
+        ? { kind: "mouse", action: "up", button, relative: true, dx: 0, dy: 0 }
+        : { kind: "mouse", action: "up", button, x: point.x, y: point.y, norm: true };
     for (const button of heldButtonsRef.current) {
-      send({ type: "input", ev: { kind: "mouse", action: "up", button, x: point.x, y: point.y, norm: true } });
+      send({ type: "input", ev: releaseEvent(button) });
     }
     heldButtonsRef.current.clear();
 
@@ -280,11 +376,28 @@ export function LiveView({ device }: Props) {
     }
     if (touch.dragging) {
       touch.dragging = false;
-      send({ type: "input", ev: { kind: "mouse", action: "up", button: 1, x: point.x, y: point.y, norm: true } });
+      send({ type: "input", ev: releaseEvent(1) });
     }
     touch.twoFinger = false;
     touch.wheelAccum = 0;
     touch.moved = false;
+
+    // 触控板状态同样要清：长按右键计时器、双击拖拽、双指滚动。
+    const pad = padRef.current;
+    if (pad.longPress) {
+      window.clearTimeout(pad.longPress);
+      pad.longPress = 0;
+    }
+    if (pad.dragging) {
+      pad.dragging = false;
+      send({ type: "input", ev: releaseEvent(1) });
+    }
+    pad.pointers.clear();
+    pad.twoFinger = false;
+    pad.wheelAccum = 0;
+    pad.secondTap = false;
+    pad.accX = 0;
+    pad.accY = 0;
 
     for (const code of heldModifiersRef.current) {
       send({ type: "input", ev: { kind: "key", code, down: false } });
@@ -353,15 +466,18 @@ export function LiveView({ device }: Props) {
   // revoke the grant instead of leaving a control stream running unseen.
   useEffect(() => {
     if (!session) return;
-    if (issue) stop(issue);
-  }, [issue, session, stop]);
+    const blocking = session.video ? issue : padIssue;
+    if (blocking) stop(blocking);
+  }, [issue, padIssue, session, stop]);
 
-  // Frame-rate counter and expiry watchdog, both anchored on the server clock.
+  // Frame-rate / input-rate counter and expiry watchdog, both server-clock based.
   useEffect(() => {
     if (!session) return;
     const timer = window.setInterval(() => {
       setFps(frameCountRef.current);
       frameCountRef.current = 0;
+      setInputRate(inputCountRef.current);
+      inputCountRef.current = 0;
       const current = serverNow();
       if (current !== null && current >= session.expiresAtMs) stop("控制会话已到期");
     }, 1000);
@@ -382,7 +498,9 @@ export function LiveView({ device }: Props) {
   }, [status]);
 
   const start = async () => {
-    if (issue) return;
+    const video = mode === "video";
+    const blocked = video ? issue : padIssue;
+    if (blocked) return;
     stop("");
     // W1：stop() 已推进过一次世代，这里再领一个本次启动专属的世代号。
     const generation = ++lifecycleGenRef.current;
@@ -392,7 +510,7 @@ export function LiveView({ device }: Props) {
     // 会一直占着设备直到 TTL（600s）到期。
     let grantedToken = "";
     try {
-      const grant = await api.grantControl(uid, CONTROL_TTL_S);
+      const grant = await api.grantControl(uid, CONTROL_TTL_S, video);
       grantedToken = grant.token;
       // W1：授权返回得比停止/卸载/换设备更晚。此时绝不能写 sessionRef、更
       // 不能开 WS；立即撤销 grant，避免"用户已经离开，远程控制却刚开始"。
@@ -402,10 +520,11 @@ export function LiveView({ device }: Props) {
       }
       // W1：授权等待期间设备失去实时能力（presence 变化不推进世代）：同样
       // 撤销，绝不打开一条没人看得到的控制流。
-      if (issueRef.current) {
+      const currentIssue = video ? issueRef.current : padIssueRef.current;
+      if (currentIssue) {
         void api.revokeControl(uid, grantedToken).catch(() => undefined);
         setStatus("idle");
-        setMessage(issueRef.current);
+        setMessage(currentIssue);
         return;
       }
       const next: ControlSession = {
@@ -413,6 +532,7 @@ export function LiveView({ device }: Props) {
         expiresAtMs: grant.expires_at_ms,
         fps: grant.fps,
         quality: grant.quality,
+        video: grant.video ?? video,
       };
       sessionRef.current = next;
       setSession(next);
@@ -726,6 +846,224 @@ export function LiveView({ device }: Props) {
     releaseAllInputs();
   };
 
+  // ---- 触控板模式（0.3.29） ----------------------------------------------
+  // 没有画面可参照，所有指针输入都改为**相对位移**：agent 用 SendInput 的
+  // MOUSEEVENTF_MOVE 按增量移动光标，交给系统指针加速曲线。
+  //   拖动            = 移动光标
+  //   轻点            = 左键单击
+  //   长按            = 右键单击
+  //   双击后按住拖动  = 左键拖拽
+  //   双指上下滑      = 滚轮
+  const padButton = (action: "down" | "up" | "click", button: number) => {
+    send({ type: "input", ev: { kind: "mouse", action, button, relative: true, dx: 0, dy: 0 } });
+    if (action === "down") heldButtonsRef.current.add(button);
+    else if (action === "up") heldButtonsRef.current.delete(button);
+    inputCountRef.current += 1;
+  };
+
+  const flushPadMove = () => {
+    const pad = padRef.current;
+    const dx = Math.trunc(pad.accX);
+    const dy = Math.trunc(pad.accY);
+    if (!dx && !dy) return;
+    pad.accX -= dx;
+    pad.accY -= dy;
+    send({ type: "input", ev: { kind: "mouse", action: "move", relative: true, dx, dy } });
+    inputCountRef.current += 1;
+  };
+
+  const queuePadMove = (dx: number, dy: number) => {
+    const pad = padRef.current;
+    pad.accX += dx;
+    pad.accY += dy;
+    // 60 Hz 上限：事件可以比帧快，但没必要把每个像素都上行。
+    const stamp = performance.now();
+    if (stamp - lastPadMoveRef.current < PAD_MOVE_THROTTLE_MS) return;
+    lastPadMoveRef.current = stamp;
+    flushPadMove();
+  };
+
+  const cancelPadLongPress = () => {
+    const pad = padRef.current;
+    if (pad.longPress) {
+      window.clearTimeout(pad.longPress);
+      pad.longPress = 0;
+    }
+  };
+
+  const twoFingerMidY = () => {
+    const points = [...padRef.current.pointers.values()];
+    if (!points.length) return 0;
+    return points.reduce((sum, point) => sum + point.y, 0) / points.length;
+  };
+
+  const onPadPointerEnter = (event: React.PointerEvent) => {
+    if (event.pointerType !== "mouse") return;
+    const pad = padRef.current;
+    pad.lastX = event.clientX;
+    pad.lastY = event.clientY;
+  };
+
+  const onPadPointerDown = (event: React.PointerEvent) => {
+    if (!sessionRef.current) return;
+    event.preventDefault();
+    event.currentTarget.setPointerCapture?.(event.pointerId);
+    const pad = padRef.current;
+    if (event.pointerType === "mouse") {
+      pad.lastX = event.clientX;
+      pad.lastY = event.clientY;
+      // 右键/中键直接单击；左键按下后由 pointerup 抬起，支持在触控板上拖动。
+      if (event.button === 2) padButton("click", 3);
+      else if (event.button === 1) padButton("click", 2);
+      else {
+        padButton("down", 1);
+        pad.mouseDown = true;
+      }
+      return;
+    }
+
+    const point = { x: event.clientX, y: event.clientY };
+    pad.pointers.set(event.pointerId, point);
+    if (pad.pointers.size >= 2) {
+      // 第二根手指落下：取消点按/长按候选，进入双指滚动。
+      cancelPadLongPress();
+      if (pad.dragging) {
+        pad.dragging = false;
+        padButton("up", 1);
+      }
+      pad.twoFinger = true;
+      pad.twoFingerMoved = false;
+      pad.moved = true;
+      pad.wheelY = twoFingerMidY();
+      pad.wheelAccum = 0;
+      return;
+    }
+
+    pad.startX = pad.lastX = point.x;
+    pad.startY = pad.lastY = point.y;
+    pad.moved = false;
+    pad.downAt = performance.now();
+    pad.longPressed = false;
+    pad.twoFinger = false;
+    const now = performance.now();
+    pad.secondTap =
+      now - pad.lastTapAt <= DOUBLE_TAP_MS &&
+      Math.hypot(point.x - pad.lastTapX, point.y - pad.lastTapY) <= DOUBLE_TAP_SLOP_PX;
+    cancelPadLongPress();
+    pad.longPress = window.setTimeout(() => {
+      pad.longPress = 0;
+      if (pad.moved || pad.twoFinger || pad.pointers.size !== 1) return;
+      // 单指长按 = 右键（用户定的手势，和画面模式的长按拖拽不同）。
+      pad.longPressed = true;
+      padButton("click", 3);
+      navigator.vibrate?.(10);
+    }, PAD_LONG_PRESS_MS);
+  };
+
+  const onPadPointerMove = (event: React.PointerEvent) => {
+    if (!sessionRef.current) return;
+    const pad = padRef.current;
+    if (event.pointerType === "mouse") {
+      if (!pad.lastX && !pad.lastY) {
+        pad.lastX = event.clientX;
+        pad.lastY = event.clientY;
+        return;
+      }
+      const dx = event.clientX - pad.lastX;
+      const dy = event.clientY - pad.lastY;
+      pad.lastX = event.clientX;
+      pad.lastY = event.clientY;
+      queuePadMove(dx * PAD_MOUSE_SENSITIVITY, dy * PAD_MOUSE_SENSITIVITY);
+      return;
+    }
+    if (!pad.pointers.has(event.pointerId)) return;
+    pad.pointers.set(event.pointerId, { x: event.clientX, y: event.clientY });
+
+    if (pad.twoFinger && pad.pointers.size >= 2) {
+      const midY = twoFingerMidY();
+      const delta = pad.wheelY - midY; // 手指上滑 → 滚轮上滑（正值）
+      pad.wheelY = midY;
+      pad.wheelAccum += delta;
+      if (Math.abs(delta) > 1) pad.twoFingerMoved = true;
+      const steps = Math.trunc(pad.wheelAccum / PAD_WHEEL_STEP_PX);
+      if (steps !== 0) {
+        pad.wheelAccum -= steps * PAD_WHEEL_STEP_PX;
+        const direction = steps > 0 ? 1 : -1;
+        for (let i = 0; i < Math.min(3, Math.abs(steps)); i += 1) {
+          send({ type: "input", ev: { kind: "wheel", delta: direction } });
+          inputCountRef.current += 1;
+        }
+      }
+      return;
+    }
+
+    const dx = event.clientX - pad.lastX;
+    const dy = event.clientY - pad.lastY;
+    pad.lastX = event.clientX;
+    pad.lastY = event.clientY;
+    if (!pad.moved) {
+      const total = Math.hypot(event.clientX - pad.startX, event.clientY - pad.startY);
+      if (total <= PAD_MOVE_SLOP_PX) return;
+      pad.moved = true;
+      cancelPadLongPress();
+      // 双击后按住拖动 = 按住左键拖拽（触控板惯例）。
+      if (pad.secondTap && !pad.dragging) {
+        pad.dragging = true;
+        padButton("down", 1);
+      }
+    }
+    queuePadMove(dx * PAD_TOUCH_SENSITIVITY, dy * PAD_TOUCH_SENSITIVITY);
+  };
+
+  const onPadPointerUp = (event: React.PointerEvent) => {
+    const pad = padRef.current;
+    if (event.pointerType === "mouse") {
+      if (event.button === 0 && pad.mouseDown) {
+        pad.mouseDown = false;
+        padButton("up", 1);
+      }
+      return;
+    }
+    if (!pad.pointers.has(event.pointerId)) return;
+    pad.pointers.delete(event.pointerId);
+
+    if (pad.twoFinger) {
+      if (pad.pointers.size < 2) {
+        pad.twoFinger = false;
+        pad.wheelAccum = 0;
+        // 双指结束后剩余手指抬起不能再算一次点按。
+        pad.moved = true;
+      }
+      return;
+    }
+
+    cancelPadLongPress();
+    flushPadMove();
+    if (pad.longPressed) {
+      pad.longPressed = false;
+      return;
+    }
+    if (pad.dragging) {
+      pad.dragging = false;
+      padButton("up", 1);
+      return;
+    }
+    if (pad.moved) return;
+    if (performance.now() - pad.downAt < PAD_LONG_PRESS_MS) {
+      padButton("click", 1);
+    } else {
+      // 计时器被事件循环推迟的兜底：按长按处理。
+      padButton("click", 3);
+    }
+    pad.lastTapAt = performance.now();
+    pad.lastTapX = event.clientX;
+    pad.lastTapY = event.clientY;
+  };
+
+  const onPadPointerCancel = () => {
+    releaseAllInputs();
+  };
+
   // F41: 滚轮只走下面的原生非 passive 监听。React 根节点的 wheel 是
   // passive 且与原生监听同帧触发——若在这里也 send，一次滚动会双发
   // （远端速度翻倍）。
@@ -750,6 +1088,21 @@ export function LiveView({ device }: Props) {
     stage.addEventListener("wheel", handler, { passive: false });
     return () => stage.removeEventListener("wheel", handler);
   }, [send, stageNode]);
+
+  // 触控板上的鼠标滚轮同理（触屏双指滚动在上面按手势处理）。
+  useEffect(() => {
+    const pad = padNode;
+    if (!pad) return;
+    const handler = (event: WheelEvent) => {
+      const current = sessionRef.current;
+      if (!current || current.video) return;
+      event.preventDefault();
+      send({ type: "input", ev: { kind: "wheel", delta: event.deltaY > 0 ? -1 : 1 } });
+      inputCountRef.current += 1;
+    };
+    pad.addEventListener("wheel", handler, { passive: false });
+    return () => pad.removeEventListener("wheel", handler);
+  }, [padNode, send]);
 
   const MODIFIER_KEYS: Record<string, number> = {
     Control: 0x11,
@@ -845,21 +1198,42 @@ export function LiveView({ device }: Props) {
     setStageNode(node);
   }, []);
 
-  if (issue) {
+  const attachPad = useCallback((node: HTMLDivElement | null) => {
+    setPadNode(node);
+  }, []);
+
+  const changeMode = (next: ControlMode) => {
+    if (next === mode) return;
+    // 两种模式的 grant 不同（video 标志），不能在会话中途切换；先结束，
+    // 让用户在新模式下重新开始，避免"画面停了但以为还在传"的错觉。
+    if (sessionRef.current) stop("已切换控制模式，请重新开始");
+    setMode(next);
+  };
+
+  const blockedReason = mode === "video" ? issue : padIssue;
+  const busy = status === "granting" || status === "connecting";
+
+  if (blockedReason) {
     const pollMode = isPollMode(device.presence);
     return (
       <div className={cn("min-w-0", watch ? "space-y-3" : "space-y-4")}>
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <ControlModeToggle mode={mode} onChange={changeMode} disabled={busy} />
+          <p className="text-xs text-faint">
+            {mode === "video" && !padIssue ? "可切换到触控板模式，不传输画面" : "当前模式不可用"}
+          </p>
+        </div>
         <div className="grid min-w-0 gap-2 sm:grid-cols-[minmax(0,1fr)_auto] sm:items-center">
           <p className="grid min-w-0 grid-cols-[auto_minmax(0,1fr)] items-center gap-2 text-sm font-medium text-warning">
             <span className="size-2 shrink-0 rounded-full bg-warning" aria-hidden />
-            <span className="truncate">实时控制不可用</span>
+            <span className="truncate">{mode === "video" ? "实时控制不可用" : "触控板控制不可用"}</span>
           </p>
           <div className="grid grid-cols-2 gap-2 sm:flex sm:flex-wrap sm:items-center sm:gap-2">
-            <Button disabled className="min-h-9" title={issue}>
+            <Button disabled className="min-h-9" title={blockedReason}>
               <MousePointer2 className="size-4" aria-hidden />
-              开始实时控制
+              {mode === "video" ? "开始实时控制" : "开始触控板控制"}
             </Button>
-            <Button variant="outline" disabled className="min-h-9" title={issue}>
+            <Button variant="outline" disabled className="min-h-9" title={blockedReason}>
               <Expand className="size-4" aria-hidden />
               全屏
             </Button>
@@ -869,7 +1243,7 @@ export function LiveView({ device }: Props) {
         <Alert variant="warning" className="grid grid-cols-[auto_minmax(0,1fr)] items-start gap-2">
           <WifiOff className="mt-0.5 size-4 shrink-0" aria-hidden />
           <div className="min-w-0">
-            <AlertDescription className="break-words text-warning">{issue}</AlertDescription>
+            <AlertDescription className="break-words text-warning">{blockedReason}</AlertDescription>
             <p className="mt-1 break-words text-xs leading-relaxed text-muted-foreground">
               {pollMode
                 ? "轮询模式下截图、文件、命令与历史画面仍可用；受控端恢复实时通道后会自动可用。"
@@ -884,6 +1258,9 @@ export function LiveView({ device }: Props) {
   const secondsLeft =
     session && now !== null ? Math.max(0, Math.round((serverTimeLeft(session.expiresAtMs) ?? 0) / 1000)) : null;
   const streaming = status === "streaming";
+  const padMode = session ? !session.video : mode === "pad";
+  const statusText =
+    message || (padMode && streaming ? "触控板已连接" : STATUS_LABEL[status]);
 
   return (
     <div className={cn("min-w-0", watch ? "space-y-3" : "space-y-4")}>
@@ -894,11 +1271,11 @@ export function LiveView({ device }: Props) {
             "grid min-w-0 grid-cols-[auto_minmax(0,1fr)] items-center gap-2 text-sm font-medium",
             STATUS_TONE[status],
           )}
-          title={message || STATUS_LABEL[status]}
+          title={statusText}
         >
           <span className={cn("size-2 shrink-0 rounded-full", STATUS_DOT[status])} aria-hidden />
           <span className="truncate" role="status" aria-live="polite">
-            {message || STATUS_LABEL[status]}
+            {statusText}
           </span>
         </p>
         <div className="grid grid-cols-2 gap-2 sm:flex sm:flex-wrap sm:items-center sm:gap-2">
@@ -915,22 +1292,14 @@ export function LiveView({ device }: Props) {
             <Button
               className="col-span-2 min-h-9 sm:col-span-1"
               onClick={() => void start()}
-              disabled={status === "granting" || status === "connecting"}
+              disabled={busy}
             >
               <MousePointer2 className="size-4" aria-hidden />
-              开始实时控制
+              {mode === "video" ? "开始实时控制" : "开始触控板控制"}
             </Button>
           )}
-          <Button
-            variant="outline"
-            className="min-h-9"
-            onClick={() => void start()}
-            disabled={status === "granting" || status === "connecting"}
-          >
-            <RefreshCw
-              className={cn("size-4", (status === "granting" || status === "connecting") && "animate-spin")}
-              aria-hidden
-            />
+          <Button variant="outline" className="min-h-9" onClick={() => void start()} disabled={busy}>
+            <RefreshCw className={cn("size-4", busy && "animate-spin")} aria-hidden />
             重新连接
           </Button>
           <Button variant="outline" className="min-h-9" onClick={requestFullscreen}>
@@ -938,6 +1307,13 @@ export function LiveView({ device }: Props) {
             全屏
           </Button>
         </div>
+      </div>
+
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <ControlModeToggle mode={mode} onChange={changeMode} disabled={busy} />
+        <p className="text-xs text-faint">
+          {mode === "pad" ? "触控板：不传输画面，仅上行输入（省流量）" : "画面：实时传输画面 + 输入"}
+        </p>
       </div>
 
       <div
@@ -965,6 +1341,66 @@ export function LiveView({ device }: Props) {
               退出全屏
             </Button>
           ) : null}
+          {mode === "pad" ? (
+            <div
+              ref={attachPad}
+              tabIndex={0}
+              className={cn(
+                "relative mx-auto block w-full touch-none select-none overflow-hidden bg-muted outline-none",
+                "focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring",
+                session ? "cursor-none" : "cursor-default",
+                !fullscreen && "rounded-md border border-border",
+                fullscreen ? "h-full" : "h-[min(52vh,22rem)]",
+                // 手表：高度沿用画面模式的视口上限，拇指不用够到屏幕外。
+                watch && !fullscreen && "max-h-[48vh]",
+              )}
+              style={{
+                backgroundImage: "radial-gradient(rgba(127, 127, 127, 0.18) 1px, transparent 1px)",
+                backgroundSize: "16px 16px",
+                ...(fullscreen ? { width: "100%", height: "100%" } : undefined),
+              }}
+              onPointerEnter={onPadPointerEnter}
+              onPointerDown={onPadPointerDown}
+              onPointerMove={onPadPointerMove}
+              onPointerUp={onPadPointerUp}
+              onPointerCancel={onPadPointerCancel}
+              onKeyDown={onKeyDown}
+              onKeyUp={onKeyUp}
+              onPaste={(event) => {
+                if (!sessionRef.current) return;
+                const pasted = event.clipboardData.getData("text/plain");
+                if (!pasted) return;
+                event.preventDefault();
+                sendText(pasted);
+              }}
+              onBlur={releaseAllInputs}
+              onContextMenu={(event) => event.preventDefault()}
+              aria-label="触控板输入区域"
+            >
+              <div className="pointer-events-none absolute inset-0 flex flex-col items-center justify-center gap-2 px-4 text-center">
+                <MousePointer2 className={cn("shrink-0 text-faint", watch ? "size-5" : "size-6")} aria-hidden />
+                <p className="max-w-md break-words text-sm text-muted-foreground">
+                  {session ? "拖动移动光标 · 轻点左键 · 长按右键" : "点击上方“开始触控板控制”建立会话"}
+                </p>
+                <p className="max-w-md break-words text-xs text-faint">
+                  双击后拖动 = 拖拽 · 双指上下滑 = 滚轮{watch ? "" : " · 不传输画面"}
+                </p>
+              </div>
+              {session ? (
+                <div
+                  className="absolute right-2 bottom-2 z-10 flex gap-1.5"
+                  onPointerDown={(event) => event.stopPropagation()}
+                >
+                  <Button variant="outline" size="sm" className="min-h-8" onClick={() => padButton("click", 1)}>
+                    左键
+                  </Button>
+                  <Button variant="outline" size="sm" className="min-h-8" onClick={() => padButton("click", 3)}>
+                    右键
+                  </Button>
+                </div>
+              ) : null}
+            </div>
+          ) : (
           <div
             ref={attachStage}
             tabIndex={0}
@@ -1024,19 +1460,34 @@ export function LiveView({ device }: Props) {
               )}
             </FrameStage>
           </div>
+          )}
         </div>
       </div>
 
       {/* Status strip: every number is server-clock / measured, tabular. */}
       <div className="stat-strip min-w-0 overflow-hidden rounded-md border border-border bg-card">
-          <LiveMetric
-            label="帧率"
-            value={streaming ? String(fps) : "—"}
-            unit="fps"
-            hint={session ? `目标 ${session.fps} fps` : undefined}
-            tone={streaming ? "text-success" : undefined}
-          />
-          <LiveMetric label="画质" value={session ? String(session.quality) : "—"} />
+          {padMode ? (
+            <>
+              <LiveMetric label="模式" value="触控板" hint="不传输画面" tone="text-success" />
+              <LiveMetric
+                label="输入"
+                value={streaming ? String(inputRate) : "—"}
+                unit="/s"
+                hint={session ? "相对指针事件" : undefined}
+              />
+            </>
+          ) : (
+            <>
+              <LiveMetric
+                label="帧率"
+                value={streaming ? String(fps) : "—"}
+                unit="fps"
+                hint={session ? `目标 ${session.fps} fps` : undefined}
+                tone={streaming ? "text-success" : undefined}
+              />
+              <LiveMetric label="画质" value={session ? String(session.quality) : "—"} />
+            </>
+          )}
           <LiveMetric
             label="往返"
             value={rttMs === null ? "—" : rttMs.toFixed(0)}
@@ -1084,8 +1535,9 @@ export function LiveView({ device }: Props) {
       </div>
 
       <p className="text-xs leading-relaxed text-faint">
-        画面与输入经服务器中转并全程审计；点击画面聚焦后键盘快捷键才生效。移动端：点按 = 单击，双击 = 双击，长按后拖动 =
-        拖拽，双指上下滑 = 滚轮。
+        {padMode
+          ? "触控板只上行输入、不传输画面，适合低带宽线路；输入经服务器中转并全程审计。点击触控板聚焦后键盘快捷键才生效。"
+          : "画面与输入经服务器中转并全程审计；点击画面聚焦后键盘快捷键才生效。移动端：点按 = 单击，双击 = 双击，长按后拖动 = 拖拽，双指上下滑 = 滚轮。"}
       </p>
     </div>
   );

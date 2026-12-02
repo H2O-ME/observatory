@@ -20,7 +20,7 @@ from dataclasses import dataclass, field
 from typing import Any, Mapping
 
 from .core.clock import Clock, SYSTEM_CLOCK
-from .core.config import Settings, can_self_update, is_newer
+from .core.config import Settings, can_self_update, is_newer, parse_version
 from .core.log import log_event
 from .link.registry import LinkRegistry
 
@@ -37,6 +37,17 @@ TRANSPORT_POLL = "poll"
 TRANSPORT_NONE = "none"
 
 _CAPTURE_BLOCKING_STATES = frozenset({"blocked", "no_session"})
+
+#: 触控板（仅输入、不传画面）从 0.3.29 起受控端才支持；旧版会忽略 video
+#: 标志继续采屏上行，因此不能向他们开放这个模式。
+CONTROL_INPUT_ONLY_SINCE = "0.3.29"
+
+
+def _supports_input_only(agent_version: str | None) -> bool:
+    try:
+        return parse_version(agent_version or "0.0.0") >= parse_version(CONTROL_INPUT_ONLY_SINCE)
+    except ValueError:
+        return False
 
 
 @dataclass(frozen=True, slots=True)
@@ -204,8 +215,17 @@ def _capabilities(
     capture_state = str((capture or {}).get("state") or "")
     capture_ok = active and capture_state not in _CAPTURE_BLOCKING_STATES
     control_enabled = bool(device.settings.get("control_enabled", True))
+    # 仅输入模式不依赖采屏：只要有一个已登录的交互式会话（worker 存在）即可。
+    session_ok = active and capture_state != "no_session"
     return {
         "control": active and transport == TRANSPORT_WS and control_enabled and capture_ok,
+        "control_input": (
+            active
+            and transport == TRANSPORT_WS
+            and control_enabled
+            and session_ok
+            and _supports_input_only(device.agent_version)
+        ),
         "files": active,
         "screenshot": capture_ok,
         "timeline": True,

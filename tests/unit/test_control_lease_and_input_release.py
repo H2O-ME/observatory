@@ -402,3 +402,49 @@ def test_worker_does_not_pipe_control_frames_without_session() -> None:
     worker._control_session = "tok-live"  # noqa: SLF001
     worker._send_control_frame(frame)  # noqa: SLF001
     assert pipe.sent and pipe.sent[0]["session"] == "tok-live"
+
+
+# ------------------------------------------------ 0.3.29 触控板（仅输入） ---
+def test_input_only_control_skips_capture_but_keeps_lease() -> None:
+    """video=false：不启动采集，但租约/输入/本地 TTL 看守仍在。"""
+
+    worker = _worker()
+    try:
+        worker._start_control(  # noqa: SLF001
+            session="tok-pad", fps=8, quality=40, lease_ms=60_000, video=False
+        )
+        assert worker._control_session == "tok-pad"  # noqa: SLF001
+        assert worker._engine.control_active is False  # noqa: SLF001, union-attr
+        assert worker._control_thread is not None  # noqa: SLF001
+        assert worker._control_thread.is_alive(), "TTL 看守线程仍需运行"  # noqa: SLF001
+    finally:
+        worker._cleanup_control(reason="stop:stop", notify=False)  # noqa: SLF001
+    assert worker._engine.control_active is False  # noqa: SLF001, union-attr
+
+
+def test_relative_mouse_event_uses_delta_move() -> None:
+    """relative 事件只走增量移动，绝不按绝对坐标把光标拽到别处。"""
+
+    from observatory_agent.tasks import input as input_module  # noqa: PLC0415
+
+    calls: list[tuple] = []
+    original_rel = input_module.mouse_move_relative
+    original_abs = input_module.mouse_move
+    try:
+        input_module.mouse_move_relative = lambda dx, dy: calls.append(("rel", dx, dy)) or True  # type: ignore[assignment]
+        input_module.mouse_move = lambda *args, **kwargs: calls.append(("abs",)) or True  # type: ignore[assignment]
+        assert input_module.handle_event(
+            {"kind": "mouse", "action": "move", "relative": True, "dx": 12.6, "dy": -3.2}
+        )
+        assert calls == [("rel", 13, -3)]
+
+        calls.clear()
+        desktop = input_module.VirtualDesktop.from_bounds(left=0, top=0, width=100, height=100)
+        assert input_module.handle_event(
+            {"kind": "mouse", "action": "move", "x": 0.5, "y": 0.5, "normalized": True},
+            desktop=desktop,
+        )
+        assert calls == [("abs",)]
+    finally:
+        input_module.mouse_move_relative = original_rel  # type: ignore[assignment]
+        input_module.mouse_move = original_abs  # type: ignore[assignment]

@@ -641,10 +641,10 @@ export const api = {
   },
 
   // ---- control -------------------------------------------------------
-  grantControl(uid: string, ttlS = 300) {
+  grantControl(uid: string, ttlS = 300, video = true) {
     return request<ControlGrant>(`${devicePath(uid)}/control`, {
       method: "POST",
-      json: { confirm: true, ttl_s: ttlS },
+      json: { confirm: true, ttl_s: ttlS, video },
       opKey: "control.grant",
     });
   },
