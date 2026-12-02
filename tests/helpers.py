@@ -55,6 +55,13 @@ def running_app(tmp_dir: Path) -> Iterator[object]:
 
     HostSplit 默认 fail-closed，TestClient 默认 Host=testserver 会被 404；
     这里统一用 loopback（默认允许）作为 Host。
+
+    CI flake（0.3.29 实录）：用例里 WebSocket 断开与 DELETE 请求让 TestClient
+    在响应返回时取消请求任务，取消点落进 aiosqlite 的 ``connection.close()``，
+    留下一个永不完成的孤儿任务；app 关闭时 NullPool 的 ``dispose()`` 等它，
+    portal 线程 ``join()`` 卡满 3 分钟超时。这里在**请求全部结束后、loop 仍
+    健康时**先手动 dispose 一次 engine，让连接在正常上下文里关干净；lifespan
+    退出时的 dispose 再跑一次就是空操作。
     """
 
     prepare_env(tmp_dir)
@@ -62,8 +69,17 @@ def running_app(tmp_dir: Path) -> Iterator[object]:
 
     from observatory.main import create_app  # noqa: PLC0415
 
-    with TestClient(create_app(), headers={"host": "localhost"}) as client:
-        yield client
+    app = create_app()
+    with TestClient(app, headers={"host": "localhost"}) as client:
+        try:
+            yield client
+        finally:
+            database = getattr(app.state, "db", None)
+            if database is not None:
+                try:
+                    client.portal.call(database.engine.dispose)  # type: ignore[union-attr]
+                except Exception:  # noqa: BLE001 - 夹具清理不得掩盖用例自身的失败
+                    pass
 
 
 def enroll_device(
