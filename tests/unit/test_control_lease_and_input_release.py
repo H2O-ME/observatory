@@ -357,6 +357,27 @@ def test_stale_worker_control_frames_are_dropped_after_stop() -> None:
     assert link.sent == [("tok-live", b"live", 2)]
 
 
+def test_lease_end_drops_queued_control_frames() -> None:
+    """stop/TTL 结束租约时必须清掉链路里排队未发的控制帧。"""
+
+    from observatory_agent.core import runtime as runtime_module  # noqa: PLC0415
+
+    class _FakeLink:
+        def __init__(self) -> None:
+            self.dropped: list[str] = []
+
+        def drop_control_frames(self, token: str) -> None:
+            self.dropped.append(token)
+
+    runtime = runtime_module.ServiceRuntime(service_mode=False)
+    link = _FakeLink()
+    runtime._link = link  # noqa: SLF001
+    runtime._controls["tok-live"] = object()  # type: ignore[assignment] # noqa: SLF001
+
+    runtime._drop_control_lease("tok-live", reason="stop")  # noqa: SLF001
+    assert link.dropped == ["tok-live"]
+
+
 def test_worker_does_not_pipe_control_frames_without_session() -> None:
     """worker 清理后 _control_session 已空：残余帧不再写管道。"""
 

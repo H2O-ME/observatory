@@ -1739,6 +1739,11 @@ class ServiceRuntime:
 
         lease = self._controls.pop(token, None)
         if lease is not None:
+            # 0.3.28：租约结束后排队的控制帧不再发出，避免 stop 之后还在往
+            # 慢上行里塞画面（正是它把 WS 的 keepalive 挤死）。
+            link = self._link
+            if link is not None:
+                link.drop_control_frames(token)
             log.info("控制租约结束 session=%s reason=%s", token, reason)
 
     def _expire_control_leases(self, now: float) -> list[str]:

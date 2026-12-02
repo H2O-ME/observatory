@@ -407,6 +407,10 @@ class Link:
         #: 每会话单槽最新帧 + 独立写任务：拥塞时丢旧帧保新帧，发送带超时上限。
         self._ctrl_pending: dict[str, bytes] = {}
         self._ctrl_tasks: dict[str, asyncio.Task[Any]] = {}
+        #: 每会话最多一帧在途（0.3.28）。写缓冲未排空前绝不再写下一帧；否则
+        #: 超时后继续写会让帧在 socket 缓冲里无界堆积，keepalive ping 被挤在
+        #: 队头，20s pong 超时后整条 WS 被判死。
+        self._ctrl_inflight: dict[str, asyncio.Task[Any]] = {}
         self._ctrl_dropped = 0
         self._last_error = ""
         self._server_version = ""
@@ -656,10 +660,22 @@ class Link:
         return True
 
     async def _ctrl_writer(self, session: str) -> None:
-        """会话控制帧写任务：串行发送最新帧，带超时；断开/载体切换时自清。"""
+        """会话控制帧写任务：串行发送最新帧，最多一帧在途。
+
+        0.3.28：上一帧还卡在写缓冲里时**绝不写下一帧**。旧实现超时后放弃
+        等待却继续写，慢上行下帧会在 socket 缓冲里无界堆积，keepalive ping
+        被挤在队头 → 20s pong 超时 → 整条 WS 被本地判死（真机表现为控制
+        结束十几秒后 code=0 闪断/降级）。
+        """
 
         try:
             while True:
+                inflight = self._ctrl_inflight.get(session)
+                if inflight is not None and not inflight.done():
+                    # 等待排空期间新帧只会替换 _ctrl_pending（单槽合并），
+                    # 排空后循环重取，永远只发最新一帧。
+                    await asyncio.wait({inflight})
+                    continue
                 blob = self._ctrl_pending.pop(session, None)
                 if blob is None:
                     return
@@ -669,10 +685,11 @@ class Link:
                     return
                 try:
                     # 0.3.27：**绝不取消**底层 ws.send。websockets 在写缓冲已满
-                    # 时被取消会把整条连接判死（真机表现：控制一停 WS 立刻
-                    # code=0，设备降级 HTTP）。这里只放弃等待，发送任务继续；
+                    # 时被取消会把整条连接判死。超时只放弃等待，发送任务继续；
                     # 连接真死了由载体循环/keepalive 负责收尾。
                     send_task = asyncio.ensure_future(ws.send(blob))
+                    self._ctrl_inflight[session] = send_task
+                    send_task.add_done_callback(lambda task: self._forget_ctrl_send(session, task))
                     try:
                         await asyncio.wait_for(
                             asyncio.shield(send_task), timeout=CTRL_SEND_TIMEOUT_S
@@ -680,17 +697,11 @@ class Link:
                     except asyncio.TimeoutError:
                         self._ctrl_dropped += 1
                         log.warning(
-                            "控制帧发送超过 %.0fs 未完成，放弃本帧（不取消底层发送）session=%s",
+                            "控制帧发送超过 %.0fs 未完成，暂停后续帧直到排空 session=%s",
                             CTRL_SEND_TIMEOUT_S,
                             session,
                         )
-                        send_task.add_done_callback(
-                            lambda task: task.exception() if not task.cancelled() else None
-                        )
                         return
-                    except asyncio.CancelledError:
-                        send_task.cancel()
-                        raise
                 except asyncio.CancelledError:
                     raise
                 except Exception as exc:  # noqa: BLE001 - 帧丢失只影响实时画面，链路会自愈
@@ -698,13 +709,26 @@ class Link:
                     log.warning("控制帧发送失败 session=%s: %s", session, exc)
                     return
         finally:
-            self._ctrl_pending.pop(session, None)
             self._ctrl_tasks.pop(session, None)
+
+    def _forget_ctrl_send(self, session: str, task: asyncio.Task[Any]) -> None:
+        """在途帧结束：清槽并吞掉异常（连接真死了由载体循环观测）。"""
+
+        if self._ctrl_inflight.get(session) is task:
+            self._ctrl_inflight.pop(session, None)
+        if not task.cancelled():
+            task.exception()
+
+    def drop_control_frames(self, session: str) -> None:
+        """租约结束后丢弃尚未发出的控制帧（在途的那一帧无法撤回）。"""
+
+        self._ctrl_pending.pop(session, None)
 
     def _reset_control_senders(self) -> None:
         """载体切换/断开时清掉在途控制帧与写任务（0.3.16）。"""
 
         self._ctrl_pending.clear()
+        self._ctrl_inflight.clear()
         for task in list(self._ctrl_tasks.values()):
             task.cancel()
         self._ctrl_tasks.clear()
@@ -1169,7 +1193,10 @@ class Link:
             "open_timeout": WS_OPEN_TIMEOUT_S,
             "max_size": WS_MAX_MESSAGE_BYTES,
             "ping_interval": max(10, self._heartbeat_interval_s),
-            "ping_timeout": max(10, self._heartbeat_interval_s),
+            # 0.3.28：上游被一帧控制画面占住时，我们发出的 keepalive ping 要等
+            # 这一帧排空才到服务端，pong 自然晚回。留出两倍心跳的余量，避免
+            # 单帧慢发送被判成死链（服务端仍有 60s 空闲窗口兜底）。
+            "ping_timeout": max(30, self._heartbeat_interval_s * 2),
             header_key: {DEVICE_TOKEN_HEADER: self._token},
         }
         if self._ssl_context is not None:

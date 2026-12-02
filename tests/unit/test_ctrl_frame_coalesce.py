@@ -125,6 +125,86 @@ def test_ws_fast_retry_budget_resets() -> None:
     assert policy.next_ws_retry_delay() == 1
 
 
+def test_inflight_bound_prevents_socket_backlog() -> None:
+    """0.3.28：上一帧没排空前不得写下一帧，否则 socket 缓冲无界堆积。
+
+    真机事故：控制结束十几秒后 WS code=0。根因是每次 8s 超时后继续写新帧，
+    帧在发送缓冲里越积越多，keepalive ping 被挤在队头，20s pong 超时判死。
+    """
+
+    class _SlowWS:
+        def __init__(self) -> None:
+            self.active = 0
+            self.max_active = 0
+            self.sent: list[bytes] = []
+            self.release = asyncio.Event()
+
+        async def send(self, blob: bytes) -> None:
+            self.active += 1
+            self.max_active = max(self.max_active, self.active)
+            try:
+                await self.release.wait()
+                self.sent.append(blob)
+            finally:
+                self.active -= 1
+
+    async def scenario() -> None:
+        link = _make_link()
+        ws = _SlowWS()
+        link._ws = ws
+        link._carrier = "ws"
+        assert await link.send_control_frame("s1", b"f0", ts_ms=0)
+        await asyncio.sleep(0.01)  # 让写任务先取走 f0 并开始发送
+        for i in range(1, 5):
+            assert await link.send_control_frame("s1", f"f{i}".encode(), ts_ms=i)
+        await asyncio.sleep(0.05)
+        assert ws.max_active == 1, "同一会话只能有一帧在途"
+        assert ws.sent == []
+
+        ws.release.set()
+        task = link._ctrl_tasks.get("s1")
+        if task is not None:
+            await asyncio.wait_for(task, 2.0)
+        # 第一帧 + 排空后补发的最新一帧；中间帧全部被合并丢弃。
+        assert len(ws.sent) == 2
+        assert b"f0" in ws.sent[0]
+        assert b"f4" in ws.sent[1]
+        assert ws.max_active == 1
+        assert link._ctrl_dropped == 3
+
+    asyncio.run(scenario())
+
+
+def test_drop_control_frames_clears_pending_after_stop() -> None:
+    """租约结束后，排队中的控制帧不得再写出（在途一帧无法撤回）。"""
+
+    class _BlockedWS:
+        def __init__(self) -> None:
+            self.sent: list[bytes] = []
+            self.release = asyncio.Event()
+
+        async def send(self, blob: bytes) -> None:
+            await self.release.wait()
+            self.sent.append(blob)
+
+    async def scenario() -> None:
+        link = _make_link()
+        ws = _BlockedWS()
+        link._ws = ws
+        link._carrier = "ws"
+        await link.send_control_frame("s1", b"inflight", ts_ms=1)
+        await asyncio.sleep(0.01)  # 让写任务先把 inflight 写进发送
+        await link.send_control_frame("s1", b"pending", ts_ms=2)
+        link.drop_control_frames("s1")
+        ws.release.set()
+        task = link._ctrl_tasks.get("s1")
+        if task is not None:
+            await asyncio.wait_for(task, 2.0)
+        assert len(ws.sent) == 1 and b"inflight" in ws.sent[0], "只允许在途那一帧流出"
+
+    asyncio.run(scenario())
+
+
 def test_no_carrier_returns_false_without_task() -> None:
     async def scenario() -> None:
         link = _make_link()
