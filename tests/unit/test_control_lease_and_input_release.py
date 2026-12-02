@@ -324,3 +324,60 @@ def test_worker_shutdown_releases_inputs() -> None:
     worker._input_state.release_all = lambda: released.append(1) or 0  # type: ignore[method-assign,func-returns-value] # noqa: SLF001
     worker._shutdown()  # noqa: SLF001
     assert released == [1], "worker 退出（管道断开/注销）也必须释放按键"
+
+
+# ------------------------------------------------ 0.3.27 stop 后残余控制帧 ---
+def test_stale_worker_control_frames_are_dropped_after_stop() -> None:
+    """服务进程只转发仍在租约表里的 session 的控制帧。
+
+    真机事故：stop 处理后 worker 采集线程还会多跑几帧，旧实现继续把它们写进
+    WS；慢上行下写缓冲打满，整条 WS 以 code=0 断开、设备降级 HTTP。
+    """
+
+    from observatory_agent.core import runtime as runtime_module  # noqa: PLC0415
+
+    class _FakeLink:
+        def __init__(self) -> None:
+            self.sent: list[tuple[str, bytes, int | None]] = []
+
+        async def send_control_frame(self, session: str, payload: bytes, *, ts_ms: int | None = None) -> bool:
+            self.sent.append((session, payload, ts_ms))
+            return True
+
+    runtime = runtime_module.ServiceRuntime(service_mode=False)
+    link = _FakeLink()
+    runtime._link = link  # noqa: SLF001
+    runtime._controls.clear()  # noqa: SLF001
+
+    asyncio.run(runtime._on_worker_ctrl({"session": "tok-ended", "ts_ms": 1}, b"stale"))  # noqa: SLF001
+    assert link.sent == [], "租约已结束的 worker 控制帧不得进入链路"
+
+    runtime._controls["tok-live"] = object()  # type: ignore[assignment] # noqa: SLF001
+    asyncio.run(runtime._on_worker_ctrl({"session": "tok-live", "ts_ms": 2}, b"live"))  # noqa: SLF001
+    assert link.sent == [("tok-live", b"live", 2)]
+
+
+def test_worker_does_not_pipe_control_frames_without_session() -> None:
+    """worker 清理后 _control_session 已空：残余帧不再写管道。"""
+
+    from types import SimpleNamespace  # noqa: PLC0415
+
+    class _Pipe:
+        def __init__(self) -> None:
+            self.sent: list[dict] = []
+
+        def send(self, header: dict, payload: bytes = b"") -> None:
+            self.sent.append(header)
+
+    worker = _worker()
+    pipe = _Pipe()
+    worker._pipe = pipe  # noqa: SLF001
+    frame = SimpleNamespace(device_ts_ms=1, payload=b"x", width=1, height=1, kind="screen", score=0)
+
+    worker._control_session = ""  # noqa: SLF001
+    worker._send_control_frame(frame)  # noqa: SLF001
+    assert pipe.sent == []
+
+    worker._control_session = "tok-live"  # noqa: SLF001
+    worker._send_control_frame(frame)  # noqa: SLF001
+    assert pipe.sent and pipe.sent[0]["session"] == "tok-live"

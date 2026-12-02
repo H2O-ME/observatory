@@ -281,6 +281,17 @@ async def link_ws(websocket: WebSocket) -> None:
                     await websocket.close(code=CLOSE_IDLE, reason="no uplink for stale window")
                 break
             if message.get("type") == "websocket.disconnect":
+                # 0.3.27：断开码/原因必须落日志。此前 break 静默退出，生产上
+                # 只能看到 session.closed，无法区分客户端正常关闭、网络重置
+                # 还是 keepalive 超时。
+                log_event(
+                    log,
+                    logging.INFO,
+                    "link.ws.disconnect",
+                    device_id=identity.device_id,
+                    code=message.get("code"),
+                    reason=message.get("reason") or "",
+                )
                 break
             text = message.get("text")
             blob = message.get("bytes")

@@ -922,6 +922,11 @@ class ServiceRuntime:
         session = str(header.get("session") or "")
         if link is None or not session:
             return
+        # 0.3.27：租约已结束/被替换的 worker 控制帧一律丢弃。worker 的采集线程
+        # 可能比 stop 晚几秒退出；旧实现继续把这些帧写进 WS，慢上行下会把写
+        # 缓冲打满（真机表现：控制结束数秒后整条 WS code=0 断开）。
+        if session not in self._controls:
+            return
         sent = await link.send_control_frame(session, payload, ts_ms=int(header.get("ts_ms") or 0) or None)
         if not sent:
             log.debug("控制帧未发送（当前载体不支持或已断开）session=%s", session)
@@ -2029,7 +2034,8 @@ class WorkerRuntime:
             log.warning("发送采集帧失败：%s", exc)
 
     def _send_control_frame(self, frame: Any) -> None:
-        if self._pipe is None:
+        # 0.3.27：租约结束后采集线程可能还会多跑一帧；别再把它塞进管道。
+        if self._pipe is None or not self._control_session:
             return
         header = {
             "t": "ctrl",

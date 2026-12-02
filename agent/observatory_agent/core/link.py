@@ -103,7 +103,14 @@ WS_CLOSE_RATE_LIMITED: Final[int] = 4429
 
 #: WS 失败后的重连退避序列；最后一项封顶重复使用。
 RECONNECT_DELAYS_S: Final[tuple[float, ...]] = (2, 5, 10, 20, 30, 60, 120)
+#: WS 断开后优先原地重试的短退避（0.3.27）：一次瞬时断链不应该让设备降级到
+#: HTTP 干等 120s 才探测。三次都失败才落 HTTP；HTTP 阶段仍按原策略探测。
+WS_FAST_RETRY_DELAYS_S: Final[tuple[float, ...]] = (1, 3, 5)
+#: WS 稳定运行超过这么久，才认为"上一次断链已恢复"，重置快速重试计数。
+WS_STABLE_S: Final[float] = 15.0
 #: 单条控制帧的最长等待（0.3.16）：超过即视为拥塞丢帧，绝不拖住链路循环。
+#: 注意：超时只放弃**等待**，绝不取消底层 ws.send——websockets 在写缓冲满时
+#: 取消 send 会把整条连接弄坏（表现为 code=0 异常断开）。
 CTRL_SEND_TIMEOUT_S: Final[float] = 8.0
 #: HTTP 载体稳定后向上探测 WS 的间隔：120s 起 ×2，封顶 1800s。
 PROBE_BASE_S: Final[float] = 120.0
@@ -186,9 +193,11 @@ class CarrierPolicy:
     """
 
     reconnect_delays_s: tuple[float, ...] = RECONNECT_DELAYS_S
+    ws_retry_delays_s: tuple[float, ...] = WS_FAST_RETRY_DELAYS_S
     probe_base_s: float = PROBE_BASE_S
     probe_max_s: float = PROBE_MAX_S
     _failure_index: int = field(default=0, init=False)
+    _ws_retry_index: int = field(default=0, init=False)
     _probe_attempt: int = field(default=0, init=False)
 
     def next_reconnect_delay(self) -> float:
@@ -204,6 +213,20 @@ class CarrierPolicy:
         """通道成功工作一次后回到最短退避。"""
 
         self._failure_index = 0
+
+    def next_ws_retry_delay(self) -> float | None:
+        """WS 断开后原地重连的短退避；用尽后返回 ``None``（该落 HTTP 了）。"""
+
+        if self._ws_retry_index >= len(self.ws_retry_delays_s):
+            return None
+        delay = self.ws_retry_delays_s[self._ws_retry_index]
+        self._ws_retry_index += 1
+        return delay
+
+    def reset_ws_retry(self) -> None:
+        """WS 已稳定运行或已切回 HTTP：下一次断链重新获得快速重试额度。"""
+
+        self._ws_retry_index = 0
 
     def next_probe_delay(self) -> float:
         """下一次探测 WS 的间隔：base ×2 递增，封顶 ``probe_max_s``。"""
@@ -645,7 +668,29 @@ class Link:
                     self._ctrl_dropped += 1
                     return
                 try:
-                    await asyncio.wait_for(ws.send(blob), timeout=CTRL_SEND_TIMEOUT_S)
+                    # 0.3.27：**绝不取消**底层 ws.send。websockets 在写缓冲已满
+                    # 时被取消会把整条连接判死（真机表现：控制一停 WS 立刻
+                    # code=0，设备降级 HTTP）。这里只放弃等待，发送任务继续；
+                    # 连接真死了由载体循环/keepalive 负责收尾。
+                    send_task = asyncio.ensure_future(ws.send(blob))
+                    try:
+                        await asyncio.wait_for(
+                            asyncio.shield(send_task), timeout=CTRL_SEND_TIMEOUT_S
+                        )
+                    except asyncio.TimeoutError:
+                        self._ctrl_dropped += 1
+                        log.warning(
+                            "控制帧发送超过 %.0fs 未完成，放弃本帧（不取消底层发送）session=%s",
+                            CTRL_SEND_TIMEOUT_S,
+                            session,
+                        )
+                        send_task.add_done_callback(
+                            lambda task: task.exception() if not task.cancelled() else None
+                        )
+                        return
+                    except asyncio.CancelledError:
+                        send_task.cancel()
+                        raise
                 except asyncio.CancelledError:
                     raise
                 except Exception as exc:  # noqa: BLE001 - 帧丢失只影响实时画面，链路会自愈
@@ -926,7 +971,10 @@ class Link:
         )
         try:
             while not self._closing:
-                # 1) 首选 WS。连不上/断开都直接落到 HTTP（"ws 失败→http"）。
+                # 1) 首选 WS。瞬时断链先原地短退避重试几次；连续失败才落 HTTP。
+                #    0.3.27 真机事故：控制结束的瞬时 reset 曾让设备直接降级到
+                #    HTTP 并干等 120s 才探测 WS，控制台看到"仅轮询"一两分钟。
+                ws_started = asyncio.get_running_loop().time()
                 try:
                     await self._run_ws(policy)
                 except LinkAuthError as exc:
@@ -945,15 +993,27 @@ class Link:
                     continue
                 except LinkUnavailable as exc:
                     self._last_error = f"ws: {exc}"
-                    log.warning("WS 载体不可用（%s），降级到 HTTP 长轮询", exc)
+                    log.warning("WS 载体不可用（%s），准备重试", exc)
                 except LinkError as exc:
                     self._last_error = f"ws: {exc}"
-                    log.warning("WS 载体错误（%s），降级到 HTTP 长轮询", exc)
+                    log.warning("WS 载体错误（%s），准备重试", exc)
                 except Exception as exc:  # noqa: BLE001 — 兜底：见下方 HTTP 段同款注释
                     self._last_error = f"ws: {exc}"
-                    log.exception("WS 阶段未预期异常（%s），降级到 HTTP 长轮询", exc)
+                    log.exception("WS 阶段未预期异常（%s），准备重试", exc)
                 if self._closing:
                     return
+
+                # 稳定跑过一段时间的连接断掉后，重新获得快速重试额度；刚连上
+                # 就被踢（协议/代理层问题）则消耗额度，避免无限 WS 重连打转。
+                if asyncio.get_running_loop().time() - ws_started >= WS_STABLE_S:
+                    policy.reset_ws_retry()
+                retry_delay = policy.next_ws_retry_delay()
+                if retry_delay is not None:
+                    log.warning("WS 断开，%.0fs 后优先重连 WS（快速重试）", retry_delay)
+                    await asyncio.sleep(retry_delay)
+                    continue
+                log.warning("WS 连续重连失败，降级到 HTTP 长轮询")
+                policy.reset_ws_retry()
 
                 # 2) HTTP 长轮询；返回值表示是否探测成功、可以切回 WS。
                 try:
@@ -981,6 +1041,7 @@ class Link:
                     return
                 if upgraded:
                     log.info("WS 探测成功，切回 WebSocket 载体")
+                    policy.reset_ws_retry()
                     continue
         except asyncio.CancelledError:
             raise

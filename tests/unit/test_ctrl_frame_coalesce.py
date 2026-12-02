@@ -77,17 +77,27 @@ def test_slow_sender_drops_stale_frames_keeps_streaming() -> None:
 
 
 def test_send_timeout_drops_frame_not_link(monkeypatch) -> None:
-    """发送挂起超过上限：丢这一帧并退出写任务，链路本体不受影响。"""
+    """发送挂起超过上限：放弃等待并退出写任务，但**绝不取消**底层 ws.send。
+
+    0.3.27 真机事故：取消写缓冲已满的 ws.send 会让 websockets 把整条连接判死，
+    表现为控制结束后 WS code=0 断开、设备降级到 HTTP 轮询。这里断言底层发送
+    任务没有被取消，链路清理交给载体循环。
+    """
 
     monkeypatch.setattr(link_mod, "CTRL_SEND_TIMEOUT_S", 0.05)
 
     class _StuckWS:
         def __init__(self) -> None:
             self.sent: list[bytes] = []
+            self.send_cancelled = False
 
         async def send(self, blob: bytes) -> None:
             self.sent.append(blob)
-            await asyncio.sleep(10)  # 永远发不完
+            try:
+                await asyncio.sleep(10)  # 永远发不完
+            except asyncio.CancelledError:
+                self.send_cancelled = True
+                raise
 
     async def scenario() -> None:
         link = _make_link()
@@ -100,8 +110,19 @@ def test_send_timeout_drops_frame_not_link(monkeypatch) -> None:
         await asyncio.wait_for(task, 2.0)  # 超时后写任务自己结束，不悬挂
         assert link._ctrl_dropped == 1
         assert "s1" not in link._ctrl_tasks
+        # 关键：底层发送仍在进行，没有被 wait_for 取消。
+        assert ws.send_cancelled is False
 
     asyncio.run(scenario())
+
+
+def test_ws_fast_retry_budget_resets() -> None:
+    """一次瞬时断链先给 1/3/5s 原地重试，用尽才降级；稳定后额度重置。"""
+
+    policy = link_mod.CarrierPolicy()
+    assert [policy.next_ws_retry_delay() for _ in range(4)] == [1, 3, 5, None]
+    policy.reset_ws_retry()
+    assert policy.next_ws_retry_delay() == 1
 
 
 def test_no_carrier_returns_false_without_task() -> None:
