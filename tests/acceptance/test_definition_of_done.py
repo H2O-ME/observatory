@@ -800,6 +800,8 @@ def test_a13_capabilities_are_exact() -> None:
     online = context.snapshot(_device())
     assert online["capabilities"] == {
         "control": True,
+        # 0.3.29 新增：默认 agent 版本(0.3.0)不支持仅输入模式
+        "control_input": False,
         "files": True,
         "screenshot": True,
         "timeline": True,
@@ -809,6 +811,7 @@ def test_a13_capabilities_are_exact() -> None:
 
     disabled = context.snapshot(_device(settings={"control_enabled": False}))
     assert disabled["capabilities"]["control"] is False
+    assert disabled["capabilities"]["control_input"] is False
 
     context.latest_agent_version = "0.3.1"
     assert context.snapshot(_device(agent_version="0.3.0"))["capabilities"]["update"] is True
