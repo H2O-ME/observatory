@@ -163,10 +163,13 @@ def test_worker_drops_expired_before_queueing(monkeypatch) -> None:
     submitted: list[tuple] = []
     worker._executor.submit = lambda fn, *a: submitted.append((fn, a))  # type: ignore[method-assign] # noqa: SLF001
 
-    # 第一次读时钟 = 接收时刻；第二次读时钟已经过去 60s（预算 10ms）。
+    # 预算从**读取时的真实时钟**起算。注入计数器而非固定序列：只要本用例
+    # 再有别的线程读时钟，固定序列就会错位，而这里要测的是"立刻超时"。
     now = runtime_module._monotonic_ms()  # noqa: SLF001
-    ticks = iter([now - 60_000, now])
-    monkeypatch.setattr(runtime_module, "_monotonic_ms", lambda: next(ticks, now))
+    offset = iter(range(1_000_000))
+    monkeypatch.setattr(
+        runtime_module, "_monotonic_ms", lambda: now + next(offset) * 60_000
+    )
 
     worker._submit_command({"command_id": "late", "type": "files", "deadline_ms": 10, "payload": {}})  # noqa: SLF001
     assert submitted, "超时命令也要回执"
