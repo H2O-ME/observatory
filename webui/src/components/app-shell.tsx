@@ -345,7 +345,7 @@ function MoreSheet({
         </SheetHeader>
 
         <div className="flex flex-col gap-0.5 px-3">
-          {NAV.slice(4).map((entry) => {
+          {NAV.filter((entry) => !DOCK_ROUTES.includes(entry.to)).map((entry) => {
             const Icon = entry.icon;
             const isActive = active(entry.to);
             return (

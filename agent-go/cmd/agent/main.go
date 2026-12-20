@@ -1,0 +1,347 @@
+// observatory-agent Go 版入口（阶段 1：协议兼容最小原型）。
+//
+//	(no args)        SCM 拉起 → 服务模式；前台执行 → console 模式
+//	--console        前台运行（调试）
+//	--install        安装/更新服务注册（需要管理员；--base-url/--enroll-code 落盘）
+//	--uninstall      本地卸载：停服务、删注册、删安装文件（保留数据目录）
+//	--purge          与 --uninstall 连用：连数据目录（config/状态/日志）一起删
+//	--start/--stop   启动/停止服务
+//	--status         服务状态
+//	--version/--doctor  不依赖 SCM 状态的现场诊断
+package main
+
+import (
+	"context"
+	"flag"
+	"fmt"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"strings"
+	"syscall"
+	"time"
+
+	"golang.org/x/sys/windows/svc"
+
+	"github.com/H2O-ME/observatory/agent-go/internal/app"
+	"github.com/H2O-ME/observatory/agent-go/internal/config"
+	"github.com/H2O-ME/observatory/agent-go/internal/service"
+)
+
+func main() {
+	version := flag.Bool("version", false, "显示版本号")
+	console := flag.Bool("console", false, "前台运行（调试用）")
+	install := flag.Bool("install", false, "安装/更新服务注册（需要管理员）")
+	uninstall := flag.Bool("uninstall", false, "本地卸载（需要管理员）")
+	purge := flag.Bool("purge", false, "卸载时连数据目录一起删除")
+	start := flag.Bool("start", false, "启动服务")
+	stop := flag.Bool("stop", false, "停止服务")
+	status := flag.Bool("status", false, "查看服务状态")
+	doctor := flag.Bool("doctor", false, "打印诊断信息")
+	baseURLs := urlFlag("base-url", "服务器地址（可多次）")
+	enrollCode := flag.String("enroll-code", "", "部署准入密钥（可选；对应服务端 OBS_ENROLL_KEY）")
+	exePath := flag.String("exe", "", "注册服务时使用的可执行文件路径")
+	flag.Parse()
+
+	if *version {
+		fmt.Println(app.ResolveVersion())
+		return
+	}
+	if *doctor {
+		os.Exit(runDoctor())
+	}
+	if *install {
+		os.Exit(runInstall(*baseURLs, *enrollCode, *exePath))
+	}
+	if *uninstall {
+		os.Exit(runUninstall(*purge))
+	}
+	if *start || *stop || *status {
+		os.Exit(runServiceAction(*start, *stop))
+	}
+
+	if *console {
+		os.Exit(runConsole())
+	}
+	// 裸启动：SCM 拉起 → 服务模式；否则回退 console（Python 同语义）。
+	if isSvc, err := service.IsWindowsService(); err == nil && isSvc {
+		os.Exit(runAsService())
+	}
+	os.Exit(runConsole())
+}
+
+// runAgent 构建并阻塞运行 App（console/服务共用）。
+func runAgent(ctx context.Context, console bool) error {
+	a, err := app.Build(console)
+	if err != nil {
+		return err
+	}
+	defer a.Logger.Close()
+	a.Logger.Infof("agent 启动（版本 %s，boot %s，console=%v）", a.Version, a.BootID, console)
+	return a.Run(ctx)
+}
+
+func runConsole() int {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	if err := runAgent(ctx, true); err != nil {
+		fmt.Fprintf(os.Stderr, "运行失败：%v\n", err)
+		return 1
+	}
+	return 0
+}
+
+func runAsService() int {
+	done := make(chan int, 1)
+	err := service.Host(func(sc *service.StopContext) error {
+		if aerr := runAgent(sc.Context(), false); aerr != nil && sc.Context().Err() == nil {
+			done <- 1
+			return aerr
+		}
+		done <- 0
+		return nil
+	})
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "服务宿主失败：%v\n", err)
+		return 1
+	}
+	return <-done
+}
+
+func runInstall(baseURLs []string, enrollCode, exePath string) int {
+	paths := config.ResolvePaths("")
+	cfg, err := config.Load(paths)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "安装失败：读配置 %v\n", err)
+		return 1
+	}
+	changed := false
+	if len(baseURLs) > 0 {
+		cfg.BaseUrls = baseURLs
+		changed = true
+	}
+	if code := trimSpace(enrollCode); code != "" {
+		cfg.EnrollKey = code
+		changed = true
+	}
+	if changed {
+		if err := cfg.Save(paths); err != nil {
+			fmt.Fprintf(os.Stderr, "安装失败：写配置 %v\n", err)
+			return 1
+		}
+	}
+	target := exePath
+	if target == "" {
+		self, err := os.Executable()
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "安装失败：%v\n", err)
+			return 1
+		}
+		target, _ = filepath.Abs(self)
+	}
+	if err := service.Install(target); err != nil {
+		fmt.Fprintf(os.Stderr, "安装服务失败：%v\n", err)
+		return 1
+	}
+	started := false
+	if serr := service.Start(); serr != nil {
+		fmt.Fprintf(os.Stderr, "服务已注册但启动失败：%v\n", serr)
+	} else {
+		started = true
+	}
+	fmt.Printf("版本：%s\n", app.ResolveVersion())
+	fmt.Printf("设备标识：%s\n", cfg.DeviceUID)
+	fmt.Printf("服务器：%s\n", joinURLs(cfg.BaseUrls))
+	fmt.Printf("服务启动：%s\n", boolText(started, "成功", "未确认（请查看服务状态）"))
+	if !started {
+		return 1
+	}
+	return 0
+}
+
+// runUninstall 阶段 1 简版（COMPATIBILITY.md 偏离项）：stop → remove → 删安装文件。
+// --purge 连数据目录一起删（对齐 install.ps1 卸载行为：无条件删 $DataDir）。
+func runUninstall(purge bool) int {
+	if ok, err := service.Stop(); err != nil {
+		fmt.Fprintf(os.Stderr, "停止服务失败：%v\n", err)
+	} else if !ok {
+		fmt.Fprintln(os.Stderr, "服务未在 60s 内停止，继续卸载")
+	}
+	removed, err := service.Remove()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "删除服务失败：%v\n", err)
+		return 1
+	}
+	_ = removed
+
+	paths := config.ResolvePaths("")
+	installDir := paths.InstallDir
+	exe, exeErr := os.Executable()
+	if exeErr == nil {
+		installDir, _ = filepath.Abs(filepath.Dir(exe))
+	}
+	// 删安装目录内容（不删正在运行的 exe 本身——进程已停，可删）。
+	removeTree(installDir)
+	if purge {
+		removeTree(paths.DataDir)
+	}
+	fmt.Printf("已卸载（安装目录 %s%s）\n", installDir, boolText(purge, "，数据目录已一并删除", ""))
+	return 0
+}
+
+func runServiceAction(doStart, doStop bool) int {
+	switch {
+	case doStart:
+		if err := service.Start(); err != nil {
+			fmt.Fprintf(os.Stderr, "启动失败：%v\n", err)
+			return 1
+		}
+		fmt.Println("服务已启动")
+		return 0
+	case doStop:
+		ok, err := service.Stop()
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "停止失败：%v\n", err)
+			return 1
+		}
+		if ok {
+			fmt.Println("服务已停止")
+			return 0
+		}
+		return 1
+	default:
+		st, exists, err := service.Status()
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "查询失败：%v\n", err)
+			return 1
+		}
+		fmt.Printf("版本：%s\n", app.ResolveVersion())
+		if !exists {
+			fmt.Println("服务状态：未安装")
+			return 0
+		}
+		fmt.Printf("服务状态：%s\n", stateName(st.State))
+		fmt.Printf("服务 PID：%d\n", st.ProcessId)
+		return 0
+	}
+}
+
+func runDoctor() int {
+	paths := config.ResolvePaths("")
+	cfg, err := config.Load(paths)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "读配置失败：%v\n", err)
+		return 1
+	}
+	exe, _ := os.Executable()
+	dataExists := true
+	if _, err := os.Stat(paths.DataDir); err != nil {
+		dataExists = false
+	}
+	fmt.Printf("版本            : %s\n", app.ResolveVersion())
+	fmt.Printf("可执行文件      : %s\n", exe)
+	fmt.Printf("安装目录        : %s\n", paths.InstallDir)
+	fmt.Printf("数据目录        : %s (存在=%v)\n", paths.DataDir, dataExists)
+	fmt.Printf("配置文件        : %s\n", paths.ConfigPath)
+	fmt.Printf("设备标识        : %s\n", cfg.DeviceUID)
+	fmt.Printf("已注册          : %s\n", boolText(cfg.Token != "", "是", "否"))
+	fmt.Printf("准入密钥        : %s\n", boolText(cfg.EnrollKey != "", "已配置", "未配置（服务端开放注册）"))
+	fmt.Printf("服务器地址      : %s\n", joinURLs(cfg.BaseUrls))
+	fmt.Printf("心跳间隔        : %ds\n", cfg.HeartbeatIntervalS())
+	st, exists, serr := service.Status()
+	if serr != nil {
+		fmt.Printf("服务状态        : 读取失败: %v\n", serr)
+	} else if !exists {
+		fmt.Println("服务状态        : 未安装")
+	} else {
+		fmt.Printf("服务状态        : state=%d pid=%d\n", st.State, st.ProcessId)
+	}
+	return 0
+}
+
+// ---- 小工具 -------------------------------------------------------------
+
+func removeTree(root string) {
+	if root == "" {
+		return
+	}
+	// 给刚退出的服务进程留一点释放句柄的时间。
+	for i := 0; i < 10; i++ {
+		if err := os.RemoveAll(root); err == nil {
+			return
+		}
+		time.Sleep(time.Second)
+	}
+}
+
+func stateName(s svc.State) string {
+	switch s {
+	case svc.Stopped:
+		return "已停止"
+	case svc.StartPending:
+		return "启动中"
+	case svc.StopPending:
+		return "停止中"
+	case svc.Running:
+		return "运行中"
+	case svc.ContinuePending:
+		return "恢复中"
+	case svc.PausePending:
+		return "暂停中"
+	case svc.Paused:
+		return "已暂停"
+	default:
+		return fmt.Sprintf("state=%d", uint32(s))
+	}
+}
+
+func boolText(cond bool, yes, no string) string {
+	if cond {
+		return yes
+	}
+	return no
+}
+
+// urlFlag 支持重复出现的字符串选项（flag 包原生没有 multi-value）。
+type urlList []string
+
+func (l *urlList) String() string { return strings.Join(*l, ", ") }
+
+func (l *urlList) Set(v string) error {
+	if v = trimSpace(v); v != "" {
+		*l = append(*l, v)
+	}
+	return nil
+}
+
+func urlFlag(name, help string) *urlList {
+	l := new(urlList)
+	flag.Var(l, name, help)
+	return l
+}
+
+func joinURLs(urls []string) string {
+	out := ""
+	for i, u := range urls {
+		if i > 0 {
+			out += ", "
+		}
+		out += u
+	}
+	return out
+}
+
+func trimSpace(s string) string {
+	start, end := 0, len(s)
+	for start < end && isSpace(s[start]) {
+		start++
+	}
+	for end > start && isSpace(s[end-1]) {
+		end--
+	}
+	return s[start:end]
+}
+
+func isSpace(c byte) bool {
+	return c == ' ' || c == '\t' || c == '\r' || c == '\n'
+}

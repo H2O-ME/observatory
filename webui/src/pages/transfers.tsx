@@ -1,5 +1,6 @@
 import { useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { Link } from "react-router-dom";
 import { Download, RefreshCw, RotateCcw, Trash2 } from "lucide-react";
 
 import { EmptyBlock, ErrorBlock, LoadingBlock } from "@/components/async-state";
@@ -152,7 +153,14 @@ export function TransfersPage() {
                         ) : null}
                       </div>
                       <div className="mt-1 min-w-0 truncate text-xs text-muted-foreground">
-                        {item.device_name || item.device_uid} · <span className="font-mono">{item.path}</span>
+                        <Link
+                          to={`/device/${encodeURIComponent(item.device_uid)}/files`}
+                          className="text-muted-foreground no-underline hover:text-foreground"
+                          title="返回该设备的文件管理"
+                        >
+                          {item.device_name || item.device_uid}
+                        </Link>{" "}
+                        · <span className="font-mono">{item.path}</span>
                       </div>
                       {active ? (
                         <Progress className="mt-2 max-w-md" value={percent(item)} aria-label="取回进度" />

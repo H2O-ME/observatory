@@ -58,6 +58,10 @@ def apply_agent_report(
 
     if "agent_version" in body:
         update("agent_version", _clean(body.get("agent_version"), _AGENT_VERSION_LEN))
+    if "agent_impl" in body:
+        update("agent_impl", _clean(body.get("agent_impl"), 16).lower())
+    if "host_uid" in body:
+        update("host_uid", _clean(body.get("host_uid"), 64).upper())
     if "boot_id" in body:
         previous = getattr(device, "boot_id", "") or ""
         boot_id = _clean(body.get("boot_id"), _BOOT_ID_LEN)

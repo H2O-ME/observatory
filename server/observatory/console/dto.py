@@ -161,6 +161,7 @@ def device_out(
     state: dict[str, Any],
     effective_settings: dict[str, Any],
     latest_frame_id: int | None = None,
+    go_companion: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """One device row, with a device-safe settings view (A4)."""
 
@@ -172,6 +173,11 @@ def device_out(
         "os_version": str(_pick(device, "os_version") or ""),
         "arch": str(_pick(device, "arch") or ""),
         "agent_version": str(_pick(device, "agent_version") or ""),
+        # v12 并存标记：""/python = 现有受控端，go = Go 阶段 1 受控端。
+        "agent_impl": str(getattr(device, "agent_impl", "") or ""),
+        "host_uid": str(getattr(device, "host_uid", "") or ""),
+        # 同机 Go 伴生受控端摘要（主机卡片显示 go 标签用）；仅主机记录非空。
+        "go": go_companion,
         # Presence is the single live judgement (C4): after N2 the DB column can
         # still say 2 until the next migration touch, while the active v3 session
         # already speaks protocol 3. Report what is actually connected.

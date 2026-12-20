@@ -1,0 +1,246 @@
+// WebSocket 载体（link.py:990-1151 的移植）：连接 → hello → 收发。
+// 信封走文本帧（JSON）；二进制帧只用于实时控制画面，下行的未知二进制记日志忽略。
+package link
+
+import (
+	"context"
+	"errors"
+	"log"
+	"net/http"
+	"strings"
+	"time"
+
+	"github.com/gorilla/websocket"
+
+	"github.com/H2O-ME/observatory/agent-go/internal/envelope"
+)
+
+// WS 关闭码（W1 服务端语义，link.py:97-102）。
+const (
+	WSCloseUnauthorized = 4401
+	WSCloseGone         = 4410
+	WSCloseGoneLegacy   = 4002
+	WSCloseRateLimited  = 4429
+)
+
+// mapWSHandshake 握手失败映射：401/403/410 是鉴权/终态，不做域名轮换。
+func mapWSHandshake(status int, err error) *Error {
+	switch status {
+	case 401, 403:
+		return AuthError("WS 握手鉴权失败 HTTP %d", status)
+	case 410:
+		return GoneError("WS 握手被拒：设备已卸载（410）")
+	case 0:
+		return Unavailable("WS 连接失败: %v", err)
+	default:
+		return Unavailable("WS 握手失败 HTTP %d", status)
+	}
+}
+
+// mapWSClose 收到/发送失败时的关闭码映射（link.py:255-288）。
+func mapWSClose(err error) *Error {
+	var ce *websocket.CloseError
+	if errors.As(err, &ce) {
+		switch ce.Code {
+		case WSCloseUnauthorized:
+			return AuthError("WS 被服务端以 4401 关闭：令牌失效")
+		case WSCloseGone, WSCloseGoneLegacy:
+			return GoneError("WS 被服务端以 %d 关闭：设备已卸载", ce.Code)
+		case WSCloseRateLimited:
+			return RateLimited(5, "WS 被服务端以 4429 关闭：触发限流")
+		}
+		return Unavailable("WS 断开 code=%d", ce.Code)
+	}
+	if websocket.IsCloseError(err, websocket.CloseNormalClosure, websocket.CloseGoingAway) {
+		return Unavailable("WS 对端正常关闭")
+	}
+	return Unavailable("WS 错误: %v", err)
+}
+
+// wsURL base url → ws(s):// + WSPath（link.py:1133-1138）。
+func wsURL(base string) string {
+	switch {
+	case strings.HasPrefix(base, "https://"):
+		return "wss://" + strings.TrimPrefix(base, "https://") + WSPath
+	case strings.HasPrefix(base, "http://"):
+		return "ws://" + strings.TrimPrefix(base, "http://") + WSPath
+	default:
+		return base + WSPath
+	}
+}
+
+// openWS 连接 WS 载体；按线路列表轮换（连接层失败才轮换，401/410 不轮换）。
+func (l *Link) openWS(ctx context.Context) (*websocket.Conn, error) {
+	bases := l.client.BaseURLs()
+	if len(bases) == 0 {
+		return nil, Unavailable("没有配置服务器线路，无法连接 WS")
+	}
+	l.mu.Lock()
+	hb := l.heartbeatS
+	token := l.client.Token()
+	l.mu.Unlock()
+	if hb < 10 {
+		hb = 10
+	}
+	dialer := websocket.Dialer{
+		HandshakeTimeout:  WSOpenTimeS,
+		ReadBufferSize:    4096,
+		EnableCompression: false,
+	}
+	var lastErr error
+	for range max(1, len(bases)) {
+		base := l.client.currentBase()
+		url := wsURL(base)
+		log.Printf("连接 WebSocket 载体: %s", url)
+		hdr := http.Header{DeviceTokenHeader: []string{token}}
+		ws, resp, err := dialer.DialContext(ctx, url, hdr)
+		if err == nil {
+			return ws, nil
+		}
+		if resp != nil {
+			mapped := mapWSHandshake(resp.StatusCode, err)
+			if mapped.Kind != KindUnavailable {
+				return nil, mapped // 鉴权/终态不轮换
+			}
+			lastErr = err
+			l.client.rotateBase()
+			continue
+		}
+		lastErr = err
+		l.client.rotateBase()
+	}
+	return nil, Unavailable("WS 全部线路不可达: %v", lastErr)
+}
+
+// runWS 跑一轮 WS 会话：连接 → hello → 收发，直到断开或出错（link.py:990-1016）。
+// 正常返回表示"连上过但被对端关闭"；错误表示连不上/鉴权失败/被卸载。
+func (l *Link) runWS(ctx context.Context) error {
+	ws, err := l.openWS(ctx)
+	if err != nil {
+		return err
+	}
+	l.mu.Lock()
+	l.policy.ResetAfterConnect()
+	l.mu.Unlock()
+	l.setCarrier("ws", "websocket 已连接")
+	// 首条上行 hello（经 outbox，与回执/事件走完全相同的路径）。
+	if err := l.sendHello(); err != nil {
+		_ = ws.Close()
+		l.setCarrier("", "hello 入队失败")
+		return Unavailable("hello 入队失败: %v", err)
+	}
+	// 每连接的"已发送"集合：mark_sent 只避免同一连接内重复写；断线重连后
+	// 全部回到未发送（服务端按信封 id 去重 = 至少一次）。
+	// gorilla/websocket 只允许单写者：初始 flush（含 hello）与写泵里的 flush
+	// 必须串行——历史上 hello 放 goroutine 里并发 flush，直接触发
+	// "concurrent write to websocket connection" panic。
+	sent := make(map[string]bool)
+	if err := l.flushWS(ws, sent); err != nil {
+		_ = ws.Close()
+		l.setCarrier("", "websocket 断开")
+		return err
+	}
+
+	// 读泵：下行 → onDownlink；错误 → 通知主循环。
+	readErrCh := make(chan error, 1)
+	go func() {
+		for {
+			_, raw, err := ws.ReadMessage()
+			if err != nil {
+				readErrCh <- mapWSClose(err)
+				return
+			}
+			if l.isClosing() {
+				readErrCh <- Closed()
+				return
+			}
+			l.handleWSMessage(raw)
+		}
+	}()
+
+	// 写泵：唤醒或定期 flush outbox 未发送条目（心跳/回执经 Send 入 outbox）。
+	ticker := time.NewTicker(time.Second)
+	defer ticker.Stop()
+	var firstErr error
+wsLoop:
+	for !l.isClosing() {
+		select {
+		case <-ctx.Done():
+			firstErr = Unavailable("请求被取消: %v", ctx.Err())
+			break wsLoop
+		case err := <-readErrCh:
+			if firstErr == nil {
+				firstErr = err
+			}
+			break wsLoop
+		case <-l.wake:
+			if err := l.flushWS(ws, sent); err != nil && firstErr == nil {
+				firstErr = err
+				break wsLoop
+			}
+		case <-ticker.C:
+			if err := l.flushWS(ws, sent); err != nil && firstErr == nil {
+				firstErr = err
+				break wsLoop
+			}
+		}
+	}
+	_ = ws.Close()
+	l.setCarrier("", "websocket 断开")
+	return firstErr
+}
+
+// handleWSMessage 单条 WS 下行分发。
+func (l *Link) handleWSMessage(raw []byte) {
+	env, err := envelope.Decode(raw)
+	if err != nil {
+		log.Printf("收到无法解析的下行信封（忽略）: %v", err)
+		return
+	}
+	if err := l.onDownlink(env); err != nil {
+		log.Printf("下行 %s 处理失败（游标未推进，服务端重投）: %v", env.ID, err)
+	}
+}
+
+// flushWS 把 outbox 里未发送的信封写进 WS（link.py:1061-1080）。
+// 不在写成功后删除：只有服务端 ack_id 能推进 outbox（规格 §5.6 至少一次）。
+func (l *Link) flushWS(ws *websocket.Conn, sent map[string]bool) error {
+	snap := l.store.Snapshot()
+	for _, env := range snap.Outbox {
+		if len(sent) > 0 && sent[env.ID] {
+			continue
+		}
+		blob, err := env.MarshalJSON()
+		if err != nil {
+			continue // 序列化失败条目由 HTTP 载体的超限清扫兜底
+		}
+		if err := ws.WriteMessage(websocket.TextMessage, blob); err != nil {
+			return mapWSClose(err)
+		}
+		sent[env.ID] = true
+	}
+	return nil
+}
+
+// sendHello 首条上行 hello（规格 §5.6 字段集合，link.py:1082-1096）。
+func (l *Link) sendHello() error {
+	l.mu.Lock()
+	lastAck := l.downCursor
+	l.mu.Unlock()
+	now := l.clock.DeviceNowMS()
+	body := map[string]any{
+		"agent_version":  l.opts.AgentVersion,
+		"protocol":       3,
+		"boot_id":        l.opts.BootID,
+		"device_uid":     l.opts.DeviceUID,
+		"last_ack_id":    lastAck,
+		"device_time_ms": now,
+	}
+	if l.opts.AgentImpl != "" {
+		body["agent_impl"] = l.opts.AgentImpl
+	}
+	if l.opts.HostUID != "" {
+		body["host_uid"] = l.opts.HostUID
+	}
+	return l.Send("hello", body)
+}

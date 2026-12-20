@@ -178,3 +178,48 @@ def test_uninstalled_is_terminal_for_capabilities() -> None:
     assert capabilities["update"] is False
     assert capabilities["uninstall"] is False
     assert capabilities["timeline"] is True, "历史时间线不依赖在线状态"
+
+
+def test_go_agent_capabilities_are_phase1_only() -> None:
+    """Go 受控端并存：阶段 1 只有链路/心跳/exec/sysinfo，其余能力位必须为 false。"""
+
+    context = _context({1: FakeSession("ws", NOW - 1_000)})
+    context.latest_agent_version = "9.9.9"
+    snapshot = context.snapshot(
+        _device(agent_impl="go", agent_version="0.3.26", capture={"state": "ok", "at_ms": NOW})
+    )
+    assert snapshot["state"] == STATE_ONLINE
+    assert snapshot["capabilities"] == {
+        "control": False,
+        "control_input": False,
+        "files": False,
+        "screenshot": False,
+        "timeline": False,
+        "update": False,
+        "uninstall": False,
+    }
+    assert snapshot["self_update_blocked"]
+    assert "Go" in snapshot["self_update_blocked"]
+
+
+def test_update_rollout_canary_gates_update_capability() -> None:
+    """灰度发布：update_rollout_uids 非空时只有名单内设备看到可更新能力。"""
+
+    context = _context(
+        {
+            1: FakeSession("ws", NOW - 1_000),
+            2: FakeSession("ws", NOW - 1_000),
+            3: FakeSession("ws", NOW - 1_000),
+        }
+    )
+    context.latest_agent_version = "0.3.30"
+    settings = {"update_rollout_uids": "OBS-CANARY, obs-second"}
+    canary = context.snapshot(_device(device_id=1, uid="OBS-CANARY", settings=settings))
+    second = context.snapshot(_device(device_id=2, uid="OBS-SECOND", settings=settings))
+    other = context.snapshot(_device(device_id=3, uid="OBS-OTHER", settings=settings))
+    assert canary["capabilities"]["update"] is True
+    assert second["capabilities"]["update"] is True, "名单匹配大小写不敏感"
+    assert other["capabilities"]["update"] is False, "名单外设备不得看到更新能力"
+    # 名单为空 = 全量
+    all_allowed = context.snapshot(_device(device_id=3, uid="OBS-OTHER", settings={"update_rollout_uids": ""}))
+    assert all_allowed["capabilities"]["update"] is True

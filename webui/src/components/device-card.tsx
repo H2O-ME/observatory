@@ -20,6 +20,28 @@ const THUMB_GRADIENT =
 
 const CHIP_BG = { backgroundColor: "rgba(6, 10, 20, 0.62)" };
 
+const GO_STATE_LABEL: Record<string, string> = {
+  online: "在线",
+  degraded: "受限",
+  offline: "离线",
+  uninstalling: "卸载中",
+  uninstalled: "已卸载",
+};
+
+/** 卡片顶部的 go 标签：Go 受控端本机，或同机并存的 Go 伴生受控端。 */
+function goBadge(device: Device): { label: string; title: string } | null {
+  if ((device.agent_impl || "").toLowerCase() === "go") {
+    return { label: "go", title: "Go 受控端" };
+  }
+  const companion = device.go;
+  if (!companion) return null;
+  const state = GO_STATE_LABEL[companion.state] ?? companion.state;
+  return {
+    label: "go",
+    title: `Go 伴生受控端 v${companion.agent_version || "?"} · ${state}`,
+  };
+}
+
 interface Props {
   device: Device;
   /** `compact` is the watch card: fewer lines, larger touch target. */
@@ -52,6 +74,7 @@ export function DeviceCard({ device, variant = "full" }: Props) {
   const memTotal = numberFrom(device.sysinfo, "mem_total");
   const offline = device.presence.state === "offline" || device.presence.state === "uninstalled";
   const pollMode = isPollMode(device.presence);
+  const go = goBadge(device);
 
   const name = device.name || device.uid;
   const host = (device.hostname || "").trim();
@@ -104,12 +127,23 @@ export function DeviceCard({ device, variant = "full" }: Props) {
           </span>
         </div>
 
-        <span
-          className="tnum absolute top-2 right-2 rounded-sm px-1.5 py-0.5 font-mono text-xs font-medium text-white"
-          style={CHIP_BG}
-        >
-          v{device.agent_version || "?"}
-        </span>
+        <div className="absolute top-2 right-2 flex items-center gap-1">
+          {go ? (
+            <span
+              className="rounded-sm px-1.5 py-0.5 font-mono text-xs font-semibold text-white"
+              style={CHIP_BG}
+              title={go.title}
+            >
+              {go.label}
+            </span>
+          ) : null}
+          <span
+            className="tnum rounded-sm px-1.5 py-0.5 font-mono text-xs font-medium text-white"
+            style={CHIP_BG}
+          >
+            v{device.agent_version || "?"}
+          </span>
+        </div>
 
         {pollMode ? (
           <span

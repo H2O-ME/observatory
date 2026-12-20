@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { useNavigate } from "react-router-dom";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { Link } from "react-router-dom";
 import {
   ArrowUp,
   ChevronRight,
@@ -32,7 +32,7 @@ import {
   BreadcrumbSeparator,
 } from "@/components/ui/breadcrumb";
 import { Badge } from "@/components/ui/badge";
-import { Button } from "@/components/ui/button";
+import { Button, buttonVariants } from "@/components/ui/button";
 import {
   Dialog,
   DialogContent,
@@ -69,6 +69,15 @@ import { cn } from "@/lib/utils";
 
 /** One agent chunk (`MAX_CHUNK_BYTES` on both sides). */
 const CHUNK_BYTES = 1024 * 1024;
+
+const TRANSFER_STATUS_LABEL: Record<string, string> = {
+  pending: "排队中",
+  running: "取回中",
+  ready: "可下载",
+  failed: "失败",
+  cancelled: "已取消",
+  expired: "已过期",
+};
 
 interface Entry {
   name: string;
@@ -173,7 +182,6 @@ export function FilesView({ device }: { device: Device }) {
   const watch = viewport === "watch";
   const capabilities = capabilitiesOf(device.presence);
   const uid = device.uid;
-  const navigate = useNavigate();
 
   const [path, setPath] = useState("");
   const [action, setAction] = useState<ActionState | null>(null);
@@ -193,6 +201,38 @@ export function FilesView({ device }: { device: Device }) {
     queryKey: ["files", uid, path],
     queryFn: () => api.listFiles(uid, path),
     enabled: capabilities.files,
+  });
+
+  // 取回任务直接嵌在文件页：点下载不再跳走，留在当前目录看进度/取文件。
+  const transfersQuery = useQuery({
+    queryKey: ["file-transfers"],
+    queryFn: api.listTransfers,
+    refetchInterval: (current) => {
+      const rows = current.state.data?.items ?? [];
+      const active = rows.some(
+        (row) => row.device_uid === uid && (row.status === "pending" || row.status === "running"),
+      );
+      return active ? 1500 : 15_000;
+    },
+  });
+  const deviceTransfers = (transfersQuery.data?.items ?? []).filter(
+    (item) =>
+      item.device_uid === uid &&
+      (item.status === "pending" ||
+        item.status === "running" ||
+        item.status === "ready" ||
+        item.status === "failed"),
+  );
+  const visibleTransfers = deviceTransfers.slice(0, watch ? 3 : 6);
+
+  const deleteTransfer = useMutation({
+    mutationFn: (id: number) => api.deleteTransfer(id),
+    onSuccess: () => {
+      setMessage("已取消取回任务");
+      setError("");
+      void queryClient.invalidateQueries({ queryKey: ["file-transfers"] });
+    },
+    onError: (failure) => setError(isApiError(failure) ? failure.message : "取消取回失败"),
   });
 
   useEffect(() => {
@@ -343,14 +383,15 @@ export function FilesView({ device }: { device: Device }) {
   };
 
   const dl = async (entry: Entry) => {
-    // 取回交给服务端：浏览器只发起，然后跳到「文件取回」看进度。关标签页、
-    // 换设备、断网都不影响——这正是用户要的"从服务器下载"。
+    // 取回交给服务端后台任务：不跳页，留在当前目录继续操作；进度与完成的
+    // 下载按钮出现在本页「取回任务」面板（以及顶栏/导航的「文件取回」页）。
     setBusy("取回");
     setError("");
     setMessage("");
     try {
       await api.createTransfer(uid, entry.path, entry.size);
-      navigate("/transfers");
+      setMessage(`已开始取回 ${entry.name}：完成后会出现在下方「取回任务」里，可直接下载`);
+      void queryClient.invalidateQueries({ queryKey: ["file-transfers"] });
     } catch (failure) {
       setError(isApiError(failure) ? failure.message : "发起取回失败");
     } finally {
@@ -483,6 +524,86 @@ export function FilesView({ device }: { device: Device }) {
 
       {message ? <Banner tone="ok">{message}</Banner> : null}
       {error ? <Banner tone="error">{error}</Banner> : null}
+
+      {visibleTransfers.length > 0 ? (
+        <div className="min-w-0 rounded-md border border-border bg-card">
+          <div className="flex min-w-0 items-center justify-between gap-2 border-b border-border px-3 py-2">
+            <span className="text-xs font-medium tracking-[0.08em] text-muted-foreground uppercase">
+              取回任务（{deviceTransfers.length}）
+            </span>
+            <Link
+              to="/transfers"
+              className="shrink-0 text-xs text-muted-foreground no-underline hover:text-foreground"
+            >
+              查看全部
+            </Link>
+          </div>
+          <ul className="min-w-0 divide-y divide-border">
+            {visibleTransfers.map((item) => {
+              const activeTransfer = item.status === "pending" || item.status === "running";
+              const pct =
+                item.expected_bytes > 0
+                  ? Math.min(100, Math.round((item.received_bytes / item.expected_bytes) * 100))
+                  : 0;
+              const variant =
+                item.status === "ready"
+                  ? "success"
+                  : item.status === "failed"
+                    ? "destructive"
+                    : activeTransfer
+                      ? "default"
+                      : "neutral";
+              return (
+                <li key={item.id} className="min-w-0 px-3 py-2">
+                  <div className="flex min-w-0 items-center gap-2">
+                    <div className="min-w-0 flex-1">
+                      <div className="flex min-w-0 items-center gap-1.5">
+                        <span className="min-w-0 truncate text-xs font-medium text-foreground">{item.name}</span>
+                        <Badge variant={variant}>{TRANSFER_STATUS_LABEL[item.status] ?? item.status}</Badge>
+                        {activeTransfer ? (
+                          <span className="tnum shrink-0 text-xs text-muted-foreground">{pct}%</span>
+                        ) : null}
+                      </div>
+                      <p
+                        className="mt-0.5 min-w-0 truncate font-mono text-[11px] text-faint"
+                        title={item.path}
+                      >
+                        {item.path}
+                      </p>
+                      {activeTransfer ? (
+                        <Progress className="mt-1.5" value={pct} aria-label={`${item.name} 取回进度`} />
+                      ) : null}
+                      {item.error ? (
+                        <p className="mt-1 min-w-0 text-xs break-words text-destructive">{item.error}</p>
+                      ) : null}
+                    </div>
+                    {item.status === "ready" ? (
+                      <a
+                        href={api.transferContentUrl(item.id)}
+                        className={cn(buttonVariants({ size: "sm" }), "shrink-0 no-underline")}
+                        title="从服务器下载已取回的文件"
+                      >
+                        <Download className="size-3.5" aria-hidden />
+                        下载
+                      </a>
+                    ) : activeTransfer ? (
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        className="shrink-0"
+                        disabled={deleteTransfer.isPending}
+                        onClick={() => deleteTransfer.mutate(item.id)}
+                      >
+                        取消
+                      </Button>
+                    ) : null}
+                  </div>
+                </li>
+              );
+            })}
+          </ul>
+        </div>
+      ) : null}
 
       {/* The only horizontally scrolling row on this page: the breadcrumb.
           At the drive root the panel header already names the level. */}

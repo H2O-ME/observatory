@@ -38,7 +38,7 @@ from .log import log_event
 log = logging.getLogger(__name__)
 
 #: Bump this and append a migration function when the schema changes.
-SCHEMA_VERSION = 11
+SCHEMA_VERSION = 12
 
 #: 每个连接都执行的 PRAGMA（W7/F56：journal_mode 需要短暂拿写锁且只需设一次，
 #: 移到迁移路径；NullPool 下每会话新建连接，这里只留真正 per-connection 的项）。
@@ -696,6 +696,26 @@ async def _migration_v11_file_transfers(conn: AsyncConnection) -> None:
     )
 
 
+async def _migration_v12_agent_impl(conn: AsyncConnection) -> None:
+    """Go 受控端短期并存（v12）：``devices.agent_impl`` / ``devices.host_uid``。
+
+    * ``agent_impl``：``""``/``python`` = 现有 PyInstaller 受控端，``go`` = Go
+      阶段 1 受控端。Go 版使用自己的设备记录（``OBS-<MachineGuid12>-G``）与
+      自己的令牌/链路会话，与 Python 版同机并存时不抢同一行设备记录。
+    * ``host_uid``：Go 伴生记录报告的同机主机 uid（``OBS-<MachineGuid12>``）。
+      服务端据此把 Go 记录折叠到主机设备卡片（``go`` 字段），不单独占一张卡；
+      主机没有设备记录时 Go 记录按普通设备展示（卡片同样带 GO 标签）。
+    """
+
+    await _ensure_column(
+        conn, "devices", "agent_impl", "ALTER TABLE devices ADD COLUMN agent_impl VARCHAR(16) NOT NULL DEFAULT ''"
+    )
+    await _ensure_column(
+        conn, "devices", "host_uid", "ALTER TABLE devices ADD COLUMN host_uid VARCHAR(64) NOT NULL DEFAULT ''"
+    )
+    await conn.execute(text("CREATE INDEX IF NOT EXISTS ix_devices_host_uid ON devices (host_uid)"))
+
+
 MIGRATIONS: tuple[Migration, ...] = (
     Migration(1, "baseline_0_2_10", _migration_v1_baseline),
     Migration(2, "link_v3_0_3_0", _migration_v2_link_v3),
@@ -708,6 +728,7 @@ MIGRATIONS: tuple[Migration, ...] = (
     Migration(9, "drop_tickets_and_tombstones", _migration_v9_drop_tickets_and_tombstones),
     Migration(10, "purge_intent", _migration_v10_purge_intent),
     Migration(11, "file_transfers", _migration_v11_file_transfers),
+    Migration(12, "agent_impl_and_host_uid", _migration_v12_agent_impl),
 )
 
 

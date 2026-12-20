@@ -59,6 +59,14 @@ SPECS: dict[str, Spec] = {
     "exec_enabled": Spec("bool", True, per_device=True, description="允许远程命令执行（SYSTEM 身份）"),
     # ---- updates -----------------------------------------------------------
     "auto_update": Spec("bool", True, per_device=True, description="允许自动更新"),
+    # 灰度发布（Go 受控端并存 / 新版本分批）：非空时自动更新只推给名单内设备，
+    # 先在灰度设备验证再清空名单全量。服务端门控，不下发给受控端。
+    "update_rollout_uids": Spec(
+        "str",
+        "",
+        agent_visible=False,
+        description="灰度更新设备名单（设备 UID，逗号分隔；留空=全部设备）",
+    ),
     # ---- retention ---------------------------------------------------------
     "frame_retention_days": Spec("int", 14, 1, 365, description="画面保留天数"),
     "media_retention_interval_s": Spec("int", 300, 30, 86_400, description="媒体保留执行间隔（秒）"),
@@ -92,6 +100,26 @@ AGENT_VISIBLE_KEYS: frozenset[str] = frozenset(
 
 class SettingsError(ValueError):
     """Raised when a caller submits a value outside the declared spec."""
+
+
+def rollout_uids(raw: Any) -> set[str]:
+    """Parse the update canary allowlist (comma/whitespace-separated UIDs)."""
+
+    if isinstance(raw, (list, tuple, set)):
+        parts = [str(item) for item in raw]
+    else:
+        text = str(raw or "")
+        for separator in ("\n", ";", " ", "\t"):
+            text = text.replace(separator, ",")
+        parts = text.split(",")
+    return {part.strip().upper() for part in parts if part.strip()}
+
+
+def update_rollout_allows(values: dict[str, Any] | None, uid: str) -> bool:
+    """Whether automatic updates may target *uid* (empty allowlist = everyone)."""
+
+    allowed = rollout_uids((values or {}).get("update_rollout_uids", ""))
+    return not allowed or str(uid or "").strip().upper() in allowed
 
 
 def normalize(key: str, value: Any) -> Any:
@@ -180,4 +208,6 @@ __all__ = [
     "describe",
     "normalize",
     "public_view",
+    "rollout_uids",
+    "update_rollout_allows",
 ]

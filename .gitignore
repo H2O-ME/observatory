@@ -29,6 +29,7 @@ webui/*.tsbuildinfo
 agent/build/build/
 agent/build/dist/
 agent/dist/
+agent-go/dist/
 *.zip
 
 # ---- Deployment secrets / artefacts ----

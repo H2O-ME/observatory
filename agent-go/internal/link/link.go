@@ -1,0 +1,498 @@
+// Link：唯一链路的编排核心——载具循环、心跳、下行分发。
+// 铁律（COMPATIBILITY.md §7）：命令"接收+游标推进"同一提交；结果入 outbox +
+// 移除 pending 同一提交；下行游标只在成功消化后推进（F32）。
+package link
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"log"
+	"sync"
+	"time"
+
+	"github.com/H2O-ME/observatory/agent-go/internal/envelope"
+	"github.com/H2O-ME/observatory/agent-go/internal/state"
+)
+
+// Options 构建链路的依赖注入面。
+type Options struct {
+	Client          *Client
+	Store           *state.Store
+	Clock           *Clock
+	Auth            *AuthCoordinator
+	DeviceUID       string
+	HostUID         string // 同机主机身份（服务端把 Go 伴生挂到主机卡片）
+	AgentImpl       string // "go"（服务端据此标记设备实现类型）
+	AgentVersion    string
+	BootID          string
+	HeartbeatS      int64 // 心跳间隔（config 钳制后的值）
+	PollIntervalS   int64 // HTTP 轮询最小间隔
+	ProbeBaseS      time.Duration
+	ProbeMaxS       time.Duration
+	OnCarrierChange func(previous, current, reason string)
+}
+
+// Link 唯一链路。Send/Recv 语义与 Python 版逐字段一致。
+type Link struct {
+	client *Client
+	store  *state.Store
+	clock  *Clock
+	auth   *AuthCoordinator
+	opts   Options
+	policy *CarrierPolicy
+
+	mu            sync.Mutex
+	heartbeatS    int64
+	serverVersion string
+	carrier       string
+	closing       bool
+	terminated    bool
+	lastError     string
+	downCursor    string // 内存态游标；持久化在 state.DownCursor
+	wake          wakeChan
+}
+
+// wake 非阻塞唤醒通道；inflight 在途长轮询放弃后立刻带上新上行重发。
+type wakeChan chan struct{}
+
+func newWake() wakeChan { return make(chan struct{}, 1) }
+func (w wakeChan) signal() {
+	select {
+	case w <- struct{}{}:
+	default:
+	}
+}
+func (w wakeChan) drain() {
+	select {
+	case <-w:
+	default:
+	}
+}
+func (w wakeChan) wait(d time.Duration) bool {
+	select {
+	case <-w:
+		return true
+	case <-time.After(d):
+		return false
+	}
+}
+
+// New 构建链路。
+func New(opts Options) *Link {
+	if opts.Clock == nil {
+		opts.Clock = &Clock{}
+	}
+	return &Link{
+		client:     opts.Client,
+		store:      opts.Store,
+		clock:      opts.Clock,
+		auth:       opts.Auth,
+		opts:       opts,
+		policy:     NewCarrierPolicy(nil, opts.ProbeBaseS, opts.ProbeMaxS),
+		heartbeatS: opts.HeartbeatS,
+		wake:       newWake(),
+	}
+}
+
+// —— 状态面 ————————————————————————————————————————————————
+
+// Carrier 当前载体（"ws"|"http"|""）。
+func (l *Link) Carrier() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.carrier
+}
+
+// Terminated 是否已进入终态（410/4410：设备被卸载）。
+func (l *Link) Terminated() bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.terminated
+}
+
+// LastError 最近一次错误（诊断用）。
+func (l *Link) LastError() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.lastError
+}
+
+// HeartbeatIntervalS 当前心跳间隔。
+func (l *Link) HeartbeatIntervalS() int64 {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.heartbeatS
+}
+
+func (l *Link) setLastError(err error) {
+	l.mu.Lock()
+	l.lastError = err.Error()
+	l.mu.Unlock()
+}
+
+// setCarrier 载体切换（link.py:1589-1610）。
+func (l *Link) setCarrier(carrier, reason string) {
+	l.mu.Lock()
+	previous := l.carrier
+	if previous == carrier {
+		l.mu.Unlock()
+		return
+	}
+	l.carrier = carrier
+	l.mu.Unlock()
+	if carrier == "" {
+		log.Printf("链路载体下线（%s）", reason)
+	} else {
+		log.Printf("链路载体切换：%s -> %s（%s）", orEmpty(previous), carrier, reason)
+	}
+	if l.opts.OnCarrierChange != nil {
+		l.opts.OnCarrierChange(previous, carrier, reason)
+	}
+}
+
+func orEmpty(s string) string {
+	if s == "" {
+		return "none"
+	}
+	return s
+}
+
+// terminate 终态：设备已被服务端标记卸载，不再重连（link.py:1612-1618）。
+func (l *Link) terminate(reason string) {
+	l.mu.Lock()
+	l.terminated = true
+	l.closing = true
+	l.lastError = reason
+	l.mu.Unlock()
+	log.Printf("链路进入终态：%s（设备已被服务端标记卸载，不再重连）", reason)
+	l.setCarrier("", reason)
+}
+
+func (l *Link) isClosing() bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.closing
+}
+
+// Close 停止链路（幂等）。
+func (l *Link) Close() {
+	l.mu.Lock()
+	l.closing = true
+	l.mu.Unlock()
+}
+
+// Wake 唤醒载具立即 flush outbox（命令 worker 结果落盘后调用）。
+func (l *Link) Wake() { l.signalWake() }
+
+// —— 上行 ————————————————————————————————————————————————
+
+// Send 把一条上行信封入 outbox 并唤醒载具（结果先落盘再发送）。
+func (l *Link) Send(kind string, body map[string]any) error {
+	env := envelope.NewEnvelope(kind, body, l.clock.DeviceNowMS(), "")
+	if err := l.store.EnqueueOutbox(env); err != nil {
+		return fmt.Errorf("上行入队失败: %w", err)
+	}
+	l.signalWake()
+	return nil
+}
+
+// sendSafe Send 的容错包装：outbox 满等错误只记日志不向上传（对齐 Python 心跳路径）。
+func (l *Link) sendSafe(kind string, body map[string]any) {
+	if err := l.Send(kind, body); err != nil {
+		log.Printf("%s 入队失败: %v", kind, err)
+	}
+}
+
+func (l *Link) signalWake() { l.wake.signal() }
+
+// —— 载具循环 ——————————————————————————————————————————————
+
+// Run 载具循环：WS 优先 → 失败降级 HTTP → 稳定后探测 WS 切回（link.py:921-989）。
+// 终态（Gone）后返回。
+func (l *Link) Run(ctx context.Context) {
+	if cur := l.store.Snapshot().DownCursor; cur != "" {
+		l.mu.Lock()
+		l.downCursor = cur
+		l.mu.Unlock()
+	}
+	l.mu.Lock()
+	l.policy = NewCarrierPolicy(nil, l.opts.ProbeBaseS, l.opts.ProbeMaxS)
+	l.mu.Unlock()
+	for !l.isClosing() {
+		// 1) 首选 WS。连不上/断开都直接落到 HTTP（"ws 失败→http"）。
+		wsErr := l.runWS(ctx)
+		switch KindOf(wsErr) {
+		case KindAuth:
+			log.Printf("WS 鉴权失败：%v", wsErr)
+			l.setLastError(wsErr)
+			if reauth := l.reauthOrWait(ctx); reauth {
+				continue
+			}
+			return
+		case KindGone:
+			l.terminate(goneReason(wsErr))
+			return
+		case KindRateLimited:
+			l.setLastError(wsErr)
+			l.mu.Lock()
+			delay := min(time.Duration(wsErr.(*Error).RetryAfterS*float64(time.Second)), 120*time.Second)
+			if d2 := l.policy.NextReconnectDelay(); d2 > delay {
+				delay = d2
+			}
+			l.mu.Unlock()
+			log.Printf("WS 被限流，%.0fs 后再试", delay.Seconds())
+			sleepCtx(ctx, delay)
+			continue
+		case KindClosed:
+			return
+		}
+		if wsErr != nil {
+			l.setLastError(wsErr)
+			log.Printf("WS 载体不可用（%v），降级到 HTTP 长轮询", wsErr)
+		}
+		if l.isClosing() {
+			return
+		}
+		// 2) HTTP 长轮询；返回 true 表示探测成功、可以切回 WS。
+		upgraded := l.runHTTPPhase(ctx)
+		if l.isClosing() || KindOf(l.pullLastError()) == KindGone {
+			return
+		}
+		if upgraded {
+			log.Printf("WS 探测成功，切回 WebSocket 载体")
+		}
+	}
+	l.setCarrier("", "载体循环退出")
+}
+
+func (l *Link) pullLastError() error {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.lastError == "" {
+		return nil
+	}
+	return &Error{Kind: KindUnavailable, Msg: l.lastError}
+}
+
+func goneReason(err error) string {
+	if le, ok := err.(*Error); ok {
+		return le.Msg
+	}
+	return err.Error()
+}
+
+// reauthOrWait 单飞重注册；返回 false 表示要停止（终态/关闭）。
+func (l *Link) reauthOrWait(ctx context.Context) bool {
+	if l.auth == nil {
+		sleepCtx(ctx, ReauthRetryS)
+		return !l.isClosing()
+	}
+	if err := l.auth.Reauth(ctx); err != nil {
+		if ctx.Err() != nil {
+			return false
+		}
+		return !l.isClosing()
+	}
+	return !l.isClosing()
+}
+
+func sleepCtx(ctx context.Context, d time.Duration) {
+	select {
+	case <-time.After(d):
+	case <-ctx.Done():
+	}
+}
+
+// —— 下行分发 ——————————————————————————————————————————————
+
+// onDownlink 处理一条下行信封（link.py:1449-1511 的移植，F32 语义）。
+// 返回 error 表示游标未推进、等服务端重投。
+func (l *Link) onDownlink(env *envelope.Envelope) error {
+	l.mu.Lock()
+	previous := l.downCursor
+	l.mu.Unlock()
+
+	// body 里的时钟采样与上行确认游标（与下行游标互不混用，规格 §5.6）。
+	body := env.Body
+	if stm := intFromAny(body["server_time_ms"]); stm > 0 {
+		l.clock.Observe(l.clock.DeviceNowMS(), stm, 0)
+	}
+	if ackID, ok := body["ack_id"].(string); ok && ackID != "" {
+		if _, err := l.store.AckThrough(ackID); err != nil {
+			log.Printf("ack_id=%s 推进 outbox 失败: %v", ackID, err)
+		}
+	}
+
+	switch env.Type {
+	case "ping":
+		l.replyPong()
+		return l.advance(env.ID)
+	case "pong":
+		// 心跳回执：只用于 ack_id/时钟校准，不进业务队列。
+		return l.advance(env.ID)
+	case "welcome":
+		l.applyWelcome(body)
+		return l.advance(env.ID)
+	case "config":
+		l.applyConfig(body)
+		return l.advance(env.ID)
+	case "update_offer":
+		// 无回执内部信封（runtime.py:1054）：记日志消化，不阻塞重投。
+		log.Printf("收到 update_offer（Go agent 阶段 1 不支持自动更新），已消化 id=%s", env.ID)
+		return l.advance(env.ID)
+	}
+	if !envelope.IsKnownType(env.Type) {
+		log.Printf("收到未知下行信封类型 %q（id=%s），已忽略", env.Type, env.ID)
+		return l.advance(env.ID)
+	}
+	// 命令类下行：pending 入列 + 游标推进 = 同一次提交（COMPATIBILITY §7）。
+	// 提交失败即未接收：游标保持旧值，服务端会按 id 幂等重投。
+	payload, _ := json.Marshal(env.Body)
+	pc := state.PendingCommand{
+		EnvelopeID: env.ID,
+		CommandID:  commandID(env),
+		Type:       env.Type,
+		Payload:    payload,
+	}
+	if err := l.store.ReceiveCommand(pc, env.ID); err != nil {
+		log.Printf("下行 %s 持久化失败，游标停在 %s（等待重投）: %v", env.ID, previous, err)
+		return err
+	}
+	return nil
+}
+
+// advance 成功消化一条下行后推进游标（内存 + 落盘）。
+func (l *Link) advance(msgID string) error {
+	l.mu.Lock()
+	l.downCursor = msgID
+	l.mu.Unlock()
+	return l.store.ConsumeDownlink(msgID)
+}
+
+// commandID 提取命令 id；缺 id 时用信封 id 兜底（幂等锚点不能为空）。
+func commandID(env *envelope.Envelope) string {
+	if id, ok := env.Body["command_id"].(string); ok && id != "" {
+		return id
+	}
+	if id, ok := env.Body["id"].(string); ok && id != "" {
+		return id
+	}
+	return env.ID
+}
+
+func intFromAny(v any) int64 {
+	switch n := v.(type) {
+	case float64:
+		return int64(n)
+	case int64:
+		return n
+	case int:
+		return int64(n)
+	}
+	return 0
+}
+
+// replyPong 最快下行确认机会（link.py:1518-1531）。
+func (l *Link) replyPong() {
+	l.mu.Lock()
+	lastAck := l.downCursor
+	l.mu.Unlock()
+	l.sendSafe("pong", map[string]any{
+		"device_time_ms": l.clock.DeviceNowMS(),
+		"last_ack_id":    lastAck,
+	})
+}
+
+// applyWelcome 链路建立回执：心跳间隔 + 服务端版本（link.py:1533-1545）。
+func (l *Link) applyWelcome(body any) {
+	m, ok := body.(map[string]any)
+	if !ok {
+		return
+	}
+	if interval := intFromAny(m["heartbeat_interval_s"]); interval > 0 {
+		l.mu.Lock()
+		l.heartbeatS = clampHeartbeat(interval)
+		l.mu.Unlock()
+	}
+	if sv, ok := m["server_version"].(string); ok && sv != "" {
+		l.mu.Lock()
+		l.serverVersion = sv
+		l.mu.Unlock()
+	}
+	l.mu.Lock()
+	hb := l.heartbeatS
+	sv := l.serverVersion
+	l.mu.Unlock()
+	log.Printf("链路已建立 welcome: server=%s heartbeat=%ds carrier=%s", orZero(sv), hb, l.Carrier())
+}
+
+// applyConfig 服务端推送配置：仅支持心跳间隔（阶段 1 其余键由命令层 UNSUPPORTED）。
+func (l *Link) applyConfig(body any) {
+	m, ok := body.(map[string]any)
+	if !ok {
+		return
+	}
+	interval := intFromAny(m["heartbeat_interval_s"])
+	if interval == 0 {
+		if cfg, ok := m["config"].(map[string]any); ok {
+			interval = intFromAny(cfg["heartbeat_interval_s"])
+		}
+	}
+	if interval > 0 {
+		clamped := clampHeartbeat(interval)
+		l.mu.Lock()
+		changed := clamped != l.heartbeatS
+		l.heartbeatS = clamped
+		l.mu.Unlock()
+		if changed {
+			log.Printf("心跳间隔更新为 %ds", clamped)
+		}
+	}
+}
+
+func clampHeartbeat(v int64) int64 {
+	if v < 5 {
+		return 5
+	}
+	if v > 300 {
+		return 300
+	}
+	return v
+}
+
+// HeartbeatLoop 心跳就是一条普通上行信封，不是独立端点循环（link.py:1415-1447）。
+// WS 载体没有 HTTP 响应可回带下行游标：每条上行都要报一次 last_ack_id，
+// 否则服务端 outbox 里的非命令信封永远无人确认、越积越多。
+func (l *Link) HeartbeatLoop(ctx context.Context) {
+	for {
+		hb := l.HeartbeatIntervalS()
+		if hb <= 0 {
+			hb = 20
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(time.Duration(hb) * time.Second):
+		}
+		if l.isClosing() {
+			return
+		}
+		l.mu.Lock()
+		lastAck := l.downCursor
+		l.mu.Unlock()
+		body := map[string]any{
+			"agent_version":  l.opts.AgentVersion,
+			"boot_id":        l.opts.BootID,
+			"last_ack_id":    lastAck,
+			"device_time_ms": l.clock.DeviceNowMS(),
+		}
+		if l.opts.AgentImpl != "" {
+			body["agent_impl"] = l.opts.AgentImpl
+		}
+		if l.opts.HostUID != "" {
+			body["host_uid"] = l.opts.HostUID
+		}
+		l.sendSafe("heartbeat", body)
+	}
+}

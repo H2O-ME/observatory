@@ -43,6 +43,11 @@ class Device(Base):
     os_version: Mapped[str] = mapped_column(String(128), default="")
     arch: Mapped[str] = mapped_column(String(32), default="")
     agent_version: Mapped[str] = mapped_column(String(32), default="")
+    #: 受控端实现类型（v12）：``""``/``"python"`` = 现有 PyInstaller 受控端，
+    #: ``"go"`` = Go 阶段 1 受控端（与 Python 版并存，自带独立设备记录）。
+    agent_impl: Mapped[str] = mapped_column(String(16), default="")
+    #: Go 伴生记录的同机主机 uid（``OBS-<MachineGuid12>``）；Python 记录为空。
+    host_uid: Mapped[str] = mapped_column(String(64), default="")
     token_hash: Mapped[str] = mapped_column(String(128), default="")
 
     enrolled_at_ms: Mapped[int] = mapped_column(BigInteger, default=now_ms)

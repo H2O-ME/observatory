@@ -1,0 +1,147 @@
+# Observatory Go 受控端（并存形态）手动部署脚本。
+#
+# 用途：由操作者在控制台对「已安装 Python 受控端」的灰度设备通过 exec 命令通道手动执行：
+#   powershell -NoProfile -ExecutionPolicy Bypass -Command "irm <控制台>/api/v1/public/go-agent/install.ps1 | iex"
+# 只安装 Go 伴生受控端：
+#   - 服务名 ObservatoryAgentGo / 显示名 Observatory 受控端 (Go)
+#   - 安装目录 %ProgramFiles%\ObservatoryGo，数据目录 %ProgramData%\ObservatoryGo
+#   - 设备标识 OBS-<MachineGuid12>-G（host_uid = OBS-<MachineGuid12>）
+# 不触碰现有 Python 受控端（服务 ObservatoryAgent / 目录 Observatory），也不改安装程序。
+# 本脚本绝不自动下发：只对操作者选中的设备逐台执行（手动灰度）。
+
+$ErrorActionPreference = 'Stop'
+$GoVersion   = '@@VERSION@@'
+$GoSha256    = '@@SHA256@@'
+$BaseUrls    = @(@@BASE_URLS@@)
+
+$InstallDir  = Join-Path $env:ProgramFiles 'ObservatoryGo'
+$DataDir     = Join-Path $env:ProgramData 'ObservatoryGo'
+$ServiceName = 'ObservatoryAgentGo'
+$ExeName     = 'observatory-agent.exe'
+$PyConfigs   = @(
+    (Join-Path $env:ProgramData 'Observatory\config.json'),
+    (Join-Path $env:ProgramFiles 'Observatory\observatory-config.json')
+)
+
+function Write-Step([string]$message) {
+    Write-Host "[go-agent] $message"
+}
+
+# console exec 默认以 SYSTEM 运行；非提权（人工误跑）时明确失败，不弹 UAC。
+$identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+$principal = New-Object Security.Principal.WindowsPrincipal($identity)
+if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+    Write-Host '[go-agent] 需要管理员或 SYSTEM 身份执行（请通过控制台 exec 命令通道下发）'
+    exit 1
+}
+
+# 1) 下载 Go 包并按嵌入的 sha256 校验（主备线路依次尝试）。
+$tmpZip = Join-Path $env:TEMP "observatory-goagent-$GoVersion.zip"
+$downloaded = $false
+foreach ($base in $BaseUrls) {
+    $url = $base.TrimEnd('/') + "/api/v1/public/go-agent/$GoVersion/package"
+    try {
+        Write-Step "下载 $url"
+        Invoke-WebRequest -UseBasicParsing -TimeoutSec 180 -Uri $url -OutFile $tmpZip
+        $downloaded = $true
+        break
+    } catch {
+        Write-Step "线路失败：$($_.Exception.Message)"
+    }
+}
+if (-not $downloaded) {
+    Write-Host '[go-agent] 所有线路均无法下载 Go 包'
+    exit 1
+}
+$hash = (Get-FileHash -LiteralPath $tmpZip -Algorithm SHA256).Hash.ToLower()
+if ($hash -ne $GoSha256.ToLower()) {
+    Write-Host "[go-agent] sha256 校验失败：$hash != $GoSha256"
+    Remove-Item -LiteralPath $tmpZip -Force -ErrorAction SilentlyContinue
+    exit 1
+}
+
+# 2) 停掉旧的 Go 伴生服务/进程。只匹配安装目录下的进程，绝不误杀同名的
+#    Python 受控端（Program Files\Observatory\observatory-agent.exe）。
+$svc = Get-Service -Name $ServiceName -ErrorAction SilentlyContinue
+if ($svc) {
+    if ($svc.Status -ne 'Stopped') {
+        Write-Step '停止已有 ObservatoryAgentGo 服务'
+        try { Stop-Service -Name $ServiceName -Force -ErrorAction Stop } catch { }
+        for ($i = 0; $i -lt 40; $i++) {
+            Start-Sleep -Milliseconds 500
+            $svc.Refresh()
+            if ($svc.Status -eq 'Stopped') { break }
+        }
+    }
+    & sc.exe delete $ServiceName | Out-Null
+}
+$prefix = $InstallDir.TrimEnd('\') + '\'
+Get-Process -ErrorAction SilentlyContinue | Where-Object {
+    $path = $null
+    try { $path = $_.Path } catch { }
+    $path -and $path.StartsWith($prefix, [System.StringComparison]::OrdinalIgnoreCase)
+} | ForEach-Object {
+    try { Stop-Process -Id $_.Id -Force -ErrorAction Stop } catch { }
+    Write-Step "已结束旧进程 pid=$($_.Id)"
+}
+Start-Sleep -Milliseconds 700
+
+# 3) 解压并替换安装目录（只动 ObservatoryGo）。
+$staging = Join-Path $env:TEMP ("observatory-go-" + [guid]::NewGuid().ToString('N').Substring(0, 8))
+New-Item -ItemType Directory -Path $staging -Force | Out-Null
+try {
+    Expand-Archive -LiteralPath $tmpZip -DestinationPath $staging -Force
+    if (-not (Test-Path (Join-Path $staging $ExeName))) {
+        $nested = Get-ChildItem -Path $staging -Recurse -Filter $ExeName | Select-Object -First 1
+        if ($nested) { $staging = $nested.DirectoryName } else { throw "Go 包内找不到 $ExeName" }
+    }
+    if (Test-Path $InstallDir) {
+        Remove-Item -LiteralPath $InstallDir -Recurse -Force -ErrorAction SilentlyContinue
+        if (Test-Path $InstallDir) {
+            throw "旧安装目录删除失败（占用或杀软拦截）：$InstallDir"
+        }
+    }
+    New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null
+    Copy-Item -Path (Join-Path $staging '*') -Destination $InstallDir -Recurse -Force
+    Write-Step "已安装到 $InstallDir"
+} finally {
+    Remove-Item -LiteralPath $staging -Recurse -Force -ErrorAction SilentlyContinue
+    Remove-Item -LiteralPath $tmpZip -Force -ErrorAction SilentlyContinue
+}
+
+# 4) 复用现有 Python 受控端配置里的部署准入密钥（只读，不修改原配置）。
+$enrollKey = ''
+foreach ($pyConfig in $PyConfigs) {
+    if (-not (Test-Path -LiteralPath $pyConfig)) { continue }
+    try {
+        $py = Get-Content -LiteralPath $pyConfig -Raw -Encoding UTF8 | ConvertFrom-Json
+        if ($py.enroll_key) { $enrollKey = [string]$py.enroll_key }
+        break
+    } catch {
+        Write-Step "读取 $pyConfig 失败（继续）：$($_.Exception.Message)"
+    }
+}
+
+# 5) 写配置 + 注册服务 + 启动（Go 受控端自带 --install）。
+$exe = Join-Path $InstallDir $ExeName
+$agentArgs = @('--install', '--exe', $exe)
+foreach ($base in $BaseUrls) { $agentArgs += @('--base-url', $base) }
+if ($enrollKey) { $agentArgs += @('--enroll-code', $enrollKey) }
+Write-Step "注册服务 $ServiceName"
+& $exe @agentArgs
+if ($LASTEXITCODE -ne 0) {
+    Write-Host "[go-agent] 安装失败（exit=$LASTEXITCODE）"
+    exit $LASTEXITCODE
+}
+
+# 6) 汇总（设备标识来自 ProgramData\ObservatoryGo\config.json）。
+$goUid = '（见控制台）'
+$goCfg = Join-Path $DataDir 'config.json'
+if (Test-Path -LiteralPath $goCfg) {
+    try {
+        $cfg = Get-Content -LiteralPath $goCfg -Raw -Encoding UTF8 | ConvertFrom-Json
+        if ($cfg.device_uid) { $goUid = [string]$cfg.device_uid }
+    } catch { }
+}
+Write-Host "[go-agent] 部署完成：版本 $GoVersion，设备标识 $goUid，服务 $ServiceName"
+exit 0

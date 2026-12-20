@@ -34,7 +34,7 @@ from ..core.errors import AppError
 from .deps import client_ip, get_settings, require_admin, store
 from .dto import stamp
 from .envelope import ConsoleRoute
-from .updates import service
+from .updates import GO_AGENT_KIND, service
 
 log = logging.getLogger(__name__)
 
@@ -221,11 +221,82 @@ async def latest_agent(request: Request, session: AsyncSession = Depends(get_ses
     )
 
 
+@public_router.get("/go-agent/latest")
+async def latest_go_agent(request: Request, session: AsyncSession = Depends(get_session)) -> dict[str, Any]:
+    """Go 受控端并存包的最新版本（手动灰度部署用；与 Python 更新通道隔离）。"""
+
+    packages = service(request)
+    package = await packages.latest(session, GO_AGENT_KIND)
+    if package is None:
+        return stamp({"version": None, "available": False, "server_version": resolve_version()})
+    return stamp(
+        {
+            "version": package.version,
+            "available": True,
+            "sha256": package.sha256,
+            "size_bytes": package.size_bytes,
+            "url": packages.url_for(package),
+            "server_version": resolve_version(),
+        }
+    )
+
+
+@public_router.get("/go-agent/install.ps1", response_class=PlainTextResponse)
+async def go_agent_install_script(
+    request: Request,
+    session: AsyncSession = Depends(get_session),
+) -> PlainTextResponse:
+    """手动灰度部署脚本：由操作者经设备 exec 命令通道执行（绝不自动下发）。"""
+
+    _throttle_public(request, "go-ps1")
+    packages = service(request)
+    package = await packages.latest(session, GO_AGENT_KIND)
+    if package is None:
+        raise AppError.gone("尚未上传 Go 受控端包（请先在版本与更新页面上传 observatory-goagent-<版本>.zip）")
+    settings = get_settings(request)
+    template = _read_template("go-agent-install.ps1")
+    quoted = ", ".join(f"'{url}'" for url in settings.base_urls)
+    rendered = _substitute(
+        template,
+        {
+            "@@VERSION@@": package.version,
+            "@@SHA256@@": package.sha256,
+            "@@BASE_URLS@@": quoted,
+        },
+    )
+    # 与 install.ps1 同款 BOM：Windows PowerShell 5.1 对无 BOM 的 UTF-8 按 ANSI 解码。
+    return PlainTextResponse(
+        "\ufeff" + rendered,
+        media_type="text/plain; charset=utf-8",
+        headers={"Cache-Control": "no-store"},
+    )
+
+
 @public_router.get("/agent/{version}/package")
 async def download_agent(
     version: str,
     request: Request,
     session: AsyncSession = Depends(get_session),
+) -> Response:
+    return await _package_download(version, request, session, kind="agent", label="安装包")
+
+
+@public_router.get("/go-agent/{version}/package")
+async def download_go_agent(
+    version: str,
+    request: Request,
+    session: AsyncSession = Depends(get_session),
+) -> Response:
+    return await _package_download(version, request, session, kind=GO_AGENT_KIND, label="Go 受控端包")
+
+
+async def _package_download(
+    version: str,
+    request: Request,
+    session: AsyncSession,
+    *,
+    kind: str,
+    label: str,
 ) -> Response:
     from ..core.config import parse_version
 
@@ -234,9 +305,9 @@ async def download_agent(
     except ValueError as exc:
         raise AppError.bad_request("版本号格式错误") from exc
     packages = service(request)
-    package = next((item for item in await packages.list(session, "agent") if item.version == version), None)
+    package = next((item for item in await packages.list(session, kind) if item.version == version), None)
     if package is None:
-        raise AppError.gone(f"没有 {version} 版本的安装包")
+        raise AppError.gone(f"没有 {version} 版本的{label}")
     path = packages.file_for(package)
     if not path.exists():
         raise AppError.gone("安装包文件已丢失")
@@ -249,8 +320,8 @@ async def download_agent(
         "Accept-Ranges": "bytes",
     }
     file_size = path.stat().st_size
-    kind, bounds = _parse_range(request.headers.get("range", ""), file_size)
-    if kind == "invalid":
+    range_kind, bounds = _parse_range(request.headers.get("range", ""), file_size)
+    if range_kind == "invalid":
         # 单区间 bytes 语法但区间非法（含 start 越界）：416 + 真实区间
         # （RFC 9110 §14.2）。
         return Response(
@@ -258,7 +329,7 @@ async def download_agent(
             headers={"Content-Range": f"bytes */{file_size}"},
         )
     disposition = f'attachment; filename="{package.filename}"'
-    if kind == "range" and bounds is not None:
+    if range_kind == "range" and bounds is not None:
         start, end = bounds
         length = end - start + 1
         return StreamingResponse(

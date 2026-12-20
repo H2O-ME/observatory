@@ -88,6 +88,19 @@ export interface Presence {
 
 // -------------------------------------------------------------------- devices ---
 
+/**
+ * 同机并存的 Go 伴生受控端摘要（服务端把 Go 记录折叠到主机卡片上）。
+ * `agent_impl === "go"` 的设备自身就是 Go 受控端，没有单独的 `go` 摘要。
+ */
+export interface GoCompanion {
+  uid: string;
+  state: PresenceState;
+  agent_version: string;
+  last_seen_ms: number;
+  age_ms: number | null;
+  protocol: number;
+}
+
 export interface Device {
   uid: string;
   name: string;
@@ -96,6 +109,12 @@ export interface Device {
   os_version: string;
   arch: string;
   agent_version: string;
+  /** 受控端实现类型：`""`/`"python"` = 现有 Python 受控端，`"go"` = Go 阶段 1 受控端。 */
+  agent_impl: string;
+  /** Go 伴生记录的同机主机 uid（`OBS-<MachineGuid12>`）；Python 记录为空。 */
+  host_uid: string;
+  /** Go 伴生受控端摘要（仅主机卡片非空；Go-only 设备为 null/缺席）。 */
+  go?: GoCompanion | null;
   /** Protocol version the agent speaks (0.3.0 adds `v3`). */
   protocol: number;
   /** Agent boot identifier; changes on every service restart (A2). */
@@ -442,6 +461,8 @@ export interface AuditList {
 // -------------------------------------------------------------------- updates ---
 
 export interface Package {
+  /** 包类型：`agent` = 现有 Python 受控端（自动更新）；`goagent` = Go 并存包（只手动部署）。 */
+  kind: string;
   version: string;
   filename: string;
   size_bytes: number;
@@ -449,6 +470,17 @@ export interface Package {
   notes: string;
   created_at_ms: number;
   download_url: string;
+  /** 上传响应附带：是否为该类型的当前最新版本。 */
+  latest?: boolean;
+}
+
+/** Go 受控端并存包（独立版本线，手动灰度部署，不参与 Python 自动更新）。 */
+export interface GoAgentPackages {
+  latest_version: string | null;
+  install_script_url: string;
+  /** 经设备 exec 命令通道手工下发的部署一行命令；服务器未配置主机名时为空串。 */
+  install_command: string;
+  packages: Package[];
 }
 
 export interface UpdateStatus {
@@ -456,7 +488,11 @@ export interface UpdateStatus {
   /** Highest semver among uploaded packages (`PackageService.latest`). */
   latest_agent_version: string | null;
   outdated: Array<{ uid: string; name: string; version: string }>;
+  /** 灰度更新名单（设备 UID）；非空时自动更新只推给名单内设备。 */
+  rollout_uids: string[];
+  rollout_active: boolean;
   packages: Package[];
+  go_agent: GoAgentPackages;
   server_time_ms: number;
 }
 

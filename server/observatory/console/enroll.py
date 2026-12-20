@@ -187,6 +187,10 @@ def _apply_metadata(device: Device, payload: dict[str, Any]) -> None:
     device.os_version = _clean(payload.get("os_version"), 120)
     device.arch = _clean(payload.get("arch"), 30)
     device.agent_version = _clean(payload.get("agent_version"), 30)
+    # v12 并存字段：Go 受控端上报 agent_impl="go" 与主机 uid；旧 Python 版
+    # 不带这两个键，保持默认空值。
+    device.agent_impl = _clean(payload.get("agent_impl"), 16).lower()
+    device.host_uid = _clean(payload.get("host_uid"), 64).upper()
     sysinfo = payload.get("sysinfo")
     device.sysinfo = sysinfo if isinstance(sysinfo, dict) else {}
     boot_id = str(payload.get("boot_id") or "")
@@ -211,6 +215,11 @@ def _metadata_values(payload: dict[str, Any]) -> dict[str, Any]:
     boot_id = str(payload.get("boot_id") or "")
     if boot_id:
         values["boot_id"] = boot_id[:64]
+    # 只在请求显式携带时覆写（旧版 Python 重注册不带这两键，不能清掉已有标记）。
+    if "agent_impl" in payload:
+        values["agent_impl"] = _clean(payload.get("agent_impl"), 16).lower()
+    if "host_uid" in payload:
+        values["host_uid"] = _clean(payload.get("host_uid"), 64).upper()
     return values
 
 

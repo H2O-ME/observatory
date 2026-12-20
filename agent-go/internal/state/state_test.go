@@ -1,0 +1,129 @@
+package state
+
+import (
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"testing"
+
+	"github.com/H2O-ME/observatory/agent-go/internal/envelope"
+)
+
+func openTemp(t *testing.T) (*Store, string) {
+	t.Helper()
+	dir := t.TempDir()
+	path := filepath.Join(dir, "agent-state.json")
+	s, err := Open(path)
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	return s, path
+}
+
+func mkEnv(id, kind string) *envelope.Envelope {
+	return envelope.NewEnvelope(kind, map[string]any{"k": id}, 1000, id)
+}
+
+func TestReceiveSurvivesRestart(t *testing.T) {
+	s, path := openTemp(t)
+	pc := PendingCommand{EnvelopeID: "e1", CommandID: "c1", Type: "exec", Payload: json.RawMessage(`{"command":"whoami"}`), DeadlineMS: 20000}
+	if err := s.ReceiveCommand(pc, "e1"); err != nil {
+		t.Fatalf("receive: %v", err)
+	}
+	// 模拟重启：重新 Open 同一文件。
+	s2, err := Open(path)
+	if err != nil {
+		t.Fatalf("reopen: %v", err)
+	}
+	snap := s2.Snapshot()
+	if snap.DownCursor != "e1" || len(snap.PendingCommands) != 1 || snap.PendingCommands[0].CommandID != "c1" {
+		t.Fatalf("重启后 pending/游标丢失: %+v", snap)
+	}
+}
+
+func TestCompleteCommitsResultAndRemovesPendingAtomically(t *testing.T) {
+	s, path := openTemp(t)
+	if err := s.ReceiveCommand(PendingCommand{EnvelopeID: "e1", CommandID: "c1", Type: "exec"}, "e1"); err != nil {
+		t.Fatal(err)
+	}
+	result := mkEnv("r1", "result")
+	if err := s.CompleteCommand("e1", result); err != nil {
+		t.Fatalf("complete: %v", err)
+	}
+	s2, _ := Open(path)
+	snap := s2.Snapshot()
+	if len(snap.PendingCommands) != 0 {
+		t.Fatalf("pending 未移除: %+v", snap)
+	}
+	if len(snap.Outbox) != 1 || snap.Outbox[0].ID != "r1" {
+		t.Fatalf("outbox 未落盘: %+v", snap)
+	}
+}
+
+func TestAckThroughRemovesFIFO(t *testing.T) {
+	s, _ := openTemp(t)
+	for _, id := range []string{"r1", "r2", "r3"} {
+		if err := s.EnqueueOutbox(mkEnv(id, "result")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	n, err := s.AckThrough("r2")
+	if err != nil || n != 2 {
+		t.Fatalf("ack r2: removed=%d err=%v", n, err)
+	}
+	snap := s.Snapshot()
+	if len(snap.Outbox) != 1 || snap.Outbox[0].ID != "r3" || snap.LastAckID != "r2" {
+		t.Fatalf("FIFO 删除不符: %+v", snap)
+	}
+	// 未命中的旧确认：锚点前进，不删除。
+	if _, err := s.AckThrough("zzz"); err != nil {
+		t.Fatal(err)
+	}
+	if s.Snapshot().LastAckID != "zzz" || len(s.Snapshot().Outbox) != 1 {
+		t.Fatalf("未命中 ack 行为不符")
+	}
+}
+
+func TestOutboxOverflowDropsOldest(t *testing.T) {
+	s, _ := openTemp(t)
+	for i := 0; i < MaxOutbox+1; i++ {
+		id := "r" + string(rune('a'+i%26)) + string(rune('0'+i/26))
+		if err := s.EnqueueOutbox(mkEnv(id, "event")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := len(s.Snapshot().Outbox); got != MaxOutbox {
+		t.Fatalf("溢出后应为 %d 条，实际 %d", MaxOutbox, got)
+	}
+}
+
+func TestCorruptStateQuarantined(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "agent-state.json")
+	_ = os.WriteFile(path, []byte("{not json"), 0o600)
+	s, err := Open(path)
+	if err != nil {
+		t.Fatalf("损坏文件应隔离重建: %v", err)
+	}
+	if len(s.Snapshot().Outbox) != 0 {
+		t.Fatal("损坏后应为空状态")
+	}
+	matches, _ := filepath.Glob(path + ".corrupt-*")
+	if len(matches) != 1 {
+		t.Fatalf("隔离文件缺失: %v", matches)
+	}
+}
+
+func TestRollbackCursor(t *testing.T) {
+	s, path := openTemp(t)
+	if err := s.ConsumeDownlink("e5"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.RollbackCursor("e4"); err != nil {
+		t.Fatal(err)
+	}
+	s2, _ := Open(path)
+	if s2.Snapshot().DownCursor != "e4" {
+		t.Fatalf("回滚未落盘: %s", s2.Snapshot().DownCursor)
+	}
+}

@@ -1,0 +1,445 @@
+"""Go 受控端（阶段 1）集成测试：真 uvicorn 服务端 + 真 Go exe 子进程。
+
+覆盖（验收 A 清单的真机等价项）：
+- 零凭据 enroll：无 token 的 Go agent 上线 → 服务端自动建设备记录
+- exec 逐字段：exit_code/stdout/stderr/stdout_truncated/stderr_truncated/duration_ms/timed_out
+- UNSUPPORTED：Go 阶段 1 未实现的命令类型返回明确错误码
+- 401 轮换：服务端同 uid 重注册（令牌轮换）→ agent 旧 token 401 → 单飞重注册 → 新 token 落盘
+- 410 终态：uninstall/ack 立墓碑 → agent 进程退出
+- 重启恢复：pending 命令在 agent 重启后重执行、结果补发到服务端
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import socket
+import subprocess
+import threading
+import time
+from pathlib import Path
+from typing import Any
+
+import httpx
+import pytest
+
+from tests.helpers import TEST_ADMIN_PASSWORD, prepare_env
+
+REPO_ROOT = Path(__file__).resolve().parent.parent.parent
+GO_EXE = REPO_ROOT / "agent-go" / "dist" / "observatory-agent.exe"
+GO_VERSION = (REPO_ROOT / "VERSION").read_text().strip()
+
+pytestmark = pytest.mark.windows_only
+
+pytest.importorskip("uvicorn", reason="集成测试需要 uvicorn 起真服务端")
+
+# 测试专用固定回环基址：所有请求都打到这里（唯一出口，主机写死）。
+LOOPBACK_HOST = "127.0.0.1"
+# 部署准入密钥：服务端与 agent 预置 config 必须一致（enroll 10b 自愈路径）。
+TEST_ADMISSION_KEY = "go-agent-test-admission-key"
+
+
+# --------------------------------------------------------------- 基础设施 ---
+
+def _free_port() -> int:
+    sock = socket.socket()
+    sock.bind((LOOPBACK_HOST, 0))
+    port = int(sock.getsockname()[1])
+    sock.close()
+    return port
+
+
+class RealServer:
+    """同进程起一个真 uvicorn（真端口，供 Go exe 访问）。
+
+    HTTP 出口是唯一一个 httpx.Client，base_url 固定为回环地址；
+    所有调用点只传相对路径字面量。
+    """
+
+    def __init__(self, tmp_dir: Path) -> None:
+        prepare_env(tmp_dir)
+        # 关键：enroll 响应会把服务端 public_base_urls 下发给 agent 并落盘。
+        # 不指向回环的话，Go agent 拿到生产域名会去连生产服务器（真实事故）。
+        self.port = _free_port()
+        os.environ["OBS_PUBLIC_BASE_URLS"] = f"http://{LOOPBACK_HOST}:{self.port}"
+        from observatory.main import create_app  # noqa: PLC0415
+
+        self.app = create_app()
+        # 令牌轮换宽限（默认 7200s）会让旧令牌在轮换后仍然有效，agent 收不到
+        # 401 也就不会走重注册路径。测试归零：旧令牌即刻失效。
+        self.app.state.settings.token_rotate_grace_s = 0
+        # 部署准入密钥：401 后的无凭据重注册（enroll.py 步骤 10b readmit_key）
+        # 是生产唯一的自愈路径，必须配置密钥才放行。
+        self.app.state.settings.enroll_key = TEST_ADMISSION_KEY
+        # 捕获服务端事件循环：registry 会话必须在其归属 loop 上关闭（跨线程
+        # 直接 await uvicorn websocket 会静默失败）。create_app 已占用 lifespan，
+        # on_startup 事件处理器不会触发——用 ASGI 包装在首个请求时捕获。
+        import asyncio  # noqa: PLC0415
+
+        import uvicorn  # noqa: PLC0415
+
+        config = uvicorn.Config(self.app, host=LOOPBACK_HOST, port=self.port, log_level="warning")
+        self.server = uvicorn.Server(config)
+        self.thread = threading.Thread(target=self.server.run, daemon=True)
+        self.thread.start()
+        deadline = time.time() + 15
+        while time.time() < deadline and not self.server.started:
+            time.sleep(0.05)
+        assert self.server.started, "uvicorn 15s 内未就绪"
+        self.client = httpx.Client(base_url=f"http://{LOOPBACK_HOST}:{self.port}", timeout=10)
+        self._admin_token = ""
+        # 服务端事件循环：registry 会话必须在其归属 loop 上关闭（跨线程直接
+        # await uvicorn websocket 会静默失败）。create_app 已占用 lifespan，
+        # 挂不上 on_startup——借 register 钩子在首次会话注册时捕获。
+        self.loop: asyncio.AbstractEventLoop | None = None
+        links = self.app.state.links
+        orig_register = links.register
+
+        async def _register_capture_loop(device_id, session, **kw):  # type: ignore[no-untyped-def]
+            if self.loop is None:
+                self.loop = asyncio.get_running_loop()
+            return await orig_register(device_id, session, **kw)
+
+        links.register = _register_capture_loop  # type: ignore[method-assign]
+
+    def admin(self) -> str:
+        if not self._admin_token:
+            response = self.client.post("/api/v1/auth/login", json={"password": TEST_ADMIN_PASSWORD})
+            assert response.status_code == 200, response.text
+            self._admin_token = str(response.json()["data"]["token"])
+        return self._admin_token
+
+    def console(self, method: str, path: str, json_body: dict | None = None) -> dict:
+        response = self.client.request(
+            method,
+            path,
+            json=json_body,
+            headers={"Authorization": f"Bearer {self.admin()}"},
+        )
+        assert response.status_code == 200, f"{method} {path}: {response.text}"
+        return dict(response.json())
+
+    def stop(self) -> None:
+        self.server.should_exit = True
+        self.thread.join(timeout=10)
+        self.client.close()
+
+
+class GoAgent:
+    """--console 模式的 Go 受控端子进程（临时数据目录）。"""
+
+    def __init__(self, tmp_dir: Path, server: RealServer, *, pre_config: dict | None = None) -> None:
+        self.data_dir = tmp_dir
+        if pre_config is not None:
+            (tmp_dir / "config.json").write_text(json.dumps(pre_config), encoding="utf-8")
+        env = os.environ.copy()
+        env["OBS_PROGRAM_DATA"] = str(tmp_dir)
+        env["OBS_BASE_URLS"] = f"http://{LOOPBACK_HOST}:{server.port}"
+        # 测试进程非提升，icacls 加固后连自己写的 config.json 都读不回；
+        # 让 agent 跳过加固以便测试取证（生产链路绝不设置）。
+        env["OBS_SKIP_ACL_HARDEN"] = "1"
+        self.log_path = tmp_dir / "agent-stderr.log"
+        self._log_handle = self.log_path.open("w", encoding="utf-8")
+        self.proc = subprocess.Popen(  # noqa: S603 - 固定路径的测试受控端
+            [str(GO_EXE), "--console"],
+            env=env,
+            stdout=self._log_handle,
+            stderr=subprocess.STDOUT,
+        )
+
+    def tail_log(self, lines: int = 30) -> str:
+        try:
+            return "\n".join(self.log_path.read_text(encoding="utf-8", errors="replace").splitlines()[-lines:])
+        except OSError:
+            return "(no log)"
+
+    def config(self) -> dict:
+        path = self.data_dir / "config.json"
+        for _ in range(50):
+            if path.exists():
+                try:
+                    return json.loads(path.read_text(encoding="utf-8"))
+                except json.JSONDecodeError:
+                    pass
+            time.sleep(0.1)
+        raise AssertionError("Go agent 10s 内未写出 config.json")
+
+    def state(self) -> dict:
+        path = self.data_dir / "agent-state.json"
+        if not path.exists():
+            return {}
+        return json.loads(path.read_text(encoding="utf-8"))
+
+    def stop(self) -> None:
+        self.proc.terminate()
+        try:
+            self.proc.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            self.proc.kill()
+            self.proc.wait(timeout=5)
+        self._log_handle.close()
+
+
+def _wait(fn, *, timeout_s: float = 60, what: str = "条件"):  # type: ignore[no-untyped-def]
+    deadline = time.time() + timeout_s
+    last: Any = None
+    while time.time() < deadline:
+        try:
+            last = fn()
+            if last:
+                return last
+        except Exception as exc:  # noqa: BLE001 - 轮询里任何异常都记下来继续等
+            last = exc
+        time.sleep(0.5)
+    raise AssertionError(f"{timeout_s}s 内未等到{what}，最后状态: {last!r}")
+
+
+def _find_device(server: RealServer, uid: str) -> dict | None:
+    body = server.console("GET", "/api/v1/devices?limit=200")
+    data = body.get("data", body)
+    items = data.get("devices", data.get("items", [])) if isinstance(data, dict) else data
+    for item in items:
+        if item.get("uid") == uid:
+            return dict(item)
+    return None
+
+
+def _send(server: RealServer, uid: str, command_type: str, payload: dict, *, confirm: bool = False) -> dict:
+    body: dict = {"type": command_type, "payload": payload}
+    if confirm:
+        body["confirm"] = True
+    resp = server.console("POST", f"/api/v1/devices/{uid}/commands", body)
+    data = resp.get("data", resp)
+    assert data.get("id"), resp
+    return data
+
+
+def _command(server: RealServer, uid: str, command_id: str) -> dict:
+    body = server.console("GET", f"/api/v1/devices/{uid}/commands/{command_id}")
+    return body.get("data", body)
+
+
+def _wait_command(server: RealServer, uid: str, command_id: str, *, timeout_s: float = 60) -> dict:
+    def done() -> dict | None:
+        record = _command(server, uid, command_id)
+        if record.get("status") in ("ok", "error", "timeout"):
+            return record
+        return None
+
+    return _wait(done, timeout_s=timeout_s, what=f"命令 {command_id} 终态")
+
+
+@pytest.fixture(scope="module")
+def server(tmp_path_factory):  # type: ignore[no-untyped-def]
+    instance = RealServer(tmp_path_factory.mktemp("go-agent-server"))
+    yield instance
+    instance.stop()
+
+
+@pytest.fixture(scope="module")
+def go_agent(server, tmp_path_factory):  # type: ignore[no-untyped-def]
+    if not GO_EXE.exists():
+        pytest.skip("agent-go/dist/observatory-agent.exe 不存在（先跑 build.ps1）")
+    # exec 门控默认关闭（安全默认）：测试预置开启；enroll_key 对齐服务端
+    # 准入密钥（装机时写入 config 的生产语义）。
+    instance = GoAgent(
+        tmp_path_factory.mktemp("go-agent-data"),
+        server,
+        pre_config={"settings": {"exec_enabled": True}, "enroll_key": TEST_ADMISSION_KEY},
+    )
+    yield instance
+    instance.stop()
+
+
+def _device_uid(agent: GoAgent) -> str:
+    # 预置 config 可能还没有 device_uid（enroll 成功后才落盘）——轮询等待。
+    def uid_ready():  # type: ignore[no-untyped-def]
+        try:
+            uid = agent.config().get("device_uid")
+        except AssertionError:
+            return None
+        return uid if uid else None
+
+    uid = str(_wait(uid_ready, timeout_s=90, what="config 落盘 device_uid"))
+    assert uid.startswith("OBS-"), uid
+    # 并存形态：Go 受控端使用 OBS-<主机12位>-G 独立身份，不与 Python 版抢设备记录。
+    assert uid.endswith("-G"), uid
+    return uid
+
+
+# ------------------------------------------------------------------- 用例 ---
+
+
+def test_go_agent_enrolls_and_executes(server: RealServer, go_agent: GoAgent) -> None:
+    uid = _device_uid(go_agent)
+    # enroll：设备自动建档，版本来自 VERSION 文件。
+    device = _wait(lambda: _find_device(server, uid), timeout_s=60, what="设备注册")
+    assert device is not None
+    assert device.get("agent_version") == GO_VERSION
+    # 并存标记：agent_impl="go" + host_uid（主机身份）；阶段 1 能力位全 false。
+    assert device.get("agent_impl") == "go"
+    assert device.get("host_uid") == uid[:-2]
+    capabilities = device["presence"]["capabilities"]
+    assert capabilities["screenshot"] is False
+    assert capabilities["control"] is False
+    assert capabilities["files"] is False
+    assert capabilities["update"] is False
+
+    # exec 逐字段。
+    record = _send(server, uid, "exec", {"command": "echo go-integration-ok", "timeout_s": 10}, confirm=True)
+    result = _wait_command(server, uid, str(record["id"]))
+    assert result["status"] == "ok", result
+    payload = result.get("result") or {}
+    assert payload.get("exit_code") == 0
+    assert "go-integration-ok" in str(payload.get("stdout"))
+    assert payload.get("stderr") == ""
+    assert payload.get("stdout_truncated") is False
+    assert payload.get("stderr_truncated") is False
+    assert payload.get("timed_out") is False
+    assert isinstance(payload.get("duration_ms"), int)
+
+    # UNSUPPORTED：Go 阶段 1 未注册 screenshot。
+    record = _send(server, uid, "screenshot", {})
+    result = _wait_command(server, uid, str(record["id"]))
+    assert result["status"] == "error", result
+    assert result.get("error_code") == "UNSUPPORTED", result
+
+
+def _kick_session(server: RealServer, uid: str) -> None:
+    """强关该设备的现役链路会话（registry 按 uid 匹配）。
+
+    令牌轮换不踢现役会话（鉴权只发生在握手时）——必须关掉它，agent 重连
+    握手才会用旧令牌吃 401，进而触发单飞重注册。会话归属 uvicorn 的事件
+    循环，必须 run_coroutine_threadsafe 投回去，不能在测试线程直接 await。
+    """
+
+    import asyncio  # noqa: PLC0415
+
+    assert server.loop is not None, "服务端事件循环未捕获（agent 尚未注册会话）"
+
+    async def kick() -> tuple[int, str]:
+        links = server.app.state.links
+        kicked = 0
+        diag = []
+        for session in links.sessions():
+            s_uid = str(getattr(session, "uid", ""))
+            s_closed = bool(getattr(session, "closed", True))
+            diag.append(f"uid={s_uid} closed={s_closed} carrier={getattr(session, 'carrier', '?')}")
+            if s_uid == uid and not s_closed:
+                await session.close(code=4000, reason="test: token rotated")
+                kicked += 1
+        return kicked, "; ".join(diag) or "(registry empty)"
+
+    kicked, diag = asyncio.run_coroutine_threadsafe(kick(), server.loop).result(timeout=10)
+    assert kicked >= 1, f"未找到该设备的现役会话（目标 uid={uid}）；registry: {diag}"
+
+
+def test_go_agent_reauth_on_revoked_token(server: RealServer, go_agent: GoAgent) -> None:
+    uid = _device_uid(go_agent)
+    old_token = str(go_agent.config().get("token") or "")
+    assert old_token, "agent 应已持有 token"
+
+    # 持证明在线轮换：服务端覆写 token_hash；宽限=0 → 旧令牌即刻失效。
+    status, body = _enroll(server, uid, token=old_token)
+    assert status == 200, body
+
+    # 强关现役会话 → agent 重连握手 401 → 单飞重注册（测试环境开放 enroll）
+    # → 新 token 落盘。
+    _kick_session(server, uid)
+
+    def token_rotated() -> bool:
+        cfg = go_agent.config()
+        token = str(cfg.get("token") or "")
+        return bool(token) and token != old_token
+
+    _wait(token_rotated, timeout_s=90, what="token 轮换落盘")
+
+    # 不携带 agent_impl/host_uid 的轮换不得清掉并存标记。
+    def metadata_preserved() -> bool:
+        device = _find_device(server, uid)
+        return bool(device and device.get("agent_impl") == "go" and device.get("host_uid") == uid[:-2])
+
+    _wait(metadata_preserved, timeout_s=30, what="轮换后 agent_impl/host_uid 保留")
+
+    # 新 token 可用：命令继续能跑通。
+    record = _send(server, uid, "exec", {"command": "echo after-reauth", "timeout_s": 10}, confirm=True)
+    result = _wait_command(server, uid, str(record["id"]))
+    assert result["status"] == "ok", result
+    assert "after-reauth" in str((result.get("result") or {}).get("stdout"))
+
+
+def _enroll(server: RealServer, uid: str, token: str = "") -> tuple[int, dict]:
+    # 带当前设备令牌 = 所有权证明：服务端允许"在线轮换"（enroll.py 步骤 7+8）。
+    # 不带证明的裸 enroll 会被 device_online 接管守卫拒绝。
+    response = server.client.post(
+        "/api/v1/agent/enroll",
+        json={
+            "uid": uid,
+            "hostname": "go-agent-test",
+            "os_name": "Windows",
+            "os_version": "11",
+            "arch": "AMD64",
+            "agent_version": GO_VERSION,
+        },
+        headers={"X-Device-Token": token} if token else None,
+    )
+    return response.status_code, dict(response.json())
+
+
+def test_go_agent_restart_replays_pending(server: RealServer, go_agent: GoAgent) -> None:
+    uid = _device_uid(go_agent)
+    # 长命令 + 立即杀掉 agent：pending 已落盘、结果未送达。
+    record = _send(server, uid, "exec", {"command": "powershell -NoProfile -Command \"Start-Sleep -Seconds 25\"", "timeout_s": 60}, confirm=True)
+    command_id = str(record["id"])
+
+    def pending_persisted() -> bool:
+        pending = go_agent.state().get("pending_commands") or []
+        return any(str(p.get("id")) == command_id or p.get("command_id") == command_id for p in pending)
+
+    _wait(pending_persisted, timeout_s=60, what="pending 命令落盘")
+
+    go_agent.stop()
+    revived = GoAgent(go_agent.data_dir, server)
+    try:
+        result = _wait_command(server, uid, command_id, timeout_s=120)
+        assert result["status"] == "ok", result
+        payload = result.get("result") or {}
+        # 重启后重执行：25s sleep 正常跑完（exit 0；本机火绒拦 ICMP 不用 ping）。
+        assert payload.get("exit_code") == 0, json.dumps(payload, ensure_ascii=False)
+    finally:
+        revived.stop()
+
+
+def test_go_agent_exits_on_tombstone(server: RealServer, tmp_path_factory) -> None:
+    tmp_dir = tmp_path_factory.mktemp("go-agent-tombstone")
+    agent = GoAgent(tmp_dir, server, pre_config={"enroll_key": TEST_ADMISSION_KEY})
+    try:
+        uid = _device_uid(agent)
+        _wait(lambda: _find_device(server, uid), timeout_s=60, what="设备注册")
+
+        # 以设备身份调 uninstall/ack 立墓碑（服务端语义：确认即 uninstalled_at_ms）。
+        # 注意：ack 只把会话移出 registry、不关 socket——现役 agent 自己 ack 后
+        # 会自退，不依赖服务端踢线；410 终态的真实触发场景是墓碑后带死令牌重连。
+        token = str(agent.config().get("token") or "")
+        assert token, "agent 应已持有 token"
+        response = server.client.post(
+            "/api/v1/agent/uninstall/ack",
+            json={"stage": "done"},
+            headers={"X-Device-Token": token},
+        )
+        assert response.status_code == 200, response.text
+
+        # 重启 agent：新进程带墓碑前颁发的死令牌握手 → 服务端 4410 → 终态退出。
+        agent.stop()
+        revived = GoAgent(agent.data_dir, server)
+        try:
+            def exited() -> bool:
+                return revived.proc.poll() is not None
+
+            _wait(exited, timeout_s=120, what="墓碑后 agent 进程退出")
+        finally:
+            if revived.proc.poll() is None:
+                revived.stop()
+    finally:
+        if agent.proc.poll() is None:
+            agent.stop()

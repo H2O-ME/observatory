@@ -120,13 +120,71 @@ async def device_state_for(session: AsyncSession, device: Device) -> tuple[dict[
     return effective, presence.snapshot(state)
 
 
+GO_UID_SUFFIX = "-G"
+
+
+def _go_host_uid(device: Device) -> str:
+    """The host device uid a Go companion row belongs to (host_uid or -G suffix)."""
+
+    host = str(getattr(device, "host_uid", "") or "").strip().upper()
+    if host:
+        return host
+    uid = str(device.uid or "")
+    if uid.upper().endswith(GO_UID_SUFFIX) and len(uid) > len(GO_UID_SUFFIX):
+        return uid[: -len(GO_UID_SUFFIX)].upper()
+    return ""
+
+
+def _go_companion_out(device: Device, snapshot: dict[str, Any]) -> dict[str, Any]:
+    """Compact summary of a Go companion row attached to the host device card."""
+
+    return {
+        "uid": str(device.uid or ""),
+        "state": str(snapshot.get("state") or ""),
+        "agent_version": str(device.agent_version or ""),
+        "last_seen_ms": int(snapshot.get("last_seen_ms") or 0),
+        "age_ms": snapshot.get("age_ms"),
+        "protocol": int(snapshot.get("protocol") or 0),
+    }
+
+
+def _go_companion_rank(companion: dict[str, Any]) -> tuple[int, int]:
+    state = str(companion.get("state") or "")
+    rank = 2 if state == "online" else 1 if state == "degraded" else 0
+    return rank, int(companion.get("last_seen_ms") or 0)
+
+
+async def _go_companion_for(session: AsyncSession, host_uid: str) -> dict[str, Any] | None:
+    """The best (online > degraded > offline) Go companion for one host device."""
+
+    wanted = str(host_uid or "").strip().upper()
+    if not wanted:
+        return None
+    rows = list(
+        (await session.execute(select(Device).where(Device.agent_impl == "go"))).scalars().all()
+    )
+    best: dict[str, Any] | None = None
+    for row in rows:
+        if row.uninstalled_at_ms or _go_host_uid(row) != wanted:
+            continue
+        _, snapshot = await device_state_for(session, row)
+        summary = _go_companion_out(row, snapshot)
+        if best is None or _go_companion_rank(summary) > _go_companion_rank(best):
+            best = summary
+    return best
+
+
 async def device_payload(session: AsyncSession, device: Device, *, latest_frame_id: int | None = None) -> dict[str, Any]:
     effective, snapshot = await device_state_for(session, device)
+    companion = None
+    if not presence.is_go_agent(device):
+        companion = await _go_companion_for(session, str(device.uid or ""))
     return device_out(
         device,
         state=snapshot,
         effective_settings=effective,
         latest_frame_id=latest_frame_id,
+        go_companion=companion,
     )
 
 
@@ -226,16 +284,53 @@ async def list_devices(
     frame_ids = await latest_frame_ids(session, device_ids)
     # W7: 批量取 uninstall_pending——此前每台设备一条 SQL，设备墙每几秒轮询一次。
     pending_set = await uninstall_pending_many(session, device_ids)
-    payloads = []
+    rendered: dict[int, tuple[dict[str, Any], dict[str, Any]]] = {}
     for device in devices:
         effective = await store().effective(session, device.settings or {})
         state = device_state(device, effective_settings=effective, uninstall_pending=device.id in pending_set)
+        rendered[int(device.id)] = (effective, presence.snapshot(state))
+
+    # Go 伴生折叠：同机 Python 主机记录存在且未卸载时，Go 记录不单独占卡片，
+    # 而是作为主机卡片的 ``go`` 摘要出现（列表里隐藏 Go 行）；主机不存在时
+    # Go 行按普通设备展示（DTO.agent_impl="go"，卡片同样带 go 标签）。
+    primary_uids = {
+        str(device.uid or "").strip().upper()
+        for device in devices
+        if not presence.is_go_agent(device) and not device.uninstalled_at_ms
+    }
+    companions: dict[str, dict[str, Any]] = {}
+    for device in devices:
+        if not presence.is_go_agent(device) or device.uninstalled_at_ms:
+            continue
+        host = _go_host_uid(device)
+        if host not in primary_uids:
+            continue
+        _, snapshot = rendered[int(device.id)]
+        summary = _go_companion_out(device, snapshot)
+        current = companions.get(host)
+        if current is None or _go_companion_rank(summary) > _go_companion_rank(current):
+            companions[host] = summary
+    hidden_ids = {
+        int(device.id)
+        for device in devices
+        if presence.is_go_agent(device)
+        and not device.uninstalled_at_ms
+        and _go_host_uid(device) in companions
+    }
+
+    payloads = []
+    for device in devices:
+        if int(device.id) in hidden_ids:
+            continue
+        effective, snapshot = rendered[int(device.id)]
+        picked = None if presence.is_go_agent(device) else companions.get(str(device.uid or "").strip().upper())
         payloads.append(
             device_out(
                 device,
-                state=presence.snapshot(state),
+                state=snapshot,
                 effective_settings=effective,
                 latest_frame_id=frame_ids.get(device.id),
+                go_companion=picked,
             )
         )
     from ..core.config import resolve_version

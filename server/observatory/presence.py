@@ -22,6 +22,7 @@ from typing import Any, Mapping
 from .core.clock import Clock, SYSTEM_CLOCK
 from .core.config import Settings, can_self_update, is_newer, parse_version
 from .core.log import log_event
+from .core.settings_spec import update_rollout_allows
 from .link.registry import LinkRegistry
 
 log = logging.getLogger(__name__)
@@ -43,6 +44,16 @@ _CAPTURE_BLOCKING_STATES = frozenset({"blocked", "no_session"})
 CONTROL_INPUT_ONLY_SINCE = "0.3.29"
 
 
+def is_go_agent(device_or_impl: Any) -> bool:
+    """True when a device row (or ``agent_impl`` value) is the Go companion agent."""
+
+    if isinstance(device_or_impl, str):
+        value = device_or_impl
+    else:
+        value = getattr(device_or_impl, "agent_impl", "") or ""
+    return str(value).strip().lower() == "go"
+
+
 def _supports_input_only(agent_version: str | None) -> bool:
     try:
         return parse_version(agent_version or "0.0.0") >= parse_version(CONTROL_INPUT_ONLY_SINCE)
@@ -58,6 +69,10 @@ class DeviceState:
     uid: str
     last_seen_ms: int = 0
     agent_version: str = ""
+    #: Go 受控端并存标记：""/python = 现有受控端，go = Go 阶段 1 受控端。
+    agent_impl: str = ""
+    #: Go 伴生记录的同机主机 uid（用于折叠到主机卡片）。
+    host_uid: str = ""
     protocol: int = 2
     uninstalled_at_ms: int | None = None
     uninstall_pending: bool = False
@@ -76,6 +91,8 @@ class DeviceState:
             uid=str(getattr(device, "uid", "") or ""),
             last_seen_ms=int(getattr(device, "last_seen_ms", 0) or 0),
             agent_version=str(getattr(device, "agent_version", "") or ""),
+            agent_impl=str(getattr(device, "agent_impl", "") or ""),
+            host_uid=str(getattr(device, "host_uid", "") or ""),
             protocol=int(getattr(device, "protocol", 2) or 2),
             uninstalled_at_ms=getattr(device, "uninstalled_at_ms", None),
             settings=dict(getattr(device, "settings", None) or {}),
@@ -186,6 +203,10 @@ class PresenceContext:
         }
 
     def _self_update_blocked(self, state: DeviceState) -> str | None:
+        if is_go_agent(state.agent_impl):
+            # Go 阶段 1 不实现更新器：无论版本号如何都不能自动升级；后续由
+            # Go 自己的更新通道接管（短期并存期只做灰度安装）。
+            return "Go 受控端阶段 1 暂不支持自动更新"
         version = (state.agent_version or "").strip()
         if can_self_update(version):
             return None
@@ -196,8 +217,14 @@ class PresenceContext:
     def _has_newer_package(self, state: DeviceState) -> bool:
         """A newer agent package exists and the device is on an upgradeable base."""
 
+        if is_go_agent(state.agent_impl):
+            return False
         latest = (self.latest_agent_version or "").strip()
         if not latest:
+            return False
+        # 灰度发布：名单非空时只有名单内设备看到可更新能力；名单来自
+        # effective settings（device_state 注入的全局+设备级合并结果）。
+        if not update_rollout_allows(dict(state.settings), state.uid):
             return False
         return is_newer(latest, state.agent_version or "")
 
@@ -211,6 +238,18 @@ def _capabilities(
 ) -> dict[str, bool]:
     """The single capability derivation (A13). Nothing else may compute this."""
 
+    if is_go_agent(device.agent_impl):
+        # Go 阶段 1：链路/心跳 + exec/sysinfo 可用；截图/实时控制/文件/时间线/
+        # 自动更新/远程卸载都未实现，能力位必须如实为 false（控制台据此隐藏入口）。
+        return {
+            "control": False,
+            "control_input": False,
+            "files": False,
+            "screenshot": False,
+            "timeline": False,
+            "update": False,
+            "uninstall": False,
+        }
     active = state == STATE_ONLINE
     capture_state = str((capture or {}).get("state") or "")
     capture_ok = active and capture_state not in _CAPTURE_BLOCKING_STATES
@@ -307,6 +346,7 @@ __all__ = [
     "DeviceState",
     "PresenceContext",
     "configure",
+    "is_go_agent",
     "reset",
     "set_latest_agent_version",
     "snapshot",

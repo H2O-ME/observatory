@@ -71,6 +71,12 @@ export function DeviceHero({ device, isFetching, onRefresh }: Props) {
   const memory = num(device.sysinfo, "mem_percent");
   const memTotal = num(device.sysinfo, "mem_total");
   const reason = device.presence.state !== "online" ? device.presence.reason : "";
+  const goAgent = (device.agent_impl || "").toLowerCase() === "go" || Boolean(device.go);
+  const goTitle = goAgent
+    ? device.go
+      ? `Go 伴生受控端 v${device.go.agent_version || "?"}（${STATE_LABEL[device.go.state] ?? device.go.state}）`
+      : "Go 受控端"
+    : "";
 
   if (!desktop) {
     return (
@@ -98,6 +104,14 @@ export function DeviceHero({ device, isFetching, onRefresh }: Props) {
           <p className="mt-0.5 truncate text-xs text-muted-foreground">
             <span className="font-mono">{device.hostname || device.uid}</span>
             <span className="mx-1.5 text-faint">·</span>v{device.agent_version || "?"}
+            {goAgent ? (
+              <>
+                <span className="mx-1.5 text-faint">·</span>
+                <span className="font-mono font-semibold" title={goTitle}>
+                  go
+                </span>
+              </>
+            ) : null}
             <span className="mx-1.5 text-faint">·</span>
             {formatAge(device.presence.age_ms)}
           </p>
@@ -143,6 +157,14 @@ export function DeviceHero({ device, isFetching, onRefresh }: Props) {
             <p className="mt-0.5 min-w-0 break-words text-xs leading-relaxed text-muted-foreground">
               <span className="font-mono">{device.hostname || device.uid}</span>
               <span className="mx-2 text-faint">·</span>v{device.agent_version || "?"}
+              {goAgent ? (
+                <>
+                  <span className="mx-2 text-faint">·</span>
+                  <span className="font-mono font-semibold" title={goTitle}>
+                    go
+                  </span>
+                </>
+              ) : null}
               <span className="mx-2 text-faint">·</span>
               {formatAge(device.presence.age_ms)}
               {device.protocol ? (

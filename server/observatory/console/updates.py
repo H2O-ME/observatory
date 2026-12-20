@@ -37,8 +37,9 @@ from ..core.config import (
 from ..core.db import get_session
 from ..core.errors import AppError
 from ..core.models import Device, Package
+from ..core.settings_spec import rollout_uids, update_rollout_allows
 from . import audit
-from .deps import client_ip, get_settings, require_admin
+from .deps import client_ip, get_settings, require_admin, store
 from .dto import stamp
 from .envelope import ConsoleRoute
 
@@ -52,6 +53,10 @@ FILENAME_RE = re.compile(
 )
 MAX_PACKAGE_BYTES = 256 * 1024 * 1024
 DEFAULT_UPDATE_URL = "/api/v1/public/agent/{version}/package"
+#: Go 受控端并存包：独立 kind / 独立下载路径，**绝不**参与 Python 自动更新 offer。
+GO_AGENT_KIND = "goagent"
+GO_UPDATE_URL = "/api/v1/public/go-agent/{version}/package"
+SUPPORTED_KINDS = frozenset({"agent", GO_AGENT_KIND})
 
 
 class PackageError(ValueError):
@@ -60,6 +65,14 @@ class PackageError(ValueError):
 
 def parse_filename(filename: str) -> tuple[str, str]:
     name = Path(filename).name
+    # Go 受控端包：observatory-goagent-0.3.29.zip / observatory-agent-go-0.3.29.zip
+    # 等文件名变体统一归入 goagent，绝不落进 Python agent 包通道。
+    lowered = name.lower()
+    if "goagent" in lowered or re.search(r"(?:^|[-_.])agent[-_.]?go(?:[-_.]|$)", lowered):
+        version = SEMVER_RE.search(name)
+        if not version:
+            raise PackageError(f"Go 受控端包文件名里没有版本号: {name}（示例 observatory-goagent-0.3.29.zip）")
+        return GO_AGENT_KIND, version.group(0)
     match = FILENAME_RE.match(name)
     if match:
         return match.group("kind"), match.group("version")
@@ -93,6 +106,8 @@ class PackageService:
         return self.root / package.filename
 
     def url_for(self, package: Package) -> str:
+        if package.kind == GO_AGENT_KIND:
+            return GO_UPDATE_URL.format(version=package.version)
         return DEFAULT_UPDATE_URL.format(version=package.version)
 
     def update_payload(self, package: Package) -> dict[str, Any]:
@@ -112,7 +127,7 @@ class PackageService:
             raise PackageError("不是有效的 zip 文件")
 
         kind, version = parse_filename(filename)
-        if kind != "agent":
+        if kind not in SUPPORTED_KINDS:
             raise PackageError(f"暂不支持的包类型: {kind}")
         parse_version(version)
 
@@ -141,7 +156,7 @@ class PackageService:
         package.created_at_ms = now_ms()
         await session.commit()
         await session.refresh(package)
-        log.info("stored agent package %s (%d bytes)", version, len(data))
+        log.info("stored %s package %s (%d bytes)", kind, version, len(data))
         return package
 
     async def discover(self, session: AsyncSession) -> int:
@@ -206,8 +221,17 @@ class PackageService:
         return True
 
     async def update_offer(self, session: AsyncSession, device: Device) -> dict[str, Any] | None:
-        """The offer an agent may receive, gated by the version floor (A3/A13)."""
+        """The offer an agent may receive, gated by the version floor (A3/A13).
 
+        Go 阶段 1 受控端不实现更新器，绝不向它发 Python 包 offer；灰度发布期间
+        （``update_rollout_uids`` 非空）只有名单内设备能拿到自动更新 offer。
+        """
+
+        if presence.is_go_agent(device):
+            return None
+        values = await store().load(session)
+        if not update_rollout_allows(values, str(device.uid or "")):
+            return None
         if not can_self_update(device.agent_version):
             return None
         package = await self.latest(session, "agent")
@@ -243,9 +267,39 @@ async def latest_package(session: AsyncSession, kind: str = "agent") -> Package 
     return max(valid, key=lambda item: parse_version(item.version))
 
 
-async def latest_version(session: AsyncSession) -> str | None:
-    package = await latest_package(session)
+async def latest_version(session: AsyncSession, kind: str = "agent") -> str | None:
+    package = await latest_package(session, kind)
     return package.version if package else None
+
+
+def _go_install_command(settings: Any) -> str:
+    """One-liner for the console exec channel (manual gray deploy of Go agent)."""
+
+    console_host = settings.console_hosts[0] if settings.console_hosts else ""
+    if console_host:
+        script_url = f"https://{console_host}/api/v1/public/go-agent/install.ps1"
+    elif settings.base_urls:
+        script_url = f"{settings.base_urls[0].rstrip('/')}/api/v1/public/go-agent/install.ps1"
+    else:
+        return ""
+    return f'powershell -NoProfile -ExecutionPolicy Bypass -Command "irm {script_url} | iex"'
+
+
+def _package_out(package: Package, *, url: str, latest: str | None) -> dict[str, Any]:
+    return {
+        "kind": package.kind,
+        "version": package.version,
+        "filename": package.filename,
+        "size_bytes": package.size_bytes,
+        "sha256": package.sha256,
+        "notes": package.notes,
+        "created_at_ms": package.created_at_ms,
+        "download_url": url,
+        # G2: "latest" is the highest semantic version, not the most recently
+        # uploaded file. There is deliberately no manual "set latest" endpoint;
+        # this field is the UI's source of truth.
+        "latest": latest is not None and package.version == latest,
+    }
 
 
 @router.get("/updates")
@@ -254,12 +308,19 @@ async def update_status(
     session: AsyncSession = Depends(get_session),
 ) -> dict[str, Any]:
     packages = await service(request).list(session, "agent")
+    go_packages = await service(request).list(session, GO_AGENT_KIND)
     latest = packages[0].version if packages else None
+    latest_go = go_packages[0].version if go_packages else None
     devices = list((await session.execute(select(Device))).scalars().all())
+    values = await store().load(session)
+    rollout_list = sorted(rollout_uids(values.get("update_rollout_uids", "")))
     outdated: list[dict[str, str]] = []
     if latest:
         latest_tuple = parse_version(latest)
         for device in devices:
+            # Go 受控端不走上游安装包更新；灰度期间未入名单的设备也不在推送范围。
+            if presence.is_go_agent(device) or not update_rollout_allows(values, str(device.uid or "")):
+                continue
             try:
                 if parse_version(device.agent_version or "0.0.0") < latest_tuple:
                     outdated.append(
@@ -280,22 +341,23 @@ async def update_status(
             "server_version": resolve_version(),
             "latest_agent_version": latest,
             "outdated": outdated,
+            # 灰度发布状态：名单非空时自动更新只推给名单内设备。
+            "rollout_uids": rollout_list,
+            "rollout_active": bool(rollout_list),
             "packages": [
-                {
-                    "version": package.version,
-                    "filename": package.filename,
-                    "size_bytes": package.size_bytes,
-                    "sha256": package.sha256,
-                    "notes": package.notes,
-                    "created_at_ms": package.created_at_ms,
-                    "download_url": service(request).url_for(package),
-                    # G2: "latest" is the highest semantic version, not the most
-                    # recently uploaded file. There is deliberately no manual
-                    # "set latest" endpoint; this field is the UI's source of truth.
-                    "latest": latest is not None and package.version == latest,
-                }
+                _package_out(package, url=service(request).url_for(package), latest=latest)
                 for package in packages
             ],
+            # Go 受控端并存包：只供手动灰度部署（设备 exec 通道拉取），从不自动推送。
+            "go_agent": {
+                "latest_version": latest_go,
+                "install_script_url": "/api/v1/public/go-agent/install.ps1",
+                "install_command": _go_install_command(get_settings(request)),
+                "packages": [
+                    _package_out(package, url=service(request).url_for(package), latest=latest_go)
+                    for package in go_packages
+                ],
+            },
         }
     )
 
@@ -323,13 +385,18 @@ async def upload_package(
         session,
         action=audit.ACTION_PACKAGE_UPLOAD,
         ip=client_ip(request),
-        detail={"version": package.version, "bytes": package.size_bytes, "sha256": package.sha256},
+        detail={"kind": package.kind, "version": package.version, "bytes": package.size_bytes, "sha256": package.sha256},
     )
-    highest = await latest_version(session)
-    if highest is not None:
-        presence.set_latest_agent_version(highest)
+    if package.kind == GO_AGENT_KIND:
+        # Go 包独立版本线：不更新 presence 的 Python 最新版本，也不触发任何 offer。
+        current_latest = await latest_version(session, GO_AGENT_KIND)
+    else:
+        current_latest = await latest_version(session)
+        if current_latest is not None:
+            presence.set_latest_agent_version(current_latest)
     return stamp(
         {
+            "kind": package.kind,
             "version": package.version,
             "filename": package.filename,
             "size_bytes": package.size_bytes,
@@ -337,7 +404,7 @@ async def upload_package(
             "notes": package.notes,
             "created_at_ms": package.created_at_ms,
             "download_url": packages.url_for(package),
-            "latest": highest is not None and package.version == highest,
+            "latest": current_latest is not None and package.version == current_latest,
         }
     )
 
@@ -363,8 +430,29 @@ async def delete_package(
     return stamp({"ok": True, "message": f"已删除 {version}"})
 
 
+@router.delete("/updates/go-agent/{version}")
+async def delete_go_package(
+    version: str,
+    request: Request,
+    session: AsyncSession = Depends(get_session),
+) -> dict[str, Any]:
+    packages = service(request)
+    deleted = await packages.delete(session, version, GO_AGENT_KIND)
+    if not deleted:
+        raise AppError.gone(f"没有 {version} 版本的 Go 受控端包")
+    await audit.record(
+        session,
+        action=audit.ACTION_PACKAGE_DELETE,
+        ip=client_ip(request),
+        detail={"kind": GO_AGENT_KIND, "version": version},
+    )
+    return stamp({"ok": True, "message": f"已删除 Go 受控端包 {version}"})
+
+
 __all__ = [
     "DEFAULT_UPDATE_URL",
+    "GO_AGENT_KIND",
+    "GO_UPDATE_URL",
     "MIN_SELF_UPDATE_VERSION",
     "MAX_PACKAGE_BYTES",
     "PackageError",

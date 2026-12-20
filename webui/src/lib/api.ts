@@ -539,6 +539,11 @@ export const api = {
       opKey: "devices.commands.list",
     });
   },
+  getCommand(uid: string, id: string) {
+    return request<Command>(`${devicePath(uid)}/commands/${encodeURIComponent(id)}`, {
+      opKey: "devices.commands.get",
+    });
+  },
 
   // ---- frames --------------------------------------------------------
   /**
@@ -722,6 +727,12 @@ export const api = {
   },
   deletePackage(version: string) {
     return request<OkResult>(`${API_ROOT}/updates/agent/${encodeURIComponent(version)}`, {
+      method: "DELETE",
+      opKey: "updates.delete",
+    });
+  },
+  deleteGoPackage(version: string) {
+    return request<OkResult>(`${API_ROOT}/updates/go-agent/${encodeURIComponent(version)}`, {
       method: "DELETE",
       opKey: "updates.delete",
     });
