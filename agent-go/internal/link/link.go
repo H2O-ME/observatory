@@ -31,6 +31,9 @@ type Options struct {
 	ProbeBaseS      time.Duration
 	ProbeMaxS       time.Duration
 	OnCarrierChange func(previous, current, reason string)
+	// OnServerConfig 服务端 welcome/config 推送的生效设置（agent_view 白名单）。
+	// App 据此刷新 exec_enabled 等门控并落盘。
+	OnServerConfig func(config map[string]any)
 }
 
 // Link 唯一链路。Send/Recv 语义与 Python 版逐字段一致。
@@ -404,7 +407,7 @@ func (l *Link) replyPong() {
 	})
 }
 
-// applyWelcome 链路建立回执：心跳间隔 + 服务端版本（link.py:1533-1545）。
+// applyWelcome 链路建立回执：心跳间隔 + 服务端版本 + 生效配置（link.py:1533-1545）。
 func (l *Link) applyWelcome(body any) {
 	m, ok := body.(map[string]any)
 	if !ok {
@@ -420,6 +423,9 @@ func (l *Link) applyWelcome(body any) {
 		l.serverVersion = sv
 		l.mu.Unlock()
 	}
+	if cfg, ok := m["config"].(map[string]any); ok {
+		l.deliverConfig(cfg)
+	}
 	l.mu.Lock()
 	hb := l.heartbeatS
 	sv := l.serverVersion
@@ -427,17 +433,19 @@ func (l *Link) applyWelcome(body any) {
 	log.Printf("链路已建立 welcome: server=%s heartbeat=%ds carrier=%s", orZero(sv), hb, l.Carrier())
 }
 
-// applyConfig 服务端推送配置：仅支持心跳间隔（阶段 1 其余键由命令层 UNSUPPORTED）。
+// applyConfig 服务端推送配置：心跳间隔 + 生效设置（exec_enabled 等门控实时刷新）。
 func (l *Link) applyConfig(body any) {
 	m, ok := body.(map[string]any)
 	if !ok {
 		return
 	}
+	cfg, _ := m["config"].(map[string]any)
+	if cfg == nil {
+		cfg = m
+	}
 	interval := intFromAny(m["heartbeat_interval_s"])
 	if interval == 0 {
-		if cfg, ok := m["config"].(map[string]any); ok {
-			interval = intFromAny(cfg["heartbeat_interval_s"])
-		}
+		interval = intFromAny(cfg["heartbeat_interval_s"])
 	}
 	if interval > 0 {
 		clamped := clampHeartbeat(interval)
@@ -449,6 +457,15 @@ func (l *Link) applyConfig(body any) {
 			log.Printf("心跳间隔更新为 %ds", clamped)
 		}
 	}
+	l.deliverConfig(cfg)
+}
+
+// deliverConfig 把服务端推送的生效设置交给 App（过滤/落盘/原子开关由 App 负责）。
+func (l *Link) deliverConfig(cfg map[string]any) {
+	if len(cfg) == 0 || l.opts.OnServerConfig == nil {
+		return
+	}
+	l.opts.OnServerConfig(cfg)
 }
 
 func clampHeartbeat(v int64) int64 {

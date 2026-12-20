@@ -52,7 +52,7 @@ func DefaultSettings() map[string]any {
 
 // Config config.json 的内存形态（schema 对齐 Python AgentConfig）。
 type Config struct {
-	DeviceUID          string         `json:"device_uid"`
+	DeviceUID string `json:"device_uid"`
 	// HostUID 同机主机身份 OBS-<MachineGuid12>（服务端用它把 Go 伴生受控端
 	// 挂到原 Python 设备的卡片上；不参与鉴权）。
 	HostUID            string         `json:"host_uid,omitempty"`

@@ -44,6 +44,12 @@ log = logging.getLogger(__name__)
 EXE_NAME = "observatory-agent.exe"
 VERSION_FILE = "VERSION"
 
+#: 360 等文件防护会拦截的 API-set DLL 文件名（在 ProgramData/Program Files/
+#: Windows\Temp 等目录新建即报 PermissionError，用户 Temp 目录允许）。用它做
+#: staging 可写性探针，并在解压仍被拦时回退到同卷用户 Temp。
+_AV_PROBE_NAME = "api-ms-win-core-console-l1-1-0.dll"
+_IS_WINDOWS = os.name == "nt"
+
 #: 更新 helper 等待旧进程退出的上限（秒）。
 SWAP_WAIT_S = 120.0
 #: 更新包必须是 64 位十六进制 SHA-256。
@@ -253,6 +259,72 @@ def cleanup_staging(staging_dir: Path, *, keep_archive: bool = False) -> None:
             log.warning("could not clean staging entry %s: %s", path, exc)
 
 
+def _fallback_staging_dirs(primary: Path, install_dir: Path | None) -> list[Path]:
+    """同卷回退 staging 目录（360 拦截 ProgramData 解压时用）。
+
+    360 拒绝在 ProgramData/Program Files/Windows\\Temp 等目录创建
+    ``api-ms-win-*.dll``，但允许用户 Temp 目录；在那里解压好的 payload 目录用
+    ``os.replace`` 整目录改名进安装目录是允许的。只能回退到与安装目录同卷的
+    目录：跨卷 os.replace 不可用。
+    """
+
+    if not _IS_WINDOWS:
+        return []
+    reference = str(install_dir or primary)
+    drive = os.path.splitdrive(reference)[0].lower()
+    candidates: list[Path] = []
+    seen: set[str] = set()
+
+    def add(path: Path) -> None:
+        text = str(path)
+        if text in seen or os.path.splitdrive(text)[0].lower() != drive:
+            return
+        seen.add(text)
+        candidates.append(path)
+
+    for env_name in ("TEMP", "TMP"):
+        value = os.environ.get(env_name, "").strip()
+        if value:
+            add(Path(value) / "Observatory-staging")
+    local_app_data = os.environ.get("LOCALAPPDATA", "").strip()
+    if local_app_data:
+        add(Path(local_app_data) / "Temp" / "Observatory-staging")
+    system_drive = os.environ.get("SystemDrive", drive or "C:").rstrip("\\/") or "C:"
+    users = Path(f"{system_drive}\\Users")
+    try:
+        profiles = sorted(users.iterdir())
+    except OSError:
+        profiles = []
+    for profile in profiles:
+        add(profile / "AppData" / "Local" / "Temp" / "Observatory-staging")
+    add(Path(f"{system_drive}\\Windows\\Temp\\Observatory-staging"))
+    return candidates
+
+
+def _probe_staging_writable(directory: Path) -> bool:
+    """目录能否创建被 360 拦截的 API-set DLL 文件名（解压前快速探针）。"""
+
+    directory = Path(directory)
+    probe = directory / _AV_PROBE_NAME
+    try:
+        directory.mkdir(parents=True, exist_ok=True)
+        probe.write_bytes(b"probe")
+        probe.unlink(missing_ok=True)
+        return True
+    except OSError:
+        return False
+
+
+def _is_permission_error(exc: OSError) -> bool:
+    if isinstance(exc, PermissionError):
+        return True
+    # 13=EACCES；Windows 上 5=ERROR_ACCESS_DENIED。360/ACL 拦截有时以
+    # winerror=5 抛出，有时 errno 直接就是 5，两种都要认。
+    if exc.errno == 13 or getattr(exc, "winerror", None) == 5:
+        return True
+    return _IS_WINDOWS and exc.errno == 5
+
+
 def extract_payload(
     archive: Path,
     destination: Path,
@@ -335,6 +407,7 @@ async def stage_update(
     sha256: str,
     fetch: PackageFetcher,
     staging_dir: Path,
+    install_dir: Path | None = None,
     now_ms: Callable[[], int] = default_now_ms,
     on_event: EventCallback | None = None,
     package_size: int | None = None,
@@ -344,18 +417,36 @@ async def stage_update(
     0.3.1（F34e）：下载前做磁盘预检——``free < 3×包大小`` 直接拒绝（下载 + 解压
     + 目录备份都要空间）。``size_bytes`` 由服务端 update_offer 携带；缺失时跳过
     比例预检，解压阶段仍有 :data:`MAX_EXTRACTED_BYTES` 上限兜底。
+
+    0.3.30（360 真机实测）：文件防护会拒绝在 ProgramData 下新建
+    ``api-ms-win-*.dll``，解压必然 PermissionError。解压前用探针选可写 staging；
+    若仍被拦则回退到与安装目录同卷的用户 Temp 目录（下载好的 zip 保留在主
+    staging，解压目标换到回退目录；helper 也在 payload 同目录启动）。
     """
 
     checksum = validate_sha256(sha256)
     if not version:
         raise UpdateRejected("更新请求缺少 version", step="stage_update")
-    staging = Path(staging_dir)
-    staging.mkdir(parents=True, exist_ok=True)
+    primary = Path(staging_dir)
+    primary.mkdir(parents=True, exist_ok=True)
     # 0.3.23 审查补漏：以下全部是磁盘密集阻塞调用（staging 清扫 rmtree、整包
     # sha256、zip 解压最高 2GB），stage_update 跑在 runtime 主事件循环的更新
     # 后台任务里——裸调会把心跳/命令分发/看门狗冻结秒到分钟级（服务端按 WS
     # idle 踢链路，设备"每次更新必掉线"）。统一挪线程。
-    await asyncio.to_thread(cleanup_staging, staging)
+    await asyncio.to_thread(cleanup_staging, primary)
+    fallbacks = _fallback_staging_dirs(primary, install_dir) if install_dir is not None else []
+    for candidate in fallbacks:
+        if candidate.is_dir():
+            await asyncio.to_thread(cleanup_staging, candidate)
+
+    staging = primary
+    if _IS_WINDOWS and install_dir is not None:
+        if not await asyncio.to_thread(_probe_staging_writable, primary):
+            for candidate in fallbacks:
+                if await asyncio.to_thread(_probe_staging_writable, candidate):
+                    staging = candidate
+                    log.warning("staging 目录被文件防护拦截，改用回退目录 %s", candidate)
+                    break
     if package_size and int(package_size) > 0:
         try:
             free = shutil.disk_usage(staging).free
@@ -377,10 +468,33 @@ async def stage_update(
     await asyncio.to_thread(verify_package, archive, checksum)
     if on_event is not None:
         await on_event("update_extracting", {"version": version})
-    payload_root = await asyncio.to_thread(extract_payload, archive, staging / f"payload-{version}")
+
+    extraction_errors: list[str] = []
+    extract_candidates = [staging]
+    for candidate in fallbacks:
+        if candidate not in extract_candidates:
+            extract_candidates.append(candidate)
+    payload_root: Path | None = None
+    for candidate in extract_candidates:
+        destination = candidate / f"payload-{version}"
+        try:
+            payload_root = await asyncio.to_thread(extract_payload, archive, destination)
+            staging = candidate
+            break
+        except OSError as exc:
+            if not _is_permission_error(exc):
+                raise
+            extraction_errors.append(f"{candidate}: {exc}")
+            await asyncio.to_thread(shutil.rmtree, destination, True)
+            log.warning("解压被文件防护拦截（%s），尝试下一个 staging 目录", exc)
+    if payload_root is None:
+        raise UpdateFailed(
+            "解压被文件防护持续拦截（已尝试回退目录）：" + " | ".join(extraction_errors),
+            step="extract_payload",
+        )
     (payload_root / VERSION_FILE).write_text(version + "\n", encoding="utf-8")
     size = await asyncio.to_thread(lambda: archive.stat().st_size)
-    log.info("agent package %s staged at %s (%s bytes)", version, payload_root, size)
+    log.info("agent package %s staged at %s (%s bytes, staging=%s)", version, payload_root, size, staging)
     return payload_root
 
 
@@ -725,6 +839,7 @@ async def apply_update(
         sha256=checksum,
         fetch=fetch,
         staging_dir=staging_dir,
+        install_dir=install_dir,
         now_ms=now_ms,
         on_event=on_event,
         package_size=package_size,
@@ -734,11 +849,13 @@ async def apply_update(
     # 0.3.23 审查补漏（同 stage_update）：precheck 起 exe 最长 60s、copytree
     # 整个 onedir、helper 观察窗必然空转 20s——全部挪线程，事件循环只做 await。
     await asyncio.to_thread(precheck, payload_root, version)
+    # helper 必须与被替换的 payload 在同一个（可能已回退到用户 Temp 的）staging
+    # 目录：copytree 同样会创建 api-ms-win-*.dll，用原 staging 会在 360 机器上失败。
     helper = await asyncio.to_thread(
         spawn_helper,
         payload_root,
         install_dir=install_dir,
-        staging_dir=staging_dir,
+        staging_dir=Path(payload_root).parent,
         version=version,
         current_pid=os.getpid() if current_pid is None else current_pid,
         now_ms=now_ms,

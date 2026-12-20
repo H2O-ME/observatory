@@ -10,7 +10,10 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"reflect"
 	"regexp"
+	"sync"
+	"sync/atomic"
 
 	"github.com/H2O-ME/observatory/agent-go/internal/command"
 	"github.com/H2O-ME/observatory/agent-go/internal/config"
@@ -20,7 +23,7 @@ import (
 )
 
 // FALLBACK_VERSION 与 Python version.py 保持一致；正常取 exe 旁的 VERSION 文件。
-const FALLBACK_VERSION = "0.3.26"
+const FALLBACK_VERSION = "0.3.30"
 
 var versionRE = regexp.MustCompile(`^\d+\.\d+\.\d+$`)
 
@@ -63,6 +66,11 @@ type App struct {
 	disp   *command.Dispatcher
 	worker *command.Worker
 	client *link.Client
+
+	// mu 串行化配置读写/落盘（重注册与 welcome/config 推送可能并发）。
+	mu sync.Mutex
+	// execEnabled 服务端下发的 exec_enabled 门控（原子读取，命令 worker 并发安全）。
+	execEnabled atomic.Bool
 }
 
 // Build 读取配置、初始化日志与链路。未注册（无 token）也会构建成功：
@@ -96,27 +104,29 @@ func Build(console bool) (*App, error) {
 		BootID:  bootID,
 		client:  client,
 	}
+	a.execEnabled.Store(cfg.ExecEnabled())
 
 	auth := link.NewAuthCoordinator(a.reEnroll)
 	// 心跳/轮询间隔来自 config.settings（服务端可远程调整）。
 	linkOpts := link.Options{
-		Client:        client,
-		Store:         store,
-		Clock:         clock,
-		Auth:          auth,
-		DeviceUID:     cfg.DeviceUID,
-		HostUID:       cfg.HostUID,
-		AgentImpl:     config.AgentImpl,
-		AgentVersion:  version,
-		BootID:        bootID,
-		HeartbeatS:    cfg.HeartbeatIntervalS(),
-		PollIntervalS: cfg.IntSetting("poll_interval_s", 5),
+		Client:         client,
+		Store:          store,
+		Clock:          clock,
+		Auth:           auth,
+		DeviceUID:      cfg.DeviceUID,
+		HostUID:        cfg.HostUID,
+		AgentImpl:      config.AgentImpl,
+		AgentVersion:   version,
+		BootID:         bootID,
+		HeartbeatS:     cfg.HeartbeatIntervalS(),
+		PollIntervalS:  cfg.IntSetting("poll_interval_s", 5),
+		OnServerConfig: a.applyServerConfig,
 	}
 	lk := link.New(linkOpts)
 	a.Link = lk
 
 	a.disp = command.NewDispatcher(1024)
-	command.RegisterExec(a.disp, cfg.ExecEnabled)
+	command.RegisterExec(a.disp, func() bool { return a.execEnabled.Load() })
 	command.RegisterSysinfo(a.disp, version)
 	a.worker = command.NewWorker(store, a.disp, lk.Wake, version)
 	return a, nil
@@ -141,6 +151,7 @@ func (a *App) reEnroll(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	a.mu.Lock()
 	if result.Token != "" {
 		a.Config.Token = result.Token
 	}
@@ -150,14 +161,54 @@ func (a *App) reEnroll(ctx context.Context) error {
 	if result.ServerVersion != "" {
 		a.Config.ServerVersion = result.ServerVersion
 	}
+	if rawCfg, ok := result.Raw["config"].(map[string]any); ok {
+		a.applyServerConfigLocked(rawCfg)
+	}
 	if err := a.Config.Save(a.Paths); err != nil {
+		a.mu.Unlock()
 		// 令牌写盘失败是 0.3.10 级别事故：宁可让本轮重注册标记失败重试，
 		// 也不能让内存 token 当作已持久化继续跑。
 		a.client.SetToken("")
 		return fmt.Errorf("新令牌写盘失败: %w", err)
 	}
+	a.mu.Unlock()
 	log.Printf("重新注册成功，新令牌已写盘")
 	return nil
+}
+
+// applyServerConfig 服务端 welcome/config 推送的生效设置：只接受已知设置键，
+// 变更时刷新门控并原子落盘（服务端设置是唯一事实来源，覆盖本地默认）。
+func (a *App) applyServerConfig(raw map[string]any) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if !a.applyServerConfigLocked(raw) {
+		return
+	}
+	if err := a.Config.Save(a.Paths); err != nil {
+		log.Printf("服务端配置写盘失败（内存已生效）: %v", err)
+	}
+}
+
+// applyServerConfigLocked 调用方持 a.mu。返回是否有变更。
+func (a *App) applyServerConfigLocked(raw map[string]any) bool {
+	if len(raw) == 0 {
+		return false
+	}
+	changed := false
+	for key := range config.DefaultSettings() {
+		value, ok := raw[key]
+		if !ok {
+			continue
+		}
+		if old, exists := a.Config.Settings[key]; !exists || !reflect.DeepEqual(old, value) {
+			a.Config.Settings[key] = value
+			changed = true
+		}
+	}
+	if changed {
+		a.execEnabled.Store(a.Config.ExecEnabled())
+	}
+	return changed
 }
 
 // Run 阻塞运行直到 ctx 取消。心跳、命令 worker、链路循环并行，
