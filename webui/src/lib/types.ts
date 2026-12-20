@@ -84,6 +84,14 @@ export interface Presence {
   self_update_blocked: string | null;
   /** Protocol version the agent currently speaks (2 = legacy, 3 = 0.3.0). */
   protocol: number;
+  /**
+   * Carrier of the row that actually executes live control (server, 0.3.33).
+   * Present on a host card only while a Go companion owns `control`: the
+   * companion's carrier, which can differ from the host link's (Python link
+   * degraded to polling while the Go companion is still on WebSocket).
+   * `transport` always stays the true carrier of this row.
+   */
+  control_transport?: TransportKind;
 }
 
 // -------------------------------------------------------------------- devices ---
@@ -99,6 +107,13 @@ export interface GoCompanion {
   last_seen_ms: number;
   age_ms: number | null;
   protocol: number;
+  /** The companion's own carrier and capability verdict (server, 0.3.33). */
+  transport?: TransportKind;
+  capabilities?: Capabilities;
+  /** Per handover feature: whether it can be handed to Go right now (server, 0.3.33). */
+  features?: Record<string, boolean>;
+  /** Features this host currently hands to Go (server, 0.3.33; `go_features` is not in any settings view). */
+  owned?: string[];
 }
 
 export interface Device {

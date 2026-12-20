@@ -200,6 +200,34 @@ func TestEngineCaptureNowIgnoresDisabled(t *testing.T) {
 	}
 }
 
+// 视频控制流期间暂停周期采集（与 Python set_control_active 同语义）；命令触发
+// 的一次性截图与健康判定不受影响，恢复后立刻可以抓屏。
+func TestEngineControlActivePausesPeriodicCapture(t *testing.T) {
+	jpegData := makeTestJPEG(t, 32, 24, 120)
+	grabs := 0
+	engine := NewEngine(func(quality, maxWidth int) ([]byte, int, int, error) {
+		grabs++
+		return jpegData, 32, 24, nil
+	}, Settings{Enabled: true, IntervalS: 5, ChangeThreshold: 8, JPEGQuality: 80, MaxWidth: 1600}, nil)
+	engine.SetControlActive(true)
+	if frame := engine.Poll(1000); frame != nil || grabs != 0 {
+		t.Fatalf("控制流期间不应周期抓屏 grabs=%d", grabs)
+	}
+	if due := engine.NextDueInMS(1000); due != 60000 {
+		t.Fatalf("暂停期间 NextDueInMS 应为 60000，实际 %d", due)
+	}
+	if frame, err := engine.CaptureNow(1000); err != nil || frame == nil {
+		t.Fatalf("命令截图不应受控制流影响: %v", err)
+	}
+	if health := engine.Health(); health.State != "ok" {
+		t.Fatalf("暂停不改变健康判定: %+v", health)
+	}
+	engine.SetControlActive(false)
+	if frame := engine.Poll(7000); frame == nil || grabs != 2 {
+		t.Fatalf("恢复后应立即抓屏 grabs=%d", grabs)
+	}
+}
+
 func TestSignatureDiffAndJPEGSignature(t *testing.T) {
 	if score := signatureDiff(nil, []byte{1, 2}); score != SignatureChanged {
 		t.Fatalf("nil 前帧应为 255: %d", score)

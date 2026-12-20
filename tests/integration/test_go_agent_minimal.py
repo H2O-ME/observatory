@@ -277,14 +277,23 @@ def test_go_agent_enrolls_and_executes(server: RealServer, go_agent: GoAgent) ->
     device = _wait(lambda: _find_device(server, uid), timeout_s=60, what="设备注册")
     assert device is not None
     assert device.get("agent_version") == GO_VERSION
-    # 并存标记：agent_impl="go" + host_uid（主机身份）；0.3.32 起 screenshot/
-    # timeline 已实现，控制/更新仍未实现（能力位如实为 false）。
+    # 并存标记：agent_impl="go" + host_uid（主机身份）；0.3.33 起 screenshot/
+    # timeline/control 已实现，自动更新/远程卸载仍未实现（能力位如实为 false）。
+    def control_ready():  # type: ignore[no-untyped-def]
+        item = _find_device(server, uid)
+        if not item:
+            return None
+        caps = (item.get("presence") or {}).get("capabilities") or {}
+        return item if caps.get("control") else None
+
+    device = _wait(control_ready, timeout_s=60, what="Go WS 链路与 control 能力就绪")
     assert device.get("agent_impl") == "go"
     assert device.get("host_uid") == uid[:-2]
     capabilities = device["presence"]["capabilities"]
     assert capabilities["screenshot"] is True
     assert capabilities["timeline"] is True
-    assert capabilities["control"] is False
+    assert capabilities["control"] is True
+    assert capabilities["control_input"] is True
     assert capabilities["files"] is True
     assert capabilities["update"] is False
 
@@ -373,6 +382,77 @@ def test_go_agent_screenshot_roundtrip(server: RealServer, go_agent: GoAgent) ->
     latest = server.console("GET", f"/api/v1/devices/{uid}/frames/latest")
     data = latest.get("data") or latest
     assert (data.get("frame") or {}).get("id") == frame_id
+
+
+def test_go_agent_control_start_input_stop_pad(server: RealServer, go_agent: GoAgent) -> None:
+    """0.3.33 control（触控板模式）：真 Go exe 收到 start→input→stop 并启停 helper。"""
+
+    from websockets.sync.client import connect  # noqa: PLC0415
+
+    uid = _device_uid(go_agent)
+    def pad_ready():  # type: ignore[no-untyped-def]
+        item = _find_device(server, uid)
+        if not item:
+            return None
+        caps = (item.get("presence") or {}).get("capabilities") or {}
+        return item if caps.get("control_input") else None
+
+    _wait(pad_ready, timeout_s=60, what="Go control_input 能力就绪")
+    grant = server.console(
+        "POST", f"/api/v1/devices/{uid}/control", {"confirm": True, "ttl_s": 60, "video": False}
+    )
+    data = grant.get("data", grant)
+    token = str(data["token"])
+    ws_url = f"ws://{LOOPBACK_HOST}:{server.port}/api/v1/devices/{uid}/control?token={token}"
+    with connect(ws_url, open_timeout=10) as viewer:
+        ready = json.loads(viewer.recv(timeout=10))
+        assert ready.get("type") == "ready", ready
+        _wait(
+            lambda: "实时控制流开始" in go_agent.tail_log(500) and "video=false" in go_agent.tail_log(500),
+            timeout_s=20,
+            what="Go 控制 helper 启动日志",
+        )
+        # 相对 0,0 移动：不真正移动鼠标，但完整走 control→manager→helper stdin→注入账本路径。
+        viewer.send(json.dumps({"type": "input", "ev": {"kind": "mouse", "action": "move", "relative": True, "dx": 0, "dy": 0}}))
+        time.sleep(0.3)
+    _wait(
+        lambda: "实时控制结束" in go_agent.tail_log(500),
+        timeout_s=20,
+        what="Go 控制 helper 停止并释放日志",
+    )
+
+
+def test_go_agent_control_video_frames(server: RealServer, go_agent: GoAgent) -> None:
+    """0.3.33 control（画面模式）：真 Go exe 经 WS 二进制控制帧下发 JPEG。"""
+
+    from websockets.sync.client import connect  # noqa: PLC0415
+
+    uid = _device_uid(go_agent)
+    def video_ready():  # type: ignore[no-untyped-def]
+        item = _find_device(server, uid)
+        if not item:
+            return None
+        caps = (item.get("presence") or {}).get("capabilities") or {}
+        return item if caps.get("control") else None
+
+    _wait(video_ready, timeout_s=60, what="Go control 能力就绪")
+    grant = server.console(
+        "POST", f"/api/v1/devices/{uid}/control", {"confirm": True, "ttl_s": 60, "video": True}
+    )
+    data = grant.get("data", grant)
+    token = str(data["token"])
+    ws_url = f"ws://{LOOPBACK_HOST}:{server.port}/api/v1/devices/{uid}/control?token={token}"
+    with connect(ws_url, open_timeout=10) as viewer:
+        ready = json.loads(viewer.recv(timeout=10))
+        assert ready.get("type") == "ready", ready
+        try:
+            frame = viewer.recv(timeout=15)
+        except TimeoutError:
+            pytest.skip("当前测试会话无可采集桌面（helper 无法抓屏），已由 screenshot 用例覆盖能力位")
+        assert isinstance(frame, (bytes, bytearray)), f"控制帧应为二进制 JPEG: {type(frame)}"
+        assert bytes(frame[:2]) == b"\xff\xd8", "控制帧不是 JPEG"
+        assert len(frame) > 1000
+        assert "实时控制流开始" in go_agent.tail_log(500)
 
 
 def _kick_session(server: RealServer, uid: str) -> None:

@@ -48,6 +48,8 @@ GO_FILES_SINCE = "0.3.31"
 #: Go 0.3.32 起实现 screenshot 命令与周期采屏/帧上传（timeline）；旧版 Go
 #: 不声明这两个能力，服务端路由/采集归属都不会落到旧版。
 GO_SCREENSHOT_SINCE = "0.3.32"
+#: Go 0.3.33 起实现实时控制（WS 二进制控制帧 + 用户会话 helper 采屏/输入注入）。
+GO_CONTROL_SINCE = "0.3.33"
 
 
 def _version_at_least(agent_version: str | None, floor: str) -> bool:
@@ -252,15 +254,23 @@ def _capabilities(
     """The single capability derivation (A13). Nothing else may compute this."""
 
     if is_go_agent(device.agent_impl):
-        # Go 端能力按版本逐个补齐：0.3.31 files；0.3.32 screenshot/timeline。
-        # 实时控制/自动更新/远程卸载尚未实现，能力位必须如实为 false。
+        # Go 端能力按版本逐个补齐：0.3.31 files；0.3.32 screenshot/timeline；
+        # 0.3.33 control/control_input。自动更新/远程卸载尚未实现，必须为 false。
         active = state == STATE_ONLINE
         capture_state = str((capture or {}).get("state") or "")
         capture_ok = capture_state not in _CAPTURE_BLOCKING_STATES
+        session_ok = capture_state != "no_session"
+        control_enabled = bool(device.settings.get("control_enabled", True))
         screenshot_ready = active and _version_at_least(device.agent_version, GO_SCREENSHOT_SINCE)
+        control_ready = (
+            active
+            and transport == TRANSPORT_WS
+            and control_enabled
+            and _version_at_least(device.agent_version, GO_CONTROL_SINCE)
+        )
         return {
-            "control": False,
-            "control_input": False,
+            "control": control_ready and capture_ok,
+            "control_input": control_ready and session_ok,
             "files": active and _version_at_least(device.agent_version, GO_FILES_SINCE),
             "screenshot": screenshot_ready and capture_ok,
             "timeline": screenshot_ready,

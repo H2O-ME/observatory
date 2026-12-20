@@ -465,6 +465,8 @@ def _make_agent_event_sink(app: FastAPI) -> Any:
             data = body.get("data") if isinstance(body.get("data"), dict) else {}
             if name == "update_failed":
                 _record_update_failure(app, int(device_id), str(data.get("version") or ""))
+            if name in _CONTROL_END_EVENTS:
+                await _end_reported_control(app, int(device_id), name, data)
             async with database.sessionmaker() as session:
                 await console_audit.record(
                     session,
@@ -475,6 +477,31 @@ def _make_agent_event_sink(app: FastAPI) -> Any:
                 )
 
     return sink
+
+
+#: 受控端自己上报"控制已结束"的事件；租约/退出原因 → 观看端可读的说明。
+_CONTROL_END_EVENTS = frozenset({"control_ended", "control_failed"})
+_CONTROL_END_LABELS = {
+    "helper_exited": "受控端控制进程已退出",
+    "lease_expired": "控制租约已到期",
+}
+
+
+async def _end_reported_control(app: FastAPI, device_id: int, name: str, data: dict[str, Any]) -> None:
+    """The agent ended a control session itself: close the viewer now (0.3.33).
+
+    A Go helper that exits (user logoff, crash) or an agent-side lease expiry
+    used to leave the browser on a frozen picture until the grant TTL.
+    """
+
+    from .console.control import revoke_grant_session
+
+    reason = str(data.get("reason") or "").strip()
+    if name == "control_failed":
+        label = reason or "受控端无法启动实时控制"
+    else:
+        label = _CONTROL_END_LABELS.get(reason, reason or "受控端已结束控制")
+    await revoke_grant_session(app, device_id, str(data.get("session") or ""), reason=label[:60])
 
 
 async def _handle_uninstall_ack(app: FastAPI, device_id: int, uid: str, body: dict[str, Any] | None = None) -> None:

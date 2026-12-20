@@ -23,7 +23,7 @@ import logging
 import secrets
 import threading
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Iterable
 
 from fastapi import APIRouter, Depends, Request, WebSocket, WebSocketDisconnect
 from sqlalchemy import select
@@ -34,6 +34,7 @@ from ..core.db import get_session
 from ..core.errors import AppError
 from ..core.models import Device
 from . import audit
+from .companions import host_family_ids
 from .deps import client_ip, get_links, get_settings, require_admin, store
 from .dto import stamp
 from .envelope import ConsoleRoute
@@ -56,6 +57,12 @@ CLOSE_REVOKED = 4410
 #: A5: the per-grant TTL timer closes the viewer with an explicit code so the
 #: browser can distinguish "your 600 s control session expired" from a revoke.
 CLOSE_TTL = 4408
+#: 0.3.33：受控端自己上报控制结束（helper 退出/本地租约到期/启动失败）。
+#: 单独一个码，观看端才能把它和"没有实时通道"区分开；旧版前端按默认分支
+#: 显示"控制会话已结束"。
+CLOSE_AGENT_ENDED = 4411
+#: WebSocket 关闭原因最多 123 字节 UTF-8。
+_MAX_CLOSE_REASON_BYTES = 120
 
 
 @dataclass
@@ -69,6 +76,14 @@ class Grant:
     actor: str
     #: 0.3.29 触控板模式：False 时受控端不采集、不上行画面，只注入输入。
     video: bool = True
+    #: 0.3.33：Go 伴生接管 control 时，控制信封/二进制帧要发给实际执行者行；
+    #: device_id 仍指向请求的主机行（浏览端路径的锚点）。
+    agent_device_id: int = 0
+    agent_uid: str = ""
+    #: 主机级单 viewer 锁的锚点集合：同一台物理主机的全部设备行（Python 主机
+    #: 行 + 同机 Go 伴生行）。无论 grant 经哪一行创建，新 grant 都能抢占旧会话，
+    #: 卸载/删除/归属切换经任意一行撤销也都能命中。
+    lock_ids: frozenset[int] = frozenset()
     revoked: bool = False
     viewer: Any = None
     send_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
@@ -77,6 +92,12 @@ class Grant:
     @property
     def expired(self) -> bool:
         return now_ms() >= self.expires_at_ms
+
+
+def _close_reason(text: str) -> str:
+    """WebSocket close reasons are capped at 123 bytes of UTF-8."""
+
+    return str(text or "").encode("utf-8")[:_MAX_CLOSE_REASON_BYTES].decode("utf-8", errors="ignore")
 
 
 class ControlSessions:
@@ -93,8 +114,12 @@ class ControlSessions:
         ttl_s: int,
         actor: str,
         video: bool = True,
+        agent_device_id: int = 0,
+        agent_uid: str = "",
+        lock_ids: Iterable[int] = (),
     ) -> Grant:
         token = secrets.token_urlsafe(24)
+        executor = int(agent_device_id or device.id)
         grant = Grant(
             token=token,
             device_id=device.id,
@@ -104,14 +129,16 @@ class ControlSessions:
             expires_at_ms=now_ms() + ttl_s * 1000,
             actor=actor,
             video=video,
+            agent_device_id=executor,
+            agent_uid=str(agent_uid or device.uid),
+            lock_ids=frozenset(int(value) for value in lock_ids) | {int(device.id), executor},
         )
         with self._lock:
             self._grants[token] = grant
         return grant
 
     def get(self, token: str, *, device_id: int | None = None) -> Grant | None:
-        with self._lock:
-            grant = self._grants.get(token)
+        grant = self.peek(token)
         if grant is None:
             return None
         if grant.expired or grant.revoked:
@@ -120,20 +147,31 @@ class ControlSessions:
             return None
         return grant
 
+    def peek(self, token: str) -> Grant | None:
+        """The grant record as stored, regardless of expiry/revocation."""
+
+        with self._lock:
+            return self._grants.get(token)
+
     def remove(self, token: str) -> Grant | None:
         with self._lock:
             return self._grants.pop(token, None)
 
+    @staticmethod
+    def _matches(grant: Grant, device_id: int) -> bool:
+        ids = grant.lock_ids or {grant.device_id, grant.agent_device_id or grant.device_id}
+        return int(device_id) in ids
+
     def revoke_device(self, device_id: int) -> list[str]:
         with self._lock:
-            tokens = [token for token, grant in self._grants.items() if grant.device_id == device_id]
+            tokens = [token for token, grant in self._grants.items() if self._matches(grant, device_id)]
         return [token for token in tokens if self.remove(token) is not None]
 
     def grants_for(self, device_id: int) -> list[Grant]:
-        """Live grant objects for a device (the caller decides how to stop them)."""
+        """Live grant objects for a device (host row or its Go companion)."""
 
         with self._lock:
-            return [grant for grant in self._grants.values() if grant.device_id == device_id]
+            return [grant for grant in self._grants.values() if self._matches(grant, device_id)]
 
     def active_count(self) -> int:
         with self._lock:
@@ -141,14 +179,18 @@ class ControlSessions:
 
     def tokens_for(self, device_id: int) -> list[str]:
         with self._lock:
-            return [token for token, grant in self._grants.items() if grant.device_id == device_id]
+            return [token for token, grant in self._grants.items() if self._matches(grant, device_id)]
 
 
 SESSIONS = ControlSessions()
 
 
-async def _send_to_agent(request: Request, grant: Grant, body: dict[str, Any]) -> bool:
-    agent_session = get_links(request).get(grant.device_id)
+async def _send_to_agent(links: Any, grant: Grant, body: dict[str, Any]) -> bool:
+    """Queue one control envelope on the executor's live session (best effort)."""
+
+    agent_session = (
+        links.get(int(grant.agent_device_id or grant.device_id)) if links is not None else None
+    )
     if agent_session is None:
         return False
     try:
@@ -166,25 +208,36 @@ async def _close_viewer(grant: Grant, code: int, reason: str) -> None:
         return
     async with grant.send_lock:
         try:
-            await viewer.close(code=code, reason=reason)
+            await viewer.close(code=code, reason=_close_reason(reason))
         except (RuntimeError, WebSocketDisconnect) as exc:
             # The peer is already gone; log it instead of swallowing silently (A22).
             log.debug("control viewer close failed token_hint=%s code=%s: %s", grant.token[:8], code, exc)
 
 
-async def stop_grant(request: Request, grant: Grant, *, code: int = CLOSE_REVOKED, reason: str = "revoked") -> None:
-    """Send ``ctrl_stop`` and close the browser socket (A5)."""
+async def _end_grant(links: Any, grant: Grant, *, code: int, reason: str, send_stop: bool = True) -> bool:
+    """The one way a grant ends: ``ctrl_stop`` → close the browser socket → cancel timers.
+
+    Idempotent; returns False when the grant had already ended. *send_stop* is
+    False when the agent itself reported the end — there is nothing to tell it.
+    """
 
     if grant.revoked:
-        return
+        return False
     grant.revoked = True
     SESSIONS.remove(grant.token)
-    await _send_to_agent(request, grant, {"session": grant.token, "action": "stop"})
+    if send_stop:
+        await _send_to_agent(links, grant, {"session": grant.token, "action": "stop"})
     await _close_viewer(grant, code, reason)
     for task in list(grant.tasks):
         if task is not asyncio.current_task():
             task.cancel()
-    SESSIONS.remove(grant.token)
+    return True
+
+
+async def stop_grant(request: Request, grant: Grant, *, code: int = CLOSE_REVOKED, reason: str = "revoked") -> None:
+    """Send ``ctrl_stop`` and close the browser socket (A5)."""
+
+    await _end_grant(get_links(request), grant, code=code, reason=reason)
 
 
 async def _expire_after(request: Request, grant: Grant) -> None:
@@ -237,33 +290,39 @@ async def revoke_device_grants(
     ``stop_grant`` needs a ``Request`` for the agent session lookup; this variant
     reads the registry straight from ``app.state`` so assembly/background code
     can revoke without a request context. Returns the number of grants stopped.
+
+    *device_id* may be any row of the machine (Python host row or Go companion
+    row): grants are matched by their host family, never by one row only.
     """
 
     stopped = 0
-    agent_session = None
     links = getattr(app.state, "links", None)
-    if links is not None:
-        agent_session = links.get(int(device_id))
     for grant in SESSIONS.grants_for(int(device_id)):
-        if grant.revoked:
-            continue
-        grant.revoked = True
-        SESSIONS.remove(grant.token)
-        if agent_session is not None:
-            try:
-                await agent_session.send(
-                    "control",
-                    {"session": grant.token, "action": "stop"},
-                    deadline_ms=CONTROL_SEND_DEADLINE_MS,
-                )
-            except Exception as exc:  # noqa: BLE001 - the link may already be gone
-                log.warning("ctrl_stop on revoke failed device=%s token_hint=%s: %s", device_id, grant.token[:8], exc)
-        await _close_viewer(grant, code, reason)
-        for task in list(grant.tasks):
-            if task is not asyncio.current_task():
-                task.cancel()
-        stopped += 1
+        if await _end_grant(links, grant, code=code, reason=reason):
+            stopped += 1
     return stopped
+
+
+async def revoke_grant_session(
+    app: Any, device_id: int, token: str, *, reason: str
+) -> bool:
+    """The agent itself ended one control session (helper exit / lease / failure).
+
+    The viewer must not sit on a frozen picture until the TTL: close it now
+    with :data:`CLOSE_AGENT_ENDED`. Only a row of the grant's own host family
+    may end it, and only by the exact session token; anything else is ignored.
+    """
+
+    grant = SESSIONS.peek(token)
+    if grant is None or not ControlSessions._matches(grant, int(device_id)):
+        return False
+    return await _end_grant(
+        getattr(app.state, "links", None),
+        grant,
+        code=CLOSE_AGENT_ENDED,
+        reason=reason,
+        send_stop=False,
+    )
 
 
 async def _load_device(session: AsyncSession, uid: str) -> Device:
@@ -300,23 +359,29 @@ async def create_control_grant(
     if not effective.get("control_enabled", True):
         raise AppError.unsupported("该设备的实时控制已被禁用")
 
-    # A13: capability only, never a locally re-derived condition.
-    from .devices import device_state_for
+    # A13: capability only, never a locally re-derived condition. 0.3.33：
+    # 按 go_features 归属解析唯一执行者（主机 Python 行或同机 Go 伴生行）；
+    # 默认/回退始终是 Python 主机行，Go 离线或能力位不满足时自动留在主机。
+    from .devices import resolve_feature_target
 
-    _effective, snapshot = await device_state_for(session, device)
+    target, snapshot = await resolve_feature_target(session, device, "control")
     capabilities = snapshot.get("capabilities", {})
     if not capabilities.get("control" if video else "control_input"):
         if not video:
             raise AppError.unsupported("触控板模式需要受控端 0.3.29 或更高版本，且必须有已登录的桌面会话")
         raise AppError.unsupported(str(snapshot.get("reason") or "设备当前不可实时控制"))
-    agent_session = get_links(request).get(device.id)
+    agent_session = get_links(request).get(target.id)
     if agent_session is None:
         raise AppError.unsupported("设备没有活动链路")
 
-    # F23: one viewer per device. A second grant kills the first instead of the
-    # worker's single control stream silently dropping the older viewer's fps
-    # to zero while it kept injecting.
-    await revoke_device_grants(request.app, device.id, reason="superseded by a new control session")
+    # F23: one viewer per machine. The lock spans every row of the host family
+    # (Python host row + Go companion rows), whichever row the earlier grant
+    # came through — a second grant kills the first instead of the worker's
+    # single control stream silently dropping the older viewer's fps to zero
+    # while it kept injecting.
+    lock_ids = await host_family_ids(session, device)
+    for lock_id in sorted(lock_ids):
+        await revoke_device_grants(request.app, lock_id, reason="superseded by a new control session")
 
     grant = SESSIONS.grant(
         device=device,
@@ -325,6 +390,9 @@ async def create_control_grant(
         ttl_s=ttl_s,
         actor="console",
         video=video,
+        agent_device_id=int(target.id),
+        agent_uid=str(target.uid or ""),
+        lock_ids=lock_ids,
     )
     # F23: the TTL watchdog is armed at grant time, not at socket time — a
     # token that never reaches the WS used to live in the table forever.
@@ -405,7 +473,8 @@ async def control_socket(websocket: WebSocket, uid: str) -> None:
     if grant is None:
         await websocket.close(code=4401, reason="invalid grant")
         return
-    agent_session = runtime_links.get(device.id)
+    agent_device_id = int(getattr(grant, "agent_device_id", 0) or device.id)
+    agent_session = runtime_links.get(agent_device_id)
     if agent_session is None:
         await websocket.close(code=CLOSE_NO_CHANNEL, reason="no realtime channel")
         return
@@ -443,7 +512,7 @@ async def control_socket(websocket: WebSocket, uid: str) -> None:
         }
     )
     sent = await _send_to_agent(
-        websocket,
+        runtime_links,
         grant,
         {
             "session": grant.token,
@@ -502,7 +571,7 @@ async def control_socket(websocket: WebSocket, uid: str) -> None:
             # capability was only verified at grant time before.
             if grant.viewer is not websocket:
                 return
-            current_session = websocket.app.state.links.get(device.id)
+            current_session = websocket.app.state.links.get(agent_device_id)
             if current_session is not agent_session or getattr(current_session, "carrier", "") != "ws":
                 await stop_grant(websocket, grant, code=CLOSE_NO_CHANNEL, reason="realtime channel lost")
                 return
@@ -559,7 +628,7 @@ async def control_socket(websocket: WebSocket, uid: str) -> None:
             log.warning("session has no close_control(); legacy stream may leak token_hint=%s", grant.token[:8])
         grant.viewer = None
         if not grant.revoked:
-            await _send_to_agent(websocket, grant, {"session": grant.token, "action": "stop"})
+            await _send_to_agent(runtime_links, grant, {"session": grant.token, "action": "stop"})
         grant.revoked = True
         SESSIONS.remove(grant.token)
         try:
@@ -582,6 +651,7 @@ async def control_socket(websocket: WebSocket, uid: str) -> None:
 
 
 __all__ = [
+    "CLOSE_AGENT_ENDED",
     "CLOSE_NO_CHANNEL",
     "CLOSE_REVOKED",
     "ControlSessions",

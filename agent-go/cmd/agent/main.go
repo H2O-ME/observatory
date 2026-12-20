@@ -26,6 +26,7 @@ import (
 	"github.com/H2O-ME/observatory/agent-go/internal/app"
 	"github.com/H2O-ME/observatory/agent-go/internal/capture"
 	"github.com/H2O-ME/observatory/agent-go/internal/config"
+	"github.com/H2O-ME/observatory/agent-go/internal/control"
 	"github.com/H2O-ME/observatory/agent-go/internal/service"
 )
 
@@ -42,11 +43,31 @@ func main() {
 	captureOnce := flag.Bool("capture-once", false, "（内部）抓一帧 JPEG 写到 stdout，由服务跨会话拉起")
 	captureQuality := flag.Int("capture-quality", 80, "（内部）截图 JPEG 质量")
 	captureMaxWidth := flag.Int("capture-max-width", 1600, "（内部）截图最长边像素")
+	controlHelper := flag.Bool("control-helper", false, "（内部）实时控制 helper：stdin 输入事件 / stdout JPEG 帧")
+	controlFPS := flag.Int("control-fps", 8, "（内部）控制流帧率")
+	controlQuality := flag.Int("control-quality", 40, "（内部）控制帧 JPEG 质量")
+	controlMaxWidth := flag.Int("control-max-width", 1024, "（内部）控制帧最长边像素")
+	controlVideo := flag.Bool("control-video", true, "（内部）是否采集控制画面（触控板模式为 false）")
+	controlLeaseMS := flag.Int64("control-lease-ms", 600000, "（内部）控制租约毫秒（兜底自动释放按键）")
 	baseURLs := urlFlag("base-url", "服务器地址（可多次）")
 	enrollCode := flag.String("enroll-code", "", "部署准入密钥（可选；对应服务端 OBS_ENROLL_KEY）")
 	exePath := flag.String("exe", "", "注册服务时使用的可执行文件路径")
 	flag.Parse()
 
+	if *controlHelper {
+		err := control.RunHelper(control.HelperOptions{
+			FPS:      *controlFPS,
+			Quality:  *controlQuality,
+			MaxWidth: *controlMaxWidth,
+			Video:    *controlVideo,
+			LeaseMS:  *controlLeaseMS,
+		}, os.Stdin, os.Stdout, os.Stderr)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "控制 helper 退出：%v\n", err)
+			os.Exit(1)
+		}
+		return
+	}
 	if *captureOnce {
 		if err := capture.RunOnce(*captureQuality, *captureMaxWidth, os.Stdout); err != nil {
 			fmt.Fprintf(os.Stderr, "采屏失败：%v\n", err)

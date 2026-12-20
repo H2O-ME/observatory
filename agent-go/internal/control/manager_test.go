@@ -1,0 +1,345 @@
+package control
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/binary"
+	"fmt"
+	"os"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/H2O-ME/observatory/agent-go/internal/capture"
+)
+
+// 假 helper：由 launchFixture 以当前测试二进制启动（命令行末尾带标记），
+// 逐行读 stdin，每读到一行就写出一帧 "[长度][该行内容]"，stdin EOF 即退出。
+func TestManagerHelperProcess(t *testing.T) {
+	if !hasArg(helperMarker) {
+		return
+	}
+	reader := bufio.NewReader(os.Stdin)
+	var lenBuf [4]byte
+	for {
+		line, err := reader.ReadString('\n')
+		if payload := []byte(strings.TrimSpace(line)); len(payload) > 0 {
+			binary.BigEndian.PutUint32(lenBuf[:], uint32(len(payload)))
+			_, _ = os.Stdout.Write(lenBuf[:])
+			_, _ = os.Stdout.Write(payload)
+		}
+		if err != nil {
+			os.Exit(0)
+		}
+	}
+}
+
+const helperMarker = "control-manager-helper-fixture"
+
+func hasArg(want string) bool {
+	for _, arg := range os.Args {
+		if arg == want {
+			return true
+		}
+	}
+	return false
+}
+
+// launchFixture 把管理器的 helper 启动重定向到 TestManagerHelperProcess。
+func launchFixture(started chan<- *capture.UserProcess) Launch {
+	return func(_ string, _ []string, _ bool) (*capture.UserProcess, error) {
+		proc, err := capture.StartUserProcess(
+			os.Args[0], []string{"-test.run=^TestManagerHelperProcess$", "--", helperMarker}, true,
+		)
+		if err == nil && started != nil {
+			started <- proc
+		}
+		return proc, err
+	}
+}
+
+type fakeSender struct {
+	mu     sync.Mutex
+	frames []string
+	events []sentEvent
+}
+
+type sentEvent struct {
+	name string
+	data map[string]any
+}
+
+func (s *fakeSender) SendControlFrame(session string, payload []byte, _ int64) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.frames = append(s.frames, session+"|"+string(payload))
+	return true
+}
+
+func (s *fakeSender) DropControlFrames(string) {}
+
+func (s *fakeSender) SendEvent(name string, data map[string]any) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.events = append(s.events, sentEvent{name: name, data: data})
+}
+
+func (s *fakeSender) frameCount() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return len(s.frames)
+}
+
+// waitEvent 等到第一条 name 事件（5 秒内），返回它的 data。
+func (s *fakeSender) waitEvent(t *testing.T, name string) map[string]any {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		s.mu.Lock()
+		for _, ev := range s.events {
+			if ev.name == name {
+				s.mu.Unlock()
+				return ev.data
+			}
+		}
+		s.mu.Unlock()
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("没有等到 %s 事件", name)
+	return nil
+}
+
+func waitFrames(t *testing.T, s *fakeSender, want int) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if s.frameCount() >= want {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("控制帧不足：期望 %d，实际 %d", want, s.frameCount())
+}
+
+func waitClosed(t *testing.T, ch <-chan struct{}, what string) {
+	t.Helper()
+	select {
+	case <-ch:
+	case <-time.After(10 * time.Second):
+		t.Fatalf("%s 超时", what)
+	}
+}
+
+func startBody(token string, video bool) map[string]any {
+	return map[string]any{
+		"action": "start", "session": token, "fps": 8, "quality": 40, "video": video, "ttl_s": 60,
+	}
+}
+
+func inputBody(token string, n int) map[string]any {
+	return map[string]any{
+		"action": "input", "session": token,
+		"ev": map[string]any{"kind": "mouse", "n": float64(n)},
+	}
+}
+
+func stopBody(token string) map[string]any {
+	return map[string]any{"action": "stop", "session": token}
+}
+
+func TestParseStartClamps(t *testing.T) {
+	opts := parseStart(map[string]any{"fps": float64(99), "quality": float64(1), "ttl_s": float64(5)}, nil)
+	if opts.FPS != 15 || opts.Quality != 20 {
+		t.Fatalf("fps/quality 未钳制: %+v", opts)
+	}
+	if opts.LeaseMS != 30_000 {
+		t.Fatalf("租约下限应为 30s: %d", opts.LeaseMS)
+	}
+	if opts.Video != true {
+		t.Fatal("缺省应为视频模式")
+	}
+	long := parseStart(map[string]any{"lease_ms": float64(99_000_000), "video": false}, func() int { return 0 })
+	if long.LeaseMS != 3_600_000 || long.Video {
+		t.Fatalf("租约上限/video 解析错误: %+v", long)
+	}
+	if long.MaxWidth != 1024 {
+		t.Fatalf("control_max_width 未下发时应取默认 1024: %d", long.MaxWidth)
+	}
+	args := long.args()
+	if args[0] != "--control-helper" || args[len(args)-1] != "3600000" {
+		t.Fatalf("helper 参数不对: %v", args)
+	}
+}
+
+// 过期会话的 stop 不能冲掉槽里另一个令牌的 start；同令牌的 stop 则作废它。
+func TestIntentSlotSemantics(t *testing.T) {
+	m := NewManager(Options{})
+	m.setIntent(&intent{start: true, token: "B"})
+	m.SubmitStop("A", "stop:stop")
+	got := m.takeIntent()
+	if got == nil || !got.start || got.token != "B" {
+		t.Fatalf("过期 stop 冲掉了 B 的 start: %+v", got)
+	}
+	m.setIntent(&intent{start: true, token: "B"})
+	m.SubmitStop("B", "stop:stop")
+	got = m.takeIntent()
+	if got == nil || got.start || got.token != "B" {
+		t.Fatalf("同令牌 stop 应作废 B 的 start: %+v", got)
+	}
+	m.setIntent(&intent{start: true, token: "B"})
+	m.SubmitStop("", "carrier_lost")
+	if got = m.takeIntent(); got == nil || got.start {
+		t.Fatalf("空令牌 stop 应停止任意会话: %+v", got)
+	}
+}
+
+// 输入洪峰之后紧跟的 stop 必须生效（旧实现 start/stop 与输入共用一个有界
+// 队列，洪峰时 stop 入队失败被丢，会话只能等租约到期）。
+func TestStopSurvivesInputFlood(t *testing.T) {
+	started := make(chan *capture.UserProcess, 4)
+	m := NewManager(Options{ExePath: "x", Local: true, Sender: &fakeSender{}, Launch: launchFixture(started)})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go m.Run(ctx)
+
+	m.Submit(startBody("T1", false))
+	proc := <-started
+	for i := 0; i < maxInputBacklog*3; i++ {
+		m.Submit(inputBody("T1", i))
+	}
+	m.Submit(stopBody("T1"))
+	waitClosed(t, proc.Done(), "洪峰后的 stop 没有结束 helper")
+
+	// 载体丢失（空令牌 stop）与应用关闭（ctx 取消）同样必须结束 helper。
+	m.Submit(startBody("T2", false))
+	proc2 := <-started
+	m.SubmitStop("", "carrier_lost")
+	waitClosed(t, proc2.Done(), "空令牌 stop 没有结束 helper")
+
+	m.Submit(startBody("T3", false))
+	proc3 := <-started
+	cancel()
+	waitClosed(t, proc3.Done(), "ctx 取消没有结束 helper")
+}
+
+func TestFramesForwardedAndHelperExitNotifies(t *testing.T) {
+	started := make(chan *capture.UserProcess, 4)
+	sender := &fakeSender{}
+	m := NewManager(Options{ExePath: "x", Local: true, Sender: sender, Launch: launchFixture(started)})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go m.Run(ctx)
+
+	m.Submit(startBody("T1", true))
+	proc := <-started
+	// 非当前会话的输入绝不转给 helper。
+	m.Submit(inputBody("OTHER", 1))
+	m.Submit(inputBody("T1", 7))
+	waitFrames(t, sender, 1)
+
+	// helper 自己退出（用户注销/崩溃/被杀）→ 上报 control_ended(helper_exited)。
+	proc.Kill()
+	data := sender.waitEvent(t, "control_ended")
+	if data["reason"] != "helper_exited" || data["session"] != "T1" {
+		t.Fatalf("control_ended 内容不对: %v", data)
+	}
+	time.Sleep(100 * time.Millisecond)
+	sender.mu.Lock()
+	defer sender.mu.Unlock()
+	if len(sender.frames) != 1 {
+		t.Fatalf("过期会话的输入被转给了 helper: %d 帧", len(sender.frames))
+	}
+	if !bytes.Contains([]byte(sender.frames[0]), []byte(`"n":7`)) {
+		t.Fatalf("转发帧内容不对: %s", sender.frames[0])
+	}
+}
+
+func TestStartRejectedWhenDisabled(t *testing.T) {
+	sender := &fakeSender{}
+	calls := 0
+	m := NewManager(Options{
+		Enabled: func() bool { return false },
+		Sender:  sender,
+		Launch: func(string, []string, bool) (*capture.UserProcess, error) {
+			calls++
+			return nil, errFixture
+		},
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go m.Run(ctx)
+	m.Submit(startBody("T1", true))
+	data := sender.waitEvent(t, "control_failed")
+	if calls != 0 || data["session"] != "T1" {
+		t.Fatalf("禁用时不该启动 helper: calls=%d data=%v", calls, data)
+	}
+}
+
+// 轮询载具上迟到的 start（经可靠 outbox 在 WS 断开后才送到）不能白起 helper。
+func TestStartRejectedOffWebSocket(t *testing.T) {
+	sender := &fakeSender{}
+	m := NewManager(Options{
+		Carrier: func() string { return "http" },
+		Sender:  sender,
+		Launch: func(string, []string, bool) (*capture.UserProcess, error) {
+			return nil, errFixture
+		},
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go m.Run(ctx)
+	m.Submit(startBody("T1", true))
+	data := sender.waitEvent(t, "control_failed")
+	if data["session"] != "T1" {
+		t.Fatalf("非 WS 载体应上报 control_failed: %v", data)
+	}
+}
+
+// 会话建立/结束都要通知 OnSessionChange（App 据此在视频控制流期间暂停周期
+// 采集）；新会话抢占旧会话时先报旧会话结束。
+func TestSessionChangeHook(t *testing.T) {
+	started := make(chan *capture.UserProcess, 4)
+	hooks := make(chan string, 16)
+	m := NewManager(Options{
+		ExePath: "x",
+		Local:   true,
+		Sender:  &fakeSender{},
+		Launch:  launchFixture(started),
+		OnSessionChange: func(active, video bool) {
+			hooks <- fmt.Sprintf("%v/%v", active, video)
+		},
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go m.Run(ctx)
+
+	m.Submit(startBody("T1", true))
+	<-started
+	expectHook(t, hooks, "true/true")
+	m.Submit(startBody("T2", false))
+	<-started
+	expectHook(t, hooks, "false/false")
+	expectHook(t, hooks, "true/false")
+	m.Submit(stopBody("T2"))
+	expectHook(t, hooks, "false/false")
+}
+
+func expectHook(t *testing.T, hooks <-chan string, want string) {
+	t.Helper()
+	select {
+	case got := <-hooks:
+		if got != want {
+			t.Fatalf("会话通知不符：期望 %s，实际 %s", want, got)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatalf("没有等到会话通知 %s", want)
+	}
+}
+
+var errFixture = &fixtureError{}
+
+type fixtureError struct{}
+
+func (*fixtureError) Error() string { return "fixture: must not launch" }

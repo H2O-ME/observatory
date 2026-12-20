@@ -11,6 +11,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/gorilla/websocket"
+
 	"github.com/H2O-ME/observatory/agent-go/internal/envelope"
 	"github.com/H2O-ME/observatory/agent-go/internal/state"
 )
@@ -37,6 +39,9 @@ type Options struct {
 	// HeartbeatPayload 心跳/hello 的附加载荷（sysinfo、state.capture 等）。
 	// 与 Python _heartbeat_payload 对齐；App 注入。
 	HeartbeatPayload func() map[string]any
+	// OnControl 服务端下行 control 信封（start/input/stop）。
+	// 回调只负责投递到控制事件队列，不得阻塞链路读循环。
+	OnControl func(body map[string]any)
 }
 
 // Link 唯一链路。Send/Recv 语义与 Python 版逐字段一致。
@@ -48,15 +53,28 @@ type Link struct {
 	opts   Options
 	policy *CarrierPolicy
 
-	mu            sync.Mutex
-	heartbeatS    int64
-	serverVersion string
-	carrier       string
-	closing       bool
-	terminated    bool
-	lastError     string
-	downCursor    string // 内存态游标；持久化在 state.DownCursor
-	wake          wakeChan
+	mu                sync.Mutex
+	heartbeatS        int64
+	serverVersion     string
+	carrier           string
+	closing           bool
+	terminated        bool
+	lastError         string
+	downCursor        string // 内存态游标；持久化在 state.DownCursor
+	lastCursorPersist time.Time
+	wake              wakeChan
+
+	// 实时控制帧单槽：本机同一时刻只有一个控制会话，新帧覆盖尚未写出的旧帧
+	// （拥塞丢旧帧保新帧，队列永远不会无界堆积），由 WS 主循环写出。
+	ctrlMu   sync.Mutex
+	ctrlSlot *controlFrame
+	ctrlWake wakeChan
+}
+
+// controlFrame 待写出的最新一帧控制画面。
+type controlFrame struct {
+	session string
+	blob    []byte
 }
 
 // wake 非阻塞唤醒通道；inflight 在途长轮询放弃后立刻带上新上行重发。
@@ -98,6 +116,7 @@ func New(opts Options) *Link {
 		policy:     NewCarrierPolicy(nil, opts.ProbeBaseS, opts.ProbeMaxS),
 		heartbeatS: opts.HeartbeatS,
 		wake:       newWake(),
+		ctrlWake:   newWake(),
 	}
 }
 
@@ -200,6 +219,62 @@ func (l *Link) Send(kind string, body map[string]any) error {
 		return fmt.Errorf("上行入队失败: %w", err)
 	}
 	l.signalWake()
+	return nil
+}
+
+// SendControlFrame 入队一帧实时控制画面（仅 WS 载体）；返回是否接受。
+// 单槽合并：新帧覆盖尚未写出的旧帧，避免慢上行下帧队列无界堆积。
+func (l *Link) SendControlFrame(session string, payload []byte, tsMS int64) bool {
+	if session == "" || len(payload) == 0 {
+		return false
+	}
+	l.mu.Lock()
+	carrier := l.carrier
+	l.mu.Unlock()
+	if carrier != "ws" {
+		return false
+	}
+	blob, err := envelope.EncodeControlFrame(session, tsMS, payload)
+	if err != nil {
+		log.Printf("控制帧编码失败: %v", err)
+		return false
+	}
+	l.ctrlMu.Lock()
+	l.ctrlSlot = &controlFrame{session: session, blob: blob}
+	l.ctrlMu.Unlock()
+	l.ctrlWake.signal()
+	return true
+}
+
+// DropControlFrames 丢弃某个控制会话尚未发出的控制帧（session 为空清空全部）。
+func (l *Link) DropControlFrames(session string) {
+	l.ctrlMu.Lock()
+	if session == "" || (l.ctrlSlot != nil && l.ctrlSlot.session == session) {
+		l.ctrlSlot = nil
+	}
+	l.ctrlMu.Unlock()
+}
+
+func (l *Link) dropAllControlFrames() {
+	l.DropControlFrames("")
+}
+
+// flushControlWS 写出最新的待发控制帧（调用方为 WS 主循环，天然单写者）。
+func (l *Link) flushControlWS(ws *websocket.Conn) error {
+	l.ctrlMu.Lock()
+	frame := l.ctrlSlot
+	l.ctrlSlot = nil
+	l.ctrlMu.Unlock()
+	if frame == nil {
+		return nil
+	}
+	// 慢上行/死连接不能无限阻塞心跳与上行文本信封（Python 0.3.28 同语义）。
+	_ = ws.SetWriteDeadline(time.Now().Add(5 * time.Second))
+	err := ws.WriteMessage(websocket.BinaryMessage, frame.blob)
+	_ = ws.SetWriteDeadline(time.Time{})
+	if err != nil {
+		return mapWSClose(err)
+	}
 	return nil
 }
 
@@ -343,6 +418,17 @@ func (l *Link) onDownlink(env *envelope.Envelope) error {
 	case "config":
 		l.applyConfig(body)
 		return l.advance(env.ID)
+	case "control":
+		// 实时控制（start/input/stop）：处理完推进游标；回调只投递事件不阻塞。
+		if l.opts.OnControl != nil {
+			l.opts.OnControl(env.Body)
+		}
+		if action, _ := env.Body["action"].(string); action == "input" {
+			// 输入事件是瞬态高频（可达 30Hz）：只更新内存游标，落盘做节流，
+			// 否则每个鼠标移动都 fsync 一次状态文件（Python 0.3.1 F33 同因）。
+			return l.advanceTransient(env.ID)
+		}
+		return l.advance(env.ID)
 	case "update_offer":
 		// 无回执内部信封（runtime.py:1054）：记日志消化，不阻塞重投。
 		log.Printf("收到 update_offer（Go agent 阶段 1 不支持自动更新），已消化 id=%s", env.ID)
@@ -372,7 +458,24 @@ func (l *Link) onDownlink(env *envelope.Envelope) error {
 func (l *Link) advance(msgID string) error {
 	l.mu.Lock()
 	l.downCursor = msgID
+	l.lastCursorPersist = time.Now()
 	l.mu.Unlock()
+	return l.store.ConsumeDownlink(msgID)
+}
+
+// advanceTransient 瞬态输入类下行：内存游标立即前移，落盘每 2 秒最多一次。
+func (l *Link) advanceTransient(msgID string) error {
+	l.mu.Lock()
+	l.downCursor = msgID
+	now := time.Now()
+	shouldPersist := now.Sub(l.lastCursorPersist) >= 2*time.Second
+	if shouldPersist {
+		l.lastCursorPersist = now
+	}
+	l.mu.Unlock()
+	if !shouldPersist {
+		return nil
+	}
 	return l.store.ConsumeDownlink(msgID)
 }
 

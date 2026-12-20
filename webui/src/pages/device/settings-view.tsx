@@ -16,6 +16,7 @@ import { useViewport } from "@/hooks/use-viewport";
 import { api, isApiError } from "@/lib/api";
 import type { Device, SettingSpec } from "@/lib/types";
 import { cn } from "@/lib/utils";
+import { GoFeaturePanel } from "./go-features-panel";
 
 const INHERIT = "__inherit__";
 
@@ -47,6 +48,9 @@ export function DeviceSettingsView({ device }: { device: Device }) {
   const touch = !desktop;
   const stack = watch ? "space-y-3" : "space-y-4";
   const uid = device.uid;
+  // Go 伴生行自己没有"归属"可切；go_features 的归属切换在专用面板里做，不再
+  // 当成普通文本项渲染。
+  const isGoRow = (device.agent_impl || "").toLowerCase() === "go";
 
   const settingsQuery = useQuery({ queryKey: ["settings"], queryFn: api.getSettings, staleTime: 30_000 });
   const effectiveQuery = useQuery({
@@ -62,11 +66,12 @@ export function DeviceSettingsView({ device }: { device: Device }) {
   const specs = settingsQuery.data?.specs ?? {};
   const globalValues = settingsQuery.data?.values ?? {};
   const effectiveValues = effectiveQuery.data?.settings ?? {};
+  const goFeatures = typeof effectiveValues.go_features === "string" ? effectiveValues.go_features : "";
 
   const overridable = useMemo(
     () =>
       Object.entries(specs)
-        .filter(([, spec]) => spec.per_device && !spec.secret)
+        .filter(([key, spec]) => spec.per_device && !spec.secret && key !== "go_features")
         .sort(([a], [b]) => a.localeCompare(b)),
     [specs],
   );
@@ -124,9 +129,7 @@ export function DeviceSettingsView({ device }: { device: Device }) {
         `已保存 ${Object.keys(values).length} 项本设备覆盖；在线受控端会立即收到新配置，离线设备会在重新上线后收到。`,
       );
       setEdits({});
-      await queryClient.invalidateQueries({ queryKey: ["device", uid] });
-      await queryClient.invalidateQueries({ queryKey: ["device-settings", uid] });
-      await queryClient.invalidateQueries({ queryKey: ["devices"] });
+      await refreshDevice();
     } catch (failure) {
       setError(isApiError(failure) ? failure.message : "保存失败");
     } finally {
@@ -137,6 +140,34 @@ export function DeviceSettingsView({ device }: { device: Device }) {
   const isOverridden = (key: string) =>
     Object.prototype.hasOwnProperty.call(effectiveValues, key) &&
     JSON.stringify(effectiveValues[key]) !== JSON.stringify(globalValues[key]);
+
+  const refreshDevice = async () => {
+    await queryClient.invalidateQueries({ queryKey: ["device", uid] });
+    await queryClient.invalidateQueries({ queryKey: ["device-settings", uid] });
+    await queryClient.invalidateQueries({ queryKey: ["devices"] });
+  };
+
+  /** 写回 go_features（空 = 全部回到 Python 版）；失败时保留面板里暂存的选择。 */
+  const applyGoFeatures = async (value: string): Promise<boolean> => {
+    setBusy(true);
+    setError("");
+    setMessage("");
+    try {
+      await api.patchDevice(uid, { settings: { go_features: value } });
+      setMessage(
+        value
+          ? `已更新 Go 伴生受控端的功能归属：${value}。之后的请求按新归属下发。`
+          : "已全部回到 Python 版：之后的请求立即由 Python 受控端执行。",
+      );
+      await refreshDevice();
+      return true;
+    } catch (failure) {
+      setError(isApiError(failure) ? failure.message : "保存失败");
+      return false;
+    } finally {
+      setBusy(false);
+    }
+  };
 
   const loadError =
     settingsQuery.isError || effectiveQuery.isError
@@ -200,6 +231,9 @@ export function DeviceSettingsView({ device }: { device: Device }) {
           <LoadingBlock label="正在读取设置与生效值…" rows={6} />
         ) : (
           <>
+            {isGoRow ? null : (
+              <GoFeaturePanel device={device} goFeatures={goFeatures} busy={busy} onApply={applyGoFeatures} />
+            )}
             <Panel
               title="可按设备覆盖"
               hint="留空 = 继承全局"

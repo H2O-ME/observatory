@@ -1,0 +1,179 @@
+// 实时控制用的可复用 GDI 采屏器（一帧一帧地抓取 + JPEG 编码）。
+package capture
+
+import (
+	"bytes"
+	"fmt"
+	"image"
+	"image/jpeg"
+	"math"
+	"unsafe"
+)
+
+// EnableDPIAwareness 进程级 DPI 感知：不设置时高分屏只能采到 1x 缩放后的模糊桌面。
+func EnableDPIAwareness() {
+	if r, _, _ := procSetProcessDpiAwarenessContext.Call(^uintptr(3)); r == 0 {
+		_, _, _ = procSetProcessDPIAware.Call()
+	}
+}
+
+// ScreenCapturer 复用 GDI 设备上下文与 DIB，适合实时控制流逐帧采集。
+type ScreenCapturer struct {
+	srcDC  uintptr
+	memDC  uintptr
+	hbmp   uintptr
+	oldObj uintptr
+	bits   unsafe.Pointer
+
+	srcX, srcY, srcW, srcH int
+	dstW, dstH             int
+	closed                 bool
+}
+
+// NewScreenCapturer 创建采集器；maxWidth<=0 时按原分辨率采集。
+func NewScreenCapturer(maxWidth int) (*ScreenCapturer, error) {
+	EnableDPIAwareness()
+	c := &ScreenCapturer{}
+	if err := c.init(maxWidth); err != nil {
+		c.Close()
+		return nil, err
+	}
+	return c, nil
+}
+
+func (c *ScreenCapturer) init(maxWidth int) error {
+	srcW := int(getSystemMetrics(smCxVirtualScreen))
+	srcH := int(getSystemMetrics(smCyVirtualScreen))
+	srcX := int(getSystemMetrics(smXVirtualScreen))
+	srcY := int(getSystemMetrics(smYVirtualScreen))
+	if srcW <= 0 || srcH <= 0 {
+		srcW = int(getSystemMetrics(smCxScreen))
+		srcH = int(getSystemMetrics(smCyScreen))
+		srcX, srcY = 0, 0
+	}
+	if srcW <= 0 || srcH <= 0 {
+		return fmt.Errorf("无法获取桌面分辨率（%dx%d）", srcW, srcH)
+	}
+	dstW, dstH := srcW, srcH
+	if maxWidth > 0 && srcW > maxWidth {
+		dstW = maxWidth
+		dstH = int(math.Round(float64(srcH) * float64(maxWidth) / float64(srcW)))
+		if dstH < 1 {
+			dstH = 1
+		}
+	}
+	if dstW > 16384 || dstH > 16384 || dstW*dstH > 16*1024*1024 {
+		return fmt.Errorf("桌面尺寸异常（%dx%d）", dstW, dstH)
+	}
+	srcDC, _, _ := procGetDC.Call(0)
+	if srcDC == 0 {
+		return fmt.Errorf("GetDC 失败")
+	}
+	memDC, _, _ := procCreateCompatibleDC.Call(srcDC)
+	if memDC == 0 {
+		procReleaseDC.Call(0, srcDC)
+		return fmt.Errorf("CreateCompatibleDC 失败")
+	}
+	info := bitmapInfo{Header: bitmapInfoHeader{
+		Size:        uint32(unsafe.Sizeof(bitmapInfoHeader{})),
+		Width:       int32(dstW),
+		Height:      -int32(dstH),
+		Planes:      1,
+		BitCount:    32,
+		Compression: biRGB,
+	}}
+	var bits unsafe.Pointer
+	hbmp, _, _ := procCreateDIBSection.Call(
+		memDC,
+		uintptr(unsafe.Pointer(&info)),
+		dibRGBColors,
+		uintptr(unsafe.Pointer(&bits)),
+		0,
+		0,
+	)
+	if hbmp == 0 || bits == nil {
+		procDeleteDC.Call(memDC)
+		procReleaseDC.Call(0, srcDC)
+		return fmt.Errorf("CreateDIBSection 失败")
+	}
+	old, _, _ := procSelectObject.Call(memDC, hbmp)
+	c.srcDC = srcDC
+	c.memDC = memDC
+	c.hbmp = hbmp
+	c.oldObj = old
+	c.bits = bits
+	c.srcX, c.srcY, c.srcW, c.srcH = srcX, srcY, srcW, srcH
+	c.dstW, c.dstH = dstW, dstH
+	return nil
+}
+
+// Size 返回当前输出图尺寸。
+func (c *ScreenCapturer) Size() (int, int) { return c.dstW, c.dstH }
+
+// CaptureJPEG 抓一帧并编码 JPEG。
+func (c *ScreenCapturer) CaptureJPEG(quality int) ([]byte, int, int, error) {
+	if c.closed || c.memDC == 0 {
+		return nil, 0, 0, fmt.Errorf("采屏器已关闭")
+	}
+	var ok uintptr
+	if c.dstW != c.srcW || c.dstH != c.srcH {
+		procSetStretchBltMode.Call(c.memDC, colorOnColor)
+		ok, _, _ = procStretchBlt.Call(
+			c.memDC, 0, 0, uintptr(c.dstW), uintptr(c.dstH),
+			c.srcDC,
+			uintptr(uint32(c.srcX)), uintptr(uint32(c.srcY)),
+			uintptr(c.srcW), uintptr(c.srcH),
+			srcCopy,
+		)
+	} else {
+		ok, _, _ = procBitBlt.Call(
+			c.memDC, 0, 0, uintptr(c.dstW), uintptr(c.dstH),
+			c.srcDC,
+			uintptr(uint32(c.srcX)), uintptr(uint32(c.srcY)),
+			srcCopy,
+		)
+	}
+	if ok == 0 {
+		return nil, 0, 0, fmt.Errorf("BitBlt/StretchBlt 失败（桌面可能处于锁屏或安全桌面）")
+	}
+	raw := unsafe.Slice((*byte)(c.bits), c.dstW*c.dstH*4)
+	img := image.NewRGBA(image.Rect(0, 0, c.dstW, c.dstH))
+	for i := 0; i < c.dstW*c.dstH; i++ {
+		off := i * 4
+		img.Pix[off+0] = raw[off+2]
+		img.Pix[off+1] = raw[off+1]
+		img.Pix[off+2] = raw[off+0]
+		img.Pix[off+3] = 255
+	}
+	quality = clampInt(quality, MinJPEGQuality, MaxJPEGQuality)
+	var buf bytes.Buffer
+	if err := jpeg.Encode(&buf, img, &jpeg.Options{Quality: quality}); err != nil {
+		return nil, 0, 0, fmt.Errorf("JPEG 编码失败: %w", err)
+	}
+	return buf.Bytes(), c.dstW, c.dstH, nil
+}
+
+// Close 释放 GDI 资源（幂等）。
+func (c *ScreenCapturer) Close() {
+	if c.closed {
+		return
+	}
+	c.closed = true
+	if c.memDC != 0 && c.oldObj != 0 {
+		procSelectObject.Call(c.memDC, c.oldObj)
+		c.oldObj = 0
+	}
+	if c.hbmp != 0 {
+		procDeleteObject.Call(c.hbmp)
+		c.hbmp = 0
+	}
+	if c.memDC != 0 {
+		procDeleteDC.Call(c.memDC)
+		c.memDC = 0
+	}
+	if c.srcDC != 0 {
+		procReleaseDC.Call(0, c.srcDC)
+		c.srcDC = 0
+	}
+	c.bits = nil
+}

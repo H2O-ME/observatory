@@ -24,6 +24,15 @@ func (a *App) heartbeatPayload() map[string]any {
 	return payload
 }
 
+// wakeCapture 唤醒周期采集循环：配置变更、控制会话结束后立即重新评估，
+// 不必等上一个等待周期（暂停期间最长 60s）自然到期。
+func (a *App) wakeCapture() {
+	select {
+	case a.captureWake <- struct{}{}:
+	default:
+	}
+}
+
 // captureLoop 周期采集：按服务端配置（capture_enabled 等）启动/暂停。
 // capture_enabled 由服务端按 go_features 归属派生：Go 拥有 timeline 时才为 true。
 func (a *App) captureLoop(ctx context.Context) {

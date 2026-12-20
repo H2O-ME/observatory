@@ -10,6 +10,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gorilla/websocket"
+
 	"github.com/H2O-ME/observatory/agent-go/internal/envelope"
 	"github.com/H2O-ME/observatory/agent-go/internal/state"
 )
@@ -215,4 +217,81 @@ func waitFor(t *testing.T, timeout time.Duration, cond func() bool, msg string) 
 		time.Sleep(10 * time.Millisecond)
 	}
 	t.Fatalf("超时：%s", msg)
+}
+
+func TestLinkControlCallbackHTTP(t *testing.T) {
+	f := newFakeServer(t)
+	f.scripts = [][]map[string]any{
+		{downEnv("d-ctrl", "control", map[string]any{"action": "start", "session": "tok-ctl"})},
+	}
+	link, store := newTestLink(t, f)
+	got := make(chan map[string]any, 1)
+	link.opts.OnControl = func(body map[string]any) { got <- body }
+	if err := link.Send("hello", map[string]any{"agent_version": "test", "protocol": 3, "boot_id": "boot-1", "device_uid": "OBS-AAAAAAAAAAAA"}); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go link.Run(ctx)
+	waitFor(t, 10*time.Second, func() bool { return store.Snapshot().DownCursor == "d-ctrl" }, "control 信封游标未推进")
+	select {
+	case body := <-got:
+		if body["action"] != "start" || body["session"] != "tok-ctl" {
+			t.Fatalf("control body 不符: %+v", body)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("OnControl 未收到回调")
+	}
+	cancel()
+	link.Close()
+}
+
+func TestLinkSendControlFrameBinaryOverWS(t *testing.T) {
+	upgrader := websocket.Upgrader{}
+	received := make(chan []byte, 1)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ws, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer ws.Close()
+		for {
+			mt, raw, err := ws.ReadMessage()
+			if err != nil {
+				return
+			}
+			if mt == websocket.BinaryMessage {
+				received <- append([]byte(nil), raw...)
+				return
+			}
+		}
+	}))
+	defer srv.Close()
+	dir := t.TempDir()
+	store, _ := state.Open(filepath.Join(dir, "agent-state.json"))
+	client := NewClient([]string{srv.URL}, "tok-0", "test")
+	link := New(Options{Client: client, Store: store, AgentVersion: "test", HeartbeatS: 300, PollIntervalS: 1, ProbeBaseS: time.Hour, ProbeMaxS: time.Hour})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go link.Run(ctx)
+	waitFor(t, 5*time.Second, func() bool { return link.Carrier() == "ws" }, "WS 载具未连上")
+	payload := []byte{0xFF, 0xD8, 0x01, 0x02, 0xFF, 0xD9}
+	waitFor(t, 5*time.Second, func() bool { return link.SendControlFrame("tok-ws", payload, 1730000000999) }, "SendControlFrame 未被接受")
+	select {
+	case blob := <-received:
+		header, body, err := envelope.DecodeBinary(blob)
+		if err != nil {
+			t.Fatalf("二进制帧解码失败: %v", err)
+		}
+		if header["t"] != "ctrl" || header["session"] != "tok-ws" {
+			t.Fatalf("帧头不符: %+v", header)
+		}
+		if string(body) != string(payload) {
+			t.Fatalf("载荷不符: %v", body)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("WS 未收到二进制控制帧")
+	}
+	cancel()
+	link.Close()
 }

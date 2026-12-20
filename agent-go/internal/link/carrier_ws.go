@@ -178,6 +178,11 @@ wsLoop:
 				firstErr = err
 				break wsLoop
 			}
+		case <-l.ctrlWake:
+			if err := l.flushControlWS(ws); err != nil && firstErr == nil {
+				firstErr = err
+				break wsLoop
+			}
 		case <-ticker.C:
 			if err := l.flushWS(ws, sent); err != nil && firstErr == nil {
 				firstErr = err
@@ -186,6 +191,7 @@ wsLoop:
 		}
 	}
 	_ = ws.Close()
+	l.dropAllControlFrames()
 	l.setCarrier("", "websocket 断开")
 	return firstErr
 }

@@ -18,6 +18,7 @@ import (
 	"github.com/H2O-ME/observatory/agent-go/internal/capture"
 	"github.com/H2O-ME/observatory/agent-go/internal/command"
 	"github.com/H2O-ME/observatory/agent-go/internal/config"
+	"github.com/H2O-ME/observatory/agent-go/internal/control"
 	"github.com/H2O-ME/observatory/agent-go/internal/frameq"
 	"github.com/H2O-ME/observatory/agent-go/internal/link"
 	"github.com/H2O-ME/observatory/agent-go/internal/logging"
@@ -25,7 +26,7 @@ import (
 )
 
 // FALLBACK_VERSION 与 Python version.py 保持一致；正常取 exe 旁的 VERSION 文件。
-const FALLBACK_VERSION = "0.3.32"
+const FALLBACK_VERSION = "0.3.33"
 
 var versionRE = regexp.MustCompile(`^\d+\.\d+\.\d+$`)
 
@@ -73,6 +74,7 @@ type App struct {
 	captureEngine *capture.Engine
 	frames        *frameq.Queue
 	captureWake   chan struct{}
+	controlMgr    *control.Manager
 
 	// mu 串行化配置读写/落盘（重注册与 welcome/config 推送可能并发）。
 	mu sync.Mutex
@@ -135,6 +137,29 @@ func Build(console bool) (*App, error) {
 		})
 	}
 
+	a.controlMgr = control.NewManager(control.Options{
+		ExePath:  exePath,
+		Local:    console,
+		Sender:   a,
+		MaxWidth: a.controlMaxWidth,
+		Enabled:  a.controlEnabled,
+		Carrier: func() string {
+			if a.Link == nil {
+				return ""
+			}
+			return a.Link.Carrier()
+		},
+		OnSessionChange: func(active, video bool) {
+			// 视频控制流期间暂停周期采集：两次抓屏互相抢 CPU/带宽（与 Python
+			// set_control_active 同语义）。会话结束立即唤醒采集循环重新评估。
+			if a.captureEngine == nil {
+				return
+			}
+			a.captureEngine.SetControlActive(active && video)
+			a.wakeCapture()
+		},
+	})
+
 	auth := link.NewAuthCoordinator(a.reEnroll)
 	a.auth = auth
 	// 心跳/轮询间隔来自 config.settings（服务端可远程调整）。
@@ -152,6 +177,13 @@ func Build(console bool) (*App, error) {
 		PollIntervalS:    cfg.IntSetting("poll_interval_s", 5),
 		OnServerConfig:   a.applyServerConfig,
 		HeartbeatPayload: a.heartbeatPayload,
+		OnControl:        a.controlMgr.Submit,
+		OnCarrierChange: func(previous, current, reason string) {
+			if current != "ws" {
+				// 二进制控制帧只能走 WS；载体降级时立即结束控制会话。
+				a.controlMgr.SubmitStop("", "carrier_lost")
+			}
+		},
 	}
 	lk := link.New(linkOpts)
 	a.Link = lk
@@ -227,6 +259,7 @@ func (a *App) applyServerConfigLocked(raw map[string]any) bool {
 	if len(raw) == 0 {
 		return false
 	}
+	wasControlEnabled := a.Config.BoolSetting("control_enabled", true)
 	changed := false
 	for key := range config.DefaultSettings() {
 		value, ok := raw[key]
@@ -241,12 +274,14 @@ func (a *App) applyServerConfigLocked(raw map[string]any) bool {
 	if changed {
 		a.execEnabled.Store(a.Config.ExecEnabled())
 		a.fileWriteEnabled.Store(a.Config.BoolSetting("file_write_enabled", true))
+		if wasControlEnabled && !a.Config.BoolSetting("control_enabled", true) && a.controlMgr != nil {
+			// 管理员关闭实时控制：进行中的会话必须立刻结束（服务端同时撤销
+			// grant 并关闭观看端；这里是受控端自己的纵深防御）。
+			a.controlMgr.SubmitStop("", "control_disabled")
+		}
 		if a.captureEngine != nil {
 			a.captureEngine.UpdateSettings(capture.SettingsFromMap(a.Config.Settings))
-			select {
-			case a.captureWake <- struct{}{}:
-			default:
-			}
+			a.wakeCapture()
 		}
 	}
 	return changed
@@ -268,6 +303,9 @@ func (a *App) Run(ctx context.Context) error {
 	}
 	if a.frames != nil {
 		go a.frameUploadLoop(runCtx)
+	}
+	if a.controlMgr != nil {
+		go a.controlMgr.Run(runCtx)
 	}
 	go func() {
 		<-ctx.Done()

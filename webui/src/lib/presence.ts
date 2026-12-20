@@ -24,12 +24,21 @@ export function isPollMode(presence: Presence): boolean {
 }
 
 /**
+ * The carrier that would carry live-control input. Normally the device's own
+ * link; when a Go companion owns `control`, the server names its carrier in
+ * `control_transport` (it can differ from the host link's).
+ */
+function controlTransportOf(presence: Presence): TransportKind {
+  return presence.control_transport ?? presence.transport;
+}
+
+/**
  * Why real-time control cannot be offered right now, or an empty string when it
  * can. Polling is checked first: without the live carrier there is nothing to
  * carry pointer/keyboard input even if a stale capability block says otherwise.
  */
 export function controlUnavailableReason(presence: Presence): string {
-  if (isPollMode(presence)) return "当前为轮询模式，实时控制不可用";
+  if (controlTransportOf(presence) === "poll") return "当前为轮询模式，实时控制不可用";
   if (presence.capabilities.control) return "";
   const reason = presence.reason.trim();
   return reason ? `实时控制不可用：${reason}` : "实时控制不可用";
@@ -43,7 +52,7 @@ export function controlUnavailableReason(presence: Presence): string {
  * whole point is to save the uplink.
  */
 export function inputControlUnavailableReason(presence: Presence): string {
-  if (isPollMode(presence)) return "当前为轮询模式，触控板控制不可用";
+  if (controlTransportOf(presence) === "poll") return "当前为轮询模式，触控板控制不可用";
   if (presence.capabilities.control_input) return "";
   return "触控板模式需要受控端 0.3.29 或更高版本";
 }

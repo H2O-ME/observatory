@@ -22,7 +22,7 @@ from ..core.db import get_session
 from ..core.errors import AppError, ErrorCode
 from ..core.models import Command, Device, Frame
 from . import audit
-from .companions import companions_of
+from .companions import companions_of, host_family_ids
 from .deps import client_ip, get_journal, get_links, get_settings, require_admin, store
 from .dto import budget_ms, command_out, device_out, device_state, stamp
 from .go_runtime import owns_periodic_capture
@@ -165,7 +165,9 @@ def _go_host_uid(device: Device) -> str:
     return ""
 
 
-def _go_companion_out(device: Device, snapshot: dict[str, Any]) -> dict[str, Any]:
+def _go_companion_out(
+    device: Device, snapshot: dict[str, Any], features: dict[str, bool] | None = None
+) -> dict[str, Any]:
     """Compact summary of a Go companion row attached to the host device card."""
 
     return {
@@ -175,21 +177,55 @@ def _go_companion_out(device: Device, snapshot: dict[str, Any]) -> dict[str, Any
         "last_seen_ms": int(snapshot.get("last_seen_ms") or 0),
         "age_ms": snapshot.get("age_ms"),
         "protocol": int(snapshot.get("protocol") or 0),
+        "transport": str(snapshot.get("transport") or ""),
         "capture": snapshot.get("capture"),
+        "capabilities": snapshot.get("capabilities"),
+        # 每个功能此刻能否交给 Go 执行（与下发时的 resolve_feature_target 同一判定）；
+        # 设备设置页的归属面板据此渲染，前端不重复推导版本底线/能力位。
+        "features": features,
     }
 
 
-def _fold_owner_capture(
+def _fold_owner_snapshot(
     snapshot: dict[str, Any], effective: dict[str, Any], companion: dict[str, Any] | None
 ) -> dict[str, Any]:
-    """When Go owns timeline capture, the host card shows the Go companion's capture health."""
+    """Fold Go companion capabilities/capture into the host card.
 
-    if not companion or not owns_periodic_capture(effective):
+    Only explicit go_features ownership elevates Go's capability bits; when Go
+    is unavailable the Python fallback capability remains in effect (the
+    request-time resolver applies the same rule before dispatch).
+    """
+
+    if not companion:
         return snapshot
-    capture = companion.get("capture")
-    if not capture:
-        return snapshot
-    return {**snapshot, "capture": capture}
+    out = snapshot
+    features = go_features(effective.get("go_features", ""))
+    if owns_periodic_capture(effective) and companion.get("capture"):
+        out = {**out, "capture": companion["capture"]}
+    go_caps = companion.get("capabilities") or {}
+    if go_caps and companion.get("state") == "online":
+        caps = dict(out.get("capabilities") or {})
+        changed = False
+        if "control" in features and effective.get("control_enabled", True):
+            for key in ("control", "control_input"):
+                if go_caps.get(key) and not caps.get(key):
+                    caps[key] = True
+                    changed = True
+        if "screenshot" in features and go_caps.get("screenshot") and not caps.get("screenshot"):
+            caps["screenshot"] = True
+            changed = True
+        if "timeline" in features and go_caps.get("timeline") and not caps.get("timeline"):
+            caps["timeline"] = True
+            changed = True
+        if changed:
+            out = {**out, "capabilities": caps}
+        if "control" in features and effective.get("control_enabled", True) and companion.get("transport"):
+            # 控制实际由 Go 伴生执行：观看端"仅轮询不可控制"的判定应看**执行者**
+            # 的载体，而不是主机 Python 链路的载体（两者可以不同——Python 链路
+            # 降级为轮询时 Go 的 WS 仍可控制）。transport 本身保持是主机链路的
+            # 真实载体，设备墙"仅轮询"/状态徽标不能因此失真。
+            out = {**out, "control_transport": companion["transport"]}
+    return out
 
 
 def _go_companion_rank(companion: dict[str, Any]) -> tuple[int, int]:
@@ -211,8 +247,10 @@ async def _go_companion_for(session: AsyncSession, host_uid: str) -> dict[str, A
     for row in rows:
         if row.uninstalled_at_ms or _go_host_uid(row) != wanted:
             continue
-        _, snapshot = await device_state_for(session, row)
-        summary = _go_companion_out(row, snapshot)
+        effective, snapshot = await device_state_for(session, row)
+        summary = _go_companion_out(
+            row, snapshot, _go_feature_readiness(effective, snapshot, str(row.agent_version or ""))
+        )
         if best is None or _go_companion_rank(summary) > _go_companion_rank(best):
             best = summary
     return best
@@ -295,6 +333,7 @@ _GO_FEATURE_MIN_VERSION = {
     "files": "0.3.31",
     "screenshot": "0.3.32",
     "timeline": "0.3.32",
+    "control": "0.3.33",
 }
 
 
@@ -317,6 +356,34 @@ def _go_supports(
         return bool(effective.get("exec_enabled", True))
     capability = _FEATURE_CAPABILITY.get(feature)
     return bool(capability and (snapshot.get("capabilities") or {}).get(capability))
+
+
+#: 可逐个切到 Go 伴生执行的功能（归属面板的渲染顺序）。update/uninstall 尚未在
+#: Go 端实现：没有版本底线、能力位恒 false，readiness 因此恒 false。
+GO_HANDOVER_FEATURES = ("exec", "files", "screenshot", "timeline", "control", "update", "uninstall")
+
+
+def _go_feature_readiness(
+    effective: dict[str, Any], snapshot: dict[str, Any], agent_version: str
+) -> dict[str, bool]:
+    """Whether each handover feature can be routed to this Go companion right now."""
+
+    return {
+        feature: _go_supports(feature, effective, snapshot, agent_version) for feature in GO_HANDOVER_FEATURES
+    }
+
+
+def _with_go_owner(companion: dict[str, Any] | None, effective: dict[str, Any]) -> dict[str, Any] | None:
+    """Record on the host card which features are currently handed to Go.
+
+    ``go_features`` is console-only (never sent to agents), so it is absent from
+    every settings view the browser receives; without this the console could
+    only *write* the ownership and never show the current one.
+    """
+
+    if not companion:
+        return companion
+    return {**companion, "owned": sorted(go_features(effective.get("go_features", "")))}
 
 
 async def resolve_feature_target(
@@ -373,13 +440,13 @@ async def device_payload(session: AsyncSession, device: Device, *, latest_frame_
     companion = None
     if not presence.is_go_agent(device):
         companion = await _go_companion_for(session, str(device.uid or ""))
-        snapshot = _fold_owner_capture(snapshot, effective, companion)
+        snapshot = _fold_owner_snapshot(snapshot, effective, companion)
     return device_out(
         device,
         state=snapshot,
         effective_settings=effective,
         latest_frame_id=latest_frame_id,
-        go_companion=companion,
+        go_companion=_with_go_owner(companion, effective),
     )
 
 
@@ -505,8 +572,10 @@ async def list_devices(
         host = _go_host_uid(device)
         if host not in primary_uids:
             continue
-        _, snapshot = rendered[int(device.id)]
-        summary = _go_companion_out(device, snapshot)
+        effective, snapshot = rendered[int(device.id)]
+        summary = _go_companion_out(
+            device, snapshot, _go_feature_readiness(effective, snapshot, str(device.agent_version or ""))
+        )
         current = companions.get(host)
         if current is None or _go_companion_rank(summary) > _go_companion_rank(current):
             companions[host] = summary
@@ -525,14 +594,14 @@ async def list_devices(
         effective, snapshot = rendered[int(device.id)]
         picked = None if presence.is_go_agent(device) else companions.get(str(device.uid or "").strip().upper())
         if picked is not None:
-            snapshot = _fold_owner_capture(snapshot, effective, picked)
+            snapshot = _fold_owner_snapshot(snapshot, effective, picked)
         payloads.append(
             device_out(
                 device,
                 state=snapshot,
                 effective_settings=effective,
                 latest_frame_id=frame_ids.get(device.id),
-                go_companion=picked,
+                go_companion=_with_go_owner(picked, effective),
             )
         )
     from ..core.config import resolve_version
@@ -594,6 +663,10 @@ async def patch_device(
 ) -> dict[str, Any]:
     device = await load_device(session, uid)
     changes: dict[str, Any] = {}
+    if payload.get("settings") is not None:
+        # 改动前的生效设置（全局默认 + 设备覆盖）：控制归属/开关是否翻转要按
+        # 生效值比较，只看设备覆盖会漏掉经全局默认生效的 go_features。
+        before = await store().effective(session, dict(device.settings or {}))
 
     if payload.get("name") is not None:
         name = str(payload["name"]).strip()
@@ -631,6 +704,22 @@ async def patch_device(
     from .events import EVENT_DEVICE_UPDATED, emit
 
     await emit(EVENT_DEVICE_UPDATED, device_uid=device.uid, data={"changes": list(changes)})
+    if payload.get("settings") is not None:
+        after = await store().effective(session, dict(device.settings or {}))
+        # 控制归属在 Python/Go 两行之间切换，或管理员关闭实时控制：立刻结束这台
+        # 主机的活跃控制会话（按主机族撤销，经哪一行设置都能命中），防止旧执行
+        # 端在归属切换/被禁用后仍接收输入、上行画面。此前 control_enabled 关闭
+        # 只拦新 grant，进行中的会话会一直跑到 TTL。
+        owned_before = "control" in go_features(before.get("go_features", ""))
+        owned_after = "control" in go_features(after.get("go_features", ""))
+        owner_flipped = not presence.is_go_agent(device) and owned_after != owned_before
+        disabled = bool(before.get("control_enabled", True)) and not after.get("control_enabled", True)
+        if owner_flipped or disabled:
+            from .control import revoke_device_grants
+
+            reason = "control ownership changed" if owner_flipped else "control disabled"
+            for lock_id in sorted(await host_family_ids(session, device)):
+                await revoke_device_grants(request.app, lock_id, reason=reason)
     links = get_links(request)
     await push_config(session, links=links, device=device)
     # 主机设置变更（尤其 go_features 采集归属）必须同步推给同机 Go 伴生：

@@ -198,6 +198,7 @@ type Engine struct {
 	lastCheckMS     int64
 	lastCaptureMS   int64
 	lastFrameMS     int64
+	controlActive   bool
 	lastError       string
 	failures        int
 	backoffFailures int
@@ -239,11 +240,22 @@ func (e *Engine) UpdateSettings(settings Settings) {
 	e.mu.Unlock()
 }
 
+// SetControlActive 视频控制流期间暂停周期采集（两次抓屏会互相抢 CPU/带宽；
+// 与 Python set_control_active 同语义）。命令触发的一次性截图不受影响。
+func (e *Engine) SetControlActive(active bool) {
+	e.mu.Lock()
+	e.controlActive = active
+	e.mu.Unlock()
+}
+
 // evaluateLocked 判断此刻该做什么（调用方持 mu）。
 func (e *Engine) evaluateLocked(now int64) (string, string) {
 	s := e.settings
 	if !s.Enabled {
 		return "skip", "disabled"
+	}
+	if e.controlActive {
+		return "skip", "control_active"
 	}
 	// 失败退避在引擎内也兜一层：即使调用方没按 NextDueInMS 睡够，也不会
 	// 以 500ms 节奏空转抓屏（与 Python worker 的退避语义一致）。
@@ -421,7 +433,7 @@ func (e *Engine) NextDueInMS(nowMS int64) int64 {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	s := e.settings
-	if !s.Enabled {
+	if !s.Enabled || e.controlActive {
 		return 60000
 	}
 	var due int64

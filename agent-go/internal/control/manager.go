@@ -1,0 +1,556 @@
+// 服务侧实时控制会话管理：把服务端 control 信封（start/input/stop）翻译成
+// 用户会话 helper 进程的启停与 stdin 输入，把 helper 的 JPEG 帧经 WS 二进制
+// 控制帧发给服务端。严格 session 匹配 + 本地租约兜底（A3）。
+package control
+
+import (
+	"bufio"
+	"context"
+	"encoding/binary"
+	"encoding/json"
+	"io"
+	"log"
+	"strconv"
+	"sync"
+	"time"
+
+	"github.com/H2O-ME/observatory/agent-go/internal/capture"
+)
+
+// Sender 控制面上行能力（由 App 注入，底层是 Link）。
+type Sender interface {
+	SendControlFrame(session string, payload []byte, tsMS int64) bool
+	DropControlFrames(session string)
+	SendEvent(event string, data map[string]any)
+}
+
+// Launch 启动用户会话 helper（默认 capture.StartUserProcess；单测可替换）。
+type Launch func(exePath string, args []string, local bool) (*capture.UserProcess, error)
+
+// Options 构建管理器的依赖。
+type Options struct {
+	ExePath string
+	Local   bool
+	Sender  Sender
+	// MaxWidth 控制帧最长边（服务端 control_max_width，每次启动时读取）。
+	MaxWidth func() int
+	// Enabled 实时控制总开关（服务端 control_enabled）；nil 视为开启。
+	Enabled func() bool
+	// Carrier 当前链路载体（"ws" 才能承载控制信封/二进制帧）；nil 不检查。
+	Carrier func() string
+	// OnSessionChange 会话建立/结束时回调（事件循环 goroutine 上调用，不得
+	// 阻塞）：App 据此在视频控制流期间暂停周期采集。
+	OnSessionChange func(active, video bool)
+	Launch          Launch
+}
+
+const (
+	// maxInputBacklog 输入事件积压上限。输入是易失信号（下一条鼠标移动即覆盖
+	// 前一条），积压到这个量说明 helper 已经跟不上，丢新事件比无限堆积安全。
+	maxInputBacklog = 4096
+	// 停止 helper 的等待预算：先等 stdin 关闭，再等它自己退出，最后才强杀。
+	// 强杀放在最后是因为被杀的 helper 来不及抬起按住的键/鼠标。
+	stdinCloseWait = 2 * time.Second
+	helperExitWait = 2 * time.Second
+	killExitWait   = time.Second
+	// maxFrameBytes 单帧上限（helper 输出损坏时防止按伪造长度巨量分配）。
+	maxFrameBytes = 8 * 1024 * 1024
+)
+
+// intent 控制意图。单槽信箱而非 FIFO 队列：同一时刻本机只有一个控制会话，
+// 中间态没有意义——循环忙时连续到达的 start(A)/stop(A)/start(B) 只需收敛到
+// 最后一个意图。start/stop 因此永远不会像输入事件那样被"队列满"挤掉
+// （丢一条 stop 的后果是会话一直跑到租约到期）。
+type intent struct {
+	start  bool
+	token  string
+	reason string
+	body   map[string]any
+}
+
+// internalEvent 外围 goroutine 报给事件循环的会话事实（helper 退出/租约到期）。
+type internalEvent struct {
+	kind  string // stop reason：helper_exited | lease_expired
+	token string
+	proc  *capture.UserProcess
+}
+
+// activeSession 一个运行中的控制会话。ctx 是会话级的：结束会话 = cancel，
+// 该会话的全部外围 goroutine 同时退出。
+type activeSession struct {
+	ctx    context.Context
+	cancel context.CancelFunc
+	token  string
+	proc   *capture.UserProcess
+	// inputs 待写入 helper stdin 的输入事件（每条一行 JSON）。
+	inputs chan []byte
+	// stdinClosed inputWriter 关闭 stdin 后关闭（stdin 的唯一关闭者）。
+	stdinClosed chan struct{}
+	deadline    time.Time
+	video       bool
+}
+
+// Manager 单设备控制会话管理器；一台设备任一时刻最多一个 helper/一个会话令牌。
+type Manager struct {
+	opts Options
+
+	// slot + wake 意图信箱。Submit 在链路读循环 goroutine 上调用，只做非阻塞
+	// 投递；只有事件循环 goroutine 取走意图。
+	mu   sync.Mutex
+	slot *intent
+	wake chan struct{}
+
+	inputs    chan map[string]any
+	internals chan internalEvent
+
+	// 以下字段只属于事件循环 goroutine。
+	current  *activeSession
+	loopDrop dropMeter
+	// submitDrop 属于 Submit 的调用方 goroutine（链路读循环）。
+	submitDrop dropMeter
+}
+
+// NewManager 构建管理器（需由 App.Run 调用 Run 启动事件循环）。
+func NewManager(opts Options) *Manager {
+	if opts.Launch == nil {
+		opts.Launch = capture.StartUserProcess
+	}
+	return &Manager{
+		opts:      opts,
+		wake:      make(chan struct{}, 1),
+		inputs:    make(chan map[string]any, maxInputBacklog),
+		internals: make(chan internalEvent, 8),
+	}
+}
+
+// Submit 投递一条下行 control body。永不阻塞，供链路读循环直接调用。
+func (m *Manager) Submit(body map[string]any) {
+	if m == nil || body == nil {
+		return
+	}
+	action := toString(body["action"])
+	if action == "" {
+		if _, hasEv := body["ev"]; hasEv {
+			action = "input"
+		} else if toInt(body["fps"]) > 0 {
+			action = "start"
+		} else {
+			action = "stop"
+		}
+	}
+	token := toString(body["session"])
+	switch action {
+	case "start":
+		m.setIntent(&intent{start: true, token: token, body: body})
+	case "input":
+		select {
+		case m.inputs <- body:
+		default:
+			m.submitDrop.drop(time.Now(), "控制输入积压已满，丢弃输入事件（近 1 秒累计 %d 条）")
+		}
+	default:
+		m.SubmitStop(token, "stop:"+action)
+	}
+}
+
+// SubmitStop 请求结束 *token* 的会话（token 为空 = 当前会话，不论令牌）。
+// 载体断开、应用关闭、管理员关闭实时控制等场景用空令牌。
+func (m *Manager) SubmitStop(token, reason string) {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	// 槽里已经是**另一个**令牌的 start 时，这条 stop 属于过期会话（旧观看端
+	// 的收尾），不能把新会话的启动冲掉。
+	if cur := m.slot; token != "" && cur != nil && cur.start && cur.token != token {
+		m.mu.Unlock()
+		return
+	}
+	m.slot = &intent{token: token, reason: reason}
+	m.mu.Unlock()
+	m.signalWake()
+}
+
+func (m *Manager) setIntent(in *intent) {
+	m.mu.Lock()
+	m.slot = in
+	m.mu.Unlock()
+	m.signalWake()
+}
+
+func (m *Manager) takeIntent() *intent {
+	m.mu.Lock()
+	in := m.slot
+	m.slot = nil
+	m.mu.Unlock()
+	return in
+}
+
+func (m *Manager) signalWake() {
+	select {
+	case m.wake <- struct{}{}:
+	default:
+	}
+}
+
+// Run 串行处理控制意图/输入/会话事实，直到 ctx 取消。
+func (m *Manager) Run(ctx context.Context) {
+	for {
+		if ctx.Err() != nil {
+			m.stopCurrent("shutdown", false)
+			return
+		}
+		// 意图优先：start(B) 一定先于"start(B) 之后到达的 input(B)"被处理，
+		// 所以 B 的首批输入不会因为会话还没起来而被当成过期输入丢掉。
+		if in := m.takeIntent(); in != nil {
+			if in.start {
+				m.start(ctx, in.token, in.body)
+			} else {
+				m.stop(in.token, in.reason)
+			}
+			continue
+		}
+		select {
+		case <-m.wake:
+		case ev := <-m.internals:
+			m.handleInternal(ev)
+		case body := <-m.inputs:
+			m.handleInput(body)
+		case <-ctx.Done():
+			m.stopCurrent("shutdown", false)
+			return
+		}
+	}
+}
+
+// helperOptions start 信封 → helper 启动参数（全部带上下限钳制）。
+type helperOptions struct {
+	FPS      int
+	Quality  int
+	MaxWidth int
+	Video    bool
+	LeaseMS  int64
+}
+
+func parseStart(body map[string]any, maxWidth func() int) helperOptions {
+	opts := helperOptions{
+		FPS:     clampInt(toInt(body["fps"]), 8, 1, 15),
+		Quality: clampInt(toInt(body["quality"]), 40, 20, 95),
+		Video:   true,
+		LeaseMS: int64(toFloat(body["lease_ms"])),
+	}
+	if raw, ok := body["video"]; ok {
+		opts.Video = toBool(raw)
+	}
+	if opts.LeaseMS <= 0 {
+		ttl := toFloat(body["ttl_s"])
+		if ttl <= 0 {
+			ttl = 600
+		}
+		opts.LeaseMS = int64(ttl * 1000)
+	}
+	if opts.LeaseMS < 30_000 {
+		opts.LeaseMS = 30_000
+	} else if opts.LeaseMS > 3_600_000 {
+		opts.LeaseMS = 3_600_000
+	}
+	opts.MaxWidth = 1024
+	if maxWidth != nil {
+		opts.MaxWidth = maxWidth()
+	}
+	opts.MaxWidth = clampInt(opts.MaxWidth, 1024, 320, 3840)
+	return opts
+}
+
+func (o helperOptions) args() []string {
+	return []string{
+		"--control-helper",
+		"--control-fps", strconv.Itoa(o.FPS),
+		"--control-quality", strconv.Itoa(o.Quality),
+		"--control-max-width", strconv.Itoa(o.MaxWidth),
+		"--control-video=" + strconv.FormatBool(o.Video),
+		"--control-lease-ms", strconv.FormatInt(o.LeaseMS, 10),
+	}
+}
+
+func (m *Manager) start(ctx context.Context, token string, body map[string]any) {
+	if token == "" {
+		log.Printf("控制启动缺少 session 令牌，忽略")
+		return
+	}
+	// 同机单会话：先彻底结束旧会话（等它释放按键退出）。放在校验之前——被拒
+	// 的 start 同样意味着"不再有合法观看端"，旧会话不该留下来。
+	m.stopCurrent("restart", false)
+	if m.opts.Enabled != nil && !m.opts.Enabled() {
+		log.Printf("实时控制已被禁用，拒绝启动控制会话")
+		m.fail(token, "实时控制已被禁用")
+		return
+	}
+	if m.opts.Carrier != nil && m.opts.Carrier() != "ws" {
+		// start 经可靠 outbox 下发，可能在 WS 断开后才由轮询载具送到；没有 WS
+		// 就传不回画面，起了 helper 也只是白抓屏。
+		log.Printf("当前链路不是 WebSocket，拒绝启动控制会话")
+		m.fail(token, "实时链路不是 WebSocket，无法传输控制画面")
+		return
+	}
+
+	opts := parseStart(body, m.opts.MaxWidth)
+	proc, err := m.opts.Launch(m.opts.ExePath, opts.args(), m.opts.Local)
+	if err != nil {
+		log.Printf("启动控制 helper 失败: %v", err)
+		m.fail(token, err.Error())
+		return
+	}
+	sessCtx, cancel := context.WithCancel(ctx)
+	sess := &activeSession{
+		ctx:         sessCtx,
+		cancel:      cancel,
+		token:       token,
+		proc:        proc,
+		inputs:      make(chan []byte, maxInputBacklog),
+		stdinClosed: make(chan struct{}),
+		deadline:    time.Now().Add(time.Duration(opts.LeaseMS) * time.Millisecond),
+		video:       opts.Video,
+	}
+	m.current = sess
+	log.Printf("实时控制流开始 fps=%d quality=%d video=%v session=%s 租约=%ds",
+		opts.FPS, opts.Quality, opts.Video, shortToken(token), opts.LeaseMS/1000)
+
+	go m.watchProcess(sess)
+	go m.drainStderr(sess)
+	go m.inputWriter(sess)
+	if opts.Video {
+		go m.readFrames(sess)
+	} else {
+		go m.drainStdout(sess)
+	}
+	go m.leaseTimer(sess)
+	m.notifySession(true, opts.Video)
+}
+
+func (m *Manager) notifySession(active, video bool) {
+	if m.opts.OnSessionChange != nil {
+		m.opts.OnSessionChange(active, video)
+	}
+}
+
+func (m *Manager) fail(token, reason string) {
+	if m.opts.Sender != nil {
+		m.opts.Sender.SendEvent("control_failed", map[string]any{
+			"reason":  reason,
+			"session": token,
+		})
+	}
+}
+
+// watchProcess helper 退出 → 通知事件循环结束会话（异常退出对服务端可观测）。
+func (m *Manager) watchProcess(sess *activeSession) {
+	<-sess.proc.Done()
+	m.postInternal(sess, internalEvent{kind: "helper_exited", token: sess.token, proc: sess.proc})
+}
+
+// leaseTimer 本地租约到期：即使服务端的 stop 丢了，会话也会按时结束。
+func (m *Manager) leaseTimer(sess *activeSession) {
+	timer := time.NewTimer(time.Until(sess.deadline))
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+		m.postInternal(sess, internalEvent{kind: "lease_expired", token: sess.token, proc: sess.proc})
+	case <-sess.ctx.Done():
+	}
+}
+
+// postInternal 把会话事实交给事件循环；会话已结束（ctx 取消）则不必再报。
+func (m *Manager) postInternal(sess *activeSession, ev internalEvent) {
+	select {
+	case m.internals <- ev:
+	case <-sess.ctx.Done():
+	}
+}
+
+func (m *Manager) handleInternal(ev internalEvent) {
+	sess := m.current
+	if sess == nil || sess.proc != ev.proc {
+		return // 旧会话的迟到通知
+	}
+	m.stopCurrent(ev.kind, true)
+}
+
+func (m *Manager) handleInput(body map[string]any) {
+	sess := m.current
+	token := toString(body["session"])
+	if sess == nil || sess.token != token {
+		m.loopDrop.drop(time.Now(), "丢弃非当前控制会话的输入（近 1 秒累计 %d 条）")
+		return
+	}
+	if !time.Now().Before(sess.deadline) {
+		m.stopCurrent("lease_expired", true)
+		return
+	}
+	ev, ok := body["ev"].(map[string]any)
+	if !ok || ev == nil {
+		return
+	}
+	line, err := json.Marshal(ev)
+	if err != nil {
+		return
+	}
+	select {
+	case sess.inputs <- line:
+	default:
+		m.loopDrop.drop(time.Now(), "控制输入队列已满，丢弃输入事件（近 1 秒累计 %d 条）")
+	}
+}
+
+// inputWriter 是 stdin 的唯一写者，也是唯一关闭者：结束会话时事件循环只发
+// 信号（cancel），绝不在本协程可能正阻塞于 Write 时去 Close 同一个句柄
+// （句柄被并发关闭后写入会落到被系统复用的其他句柄上）。
+func (m *Manager) inputWriter(sess *activeSession) {
+	defer close(sess.stdinClosed)
+	defer sess.proc.Stdin.Close()
+	for {
+		select {
+		case <-sess.ctx.Done():
+			return
+		case line := <-sess.inputs:
+			if sess.ctx.Err() != nil {
+				return
+			}
+			if err := writeFull(sess.proc.Stdin, append(line, '\n')); err != nil {
+				log.Printf("控制输入写入 helper 失败: %v", err)
+				return
+			}
+		}
+	}
+}
+
+func (m *Manager) readFrames(sess *activeSession) {
+	defer sess.proc.Stdout.Close()
+	reader := bufio.NewReaderSize(sess.proc.Stdout, 256*1024)
+	var lenBuf [4]byte
+	for sess.ctx.Err() == nil {
+		if _, err := io.ReadFull(reader, lenBuf[:]); err != nil {
+			return
+		}
+		n := binary.BigEndian.Uint32(lenBuf[:])
+		if n == 0 || n > maxFrameBytes {
+			log.Printf("控制帧长度非法: %d", n)
+			return
+		}
+		payload := make([]byte, n)
+		if _, err := io.ReadFull(reader, payload); err != nil {
+			return
+		}
+		if m.opts.Sender != nil {
+			m.opts.Sender.SendControlFrame(sess.token, payload, time.Now().UnixMilli())
+		}
+	}
+}
+
+// drainStdout 触控板模式 helper 不产出画面，但仍要持续读空 stdout，
+// 直到进程退出（管道 EOF）。
+func (m *Manager) drainStdout(sess *activeSession) {
+	_, _ = io.Copy(io.Discard, sess.proc.Stdout)
+	_ = sess.proc.Stdout.Close()
+}
+
+func (m *Manager) drainStderr(sess *activeSession) {
+	defer sess.proc.Stderr.Close()
+	scanner := bufio.NewScanner(sess.proc.Stderr)
+	scanner.Buffer(make([]byte, 16*1024), 256*1024)
+	for scanner.Scan() {
+		if line := scanner.Text(); line != "" {
+			log.Printf("control[%s] %s", shortToken(sess.token), line)
+		}
+	}
+}
+
+// stop 结束与 token 匹配的当前会话；别人的 stop 不能停掉我们的流。
+func (m *Manager) stop(token, reason string) {
+	sess := m.current
+	if sess == nil {
+		return
+	}
+	if token != "" && sess.token != token {
+		log.Printf("忽略非当前控制会话的停止（收到 %s，当前 %s）", shortToken(token), shortToken(sess.token))
+		return
+	}
+	m.stopCurrent(reason, false)
+}
+
+// stopCurrent 结束当前会话：停收帧 → 等 inputWriter 关 stdin（helper 读到 EOF
+// 即统一释放按键并退出）→ 等 helper 退出 → 超时才强杀。
+func (m *Manager) stopCurrent(reason string, notify bool) {
+	sess := m.current
+	if sess == nil {
+		return
+	}
+	m.current = nil
+	sess.cancel()
+	if m.opts.Sender != nil {
+		m.opts.Sender.DropControlFrames(sess.token)
+	}
+	waitOrTimeout(sess.stdinClosed, stdinCloseWait)
+	if !waitOrTimeout(sess.proc.Done(), helperExitWait) {
+		sess.proc.Kill()
+		waitOrTimeout(sess.proc.Done(), killExitWait)
+	}
+	if notify && m.opts.Sender != nil && sess.token != "" {
+		m.opts.Sender.SendEvent("control_ended", map[string]any{
+			"reason":  reason,
+			"session": sess.token,
+		})
+	}
+	m.notifySession(false, false)
+	log.Printf("实时控制结束 reason=%s session=%s", reason, shortToken(sess.token))
+}
+
+// —— 小工具 ————————————————————————————————————————————————
+
+// dropMeter 高频丢弃的限频日志：每个 1 秒窗口只落一条，内容是窗口内累计条数
+// （鼠标移动可达 30Hz，逐条记日志会刷爆日志文件）。只属于单个 goroutine。
+type dropMeter struct {
+	count int
+	next  time.Time
+}
+
+// drop 记一次丢弃；format 必须恰好带一个 %d 占位（窗口内累计条数）。
+func (d *dropMeter) drop(now time.Time, format string) {
+	d.count++
+	if now.Before(d.next) {
+		return
+	}
+	log.Printf(format, d.count)
+	d.count = 0
+	d.next = now.Add(time.Second)
+}
+
+func waitOrTimeout(ch <-chan struct{}, d time.Duration) bool {
+	select {
+	case <-ch:
+		return true
+	case <-time.After(d):
+		return false
+	}
+}
+
+// clampInt v 为 0（未下发）时取 def，否则钳到 [lo, hi]。
+func clampInt(v, def, lo, hi int) int {
+	if v == 0 {
+		return def
+	}
+	if v < lo {
+		return lo
+	}
+	if v > hi {
+		return hi
+	}
+	return v
+}
+
+func shortToken(token string) string {
+	if len(token) > 8 {
+		return token[:8] + "…"
+	}
+	return token
+}

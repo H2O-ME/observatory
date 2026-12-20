@@ -82,11 +82,29 @@ async def host_of_go(session: AsyncSession, go_device: Any) -> Device | None:
     return None
 
 
+async def host_family_ids(session: AsyncSession, device: Any) -> set[int]:
+    """Ids of every device row that is the same physical machine as *device*.
+
+    A host row covers itself and its Go companions; a companion row covers
+    itself and its Python host (a Go-only device is a family of one). Host-level
+    state — the single control viewer lock above all — must key on this set, so
+    a grant created through any row of the machine still excludes the others.
+    """
+
+    ids = set(await companion_ids(session, device))
+    if presence.is_go_agent(device):
+        host = await host_of_go(session, device)
+        if host is not None:
+            ids.update(await companion_ids(session, host))
+    return ids
+
+
 __all__ = [
     "GO_UID_SUFFIX",
     "companion_ids",
     "companions_of",
     "go_host_uid",
+    "host_family_ids",
     "host_of_go",
     "is_companion_of",
 ]
