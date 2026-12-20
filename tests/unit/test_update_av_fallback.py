@@ -62,24 +62,21 @@ def test_fallback_dirs_same_volume_only(tmp_path: Path, monkeypatch) -> None:
     temp = tmp_path / "temp"
     temp.mkdir()
 
-    # 平台无关的盘符解析：POSIX 上 splitdrive 恒为空串，无法测同卷约束。
-    def fake_splitdrive(path):
-        text = str(path)
-        if len(text) >= 2 and text[1] == ":":
-            return text[:2], text[2:]
-        return "", text
+    # 注入盘符语义（不依赖平台 splitdrive）；Z: 为异卷、其余按 C: 处理。
+    def fake_drive(path: str | Path) -> str:
+        return "z:" if str(path).lower().startswith("z:") else "c:"
 
-    monkeypatch.setattr(upd.os.path, "splitdrive", fake_splitdrive)
+    monkeypatch.setattr(upd, "_drive_key", fake_drive)
     monkeypatch.setenv("TEMP", str(temp))
     monkeypatch.setenv("TMP", str(temp))
     monkeypatch.setenv("LOCALAPPDATA", str(temp))
     monkeypatch.delenv("SystemDrive", raising=False)
 
-    # 跨卷 install：temp 候选不得入选（盘符不同）。
+    # 跨卷 install（Z:）：temp 候选（C:）不得入选。
     cross = upd._fallback_staging_dirs(Path("Z:\\primary"), Path("Z:\\install"))
     assert (temp / "Observatory-staging") not in cross, "跨卷候选不得进入回退列表"
-    # 同卷 install：temp 候选必须入选。
-    same = upd._fallback_staging_dirs(tmp_path / "primary", tmp_path / "install")
+    # 同卷 install（C:）：temp 候选必须入选。
+    same = upd._fallback_staging_dirs(Path("C:\\primary"), Path("C:\\install"))
     assert (temp / "Observatory-staging") in same
 
 

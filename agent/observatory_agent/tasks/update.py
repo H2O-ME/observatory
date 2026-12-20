@@ -259,6 +259,12 @@ def cleanup_staging(staging_dir: Path, *, keep_archive: bool = False) -> None:
             log.warning("could not clean staging entry %s: %s", path, exc)
 
 
+def _drive_key(path: str | Path) -> str:
+    """返回路径所在盘符（小写）；POSIX 无盘符时为空串。独立成函数便于跨平台测试注入。"""
+
+    return os.path.splitdrive(str(path))[0].lower()
+
+
 def _fallback_staging_dirs(primary: Path, install_dir: Path | None) -> list[Path]:
     """同卷回退 staging 目录（360 拦截 ProgramData 解压时用）。
 
@@ -271,13 +277,13 @@ def _fallback_staging_dirs(primary: Path, install_dir: Path | None) -> list[Path
     if not _IS_WINDOWS:
         return []
     reference = str(install_dir or primary)
-    drive = os.path.splitdrive(reference)[0].lower()
+    drive = _drive_key(reference)
     candidates: list[Path] = []
     seen: set[str] = set()
 
     def add(path: Path) -> None:
         text = str(path)
-        if text in seen or os.path.splitdrive(text)[0].lower() != drive:
+        if text in seen or _drive_key(text) != drive:
             return
         seen.add(text)
         candidates.append(path)
