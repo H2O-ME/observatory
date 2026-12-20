@@ -236,11 +236,20 @@ func (c *Config) normalize() {
 
 // IntSetting / BoolSetting settings 的容错读取（缺键用默认，类型不符用默认）。
 func (c *Config) IntSetting(key string, def int64) int64 {
-	if v, ok := c.Settings[key].(float64); ok {
+	switch v := c.Settings[key].(type) {
+	case float64:
 		return int64(v)
-	}
-	if v, ok := c.Settings[key].(int64); ok {
+	case int64:
 		return v
+	case int:
+		return int64(v)
+	case json.Number:
+		if i, err := v.Int64(); err == nil {
+			return i
+		}
+		if f, err := v.Float64(); err == nil {
+			return int64(f)
+		}
 	}
 	return def
 }

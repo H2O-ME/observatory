@@ -32,6 +32,20 @@ func TestNewDeviceUIDShape(t *testing.T) {
 	}
 }
 
+func TestIntSettingAcceptsServerNumberTypes(t *testing.T) {
+	for name, value := range map[string]any{
+		"int64":   int64(800),
+		"float64": float64(800),
+		"int":     800,
+		"number":  json.Number("800"),
+	} {
+		cfg := &Config{Settings: map[string]any{"control_max_width": value}}
+		if got := cfg.IntSetting("control_max_width", 1024); got != 800 {
+			t.Fatalf("%s: control_max_width 应读回 800，实际 %d", name, got)
+		}
+	}
+}
+
 func TestDefaultSettingsIncludeControlKnobs(t *testing.T) {
 	settings := DefaultSettings()
 	want := map[string]any{

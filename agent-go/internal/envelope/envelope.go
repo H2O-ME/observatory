@@ -186,7 +186,37 @@ func envelopeFromMap(m map[string]any) (*Envelope, error) {
 		}
 		body = bm
 	}
-	return &Envelope{ID: id, Type: kind, TsMS: ts, Body: body}, nil
+	return &Envelope{ID: id, Type: kind, TsMS: ts, Body: normalizeNumbers(body).(map[string]any)}, nil
+}
+
+// normalizeNumbers 把 decodeStrict 为严格校验保留的 json.Number 还原成原生
+// Go 数值（整数 int64 / 小数 float64）。信封顶层字段在校验期仍用 json.Number
+// 区分 int 与 3.0/布尔；body 进入业务层后与 json.Unmarshal 的契约一致，
+// 否则 config.IntSetting、capture.mapInt、command intField、link.intFromAny
+// 等只认 float64/int64 的读取方会静默丢弃服务端数值（control_max_width 等）。
+func normalizeNumbers(v any) any {
+	switch x := v.(type) {
+	case json.Number:
+		if i, err := x.Int64(); err == nil {
+			return i
+		}
+		if f, err := x.Float64(); err == nil {
+			return f
+		}
+		return x
+	case map[string]any:
+		for key, item := range x {
+			x[key] = normalizeNumbers(item)
+		}
+		return x
+	case []any:
+		for i, item := range x {
+			x[i] = normalizeNumbers(item)
+		}
+		return x
+	default:
+		return v
+	}
 }
 
 // Decode 解码单个信封（JSON 文本/字节）。

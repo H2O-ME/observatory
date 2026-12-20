@@ -156,6 +156,36 @@ func TestGoldenBatches(t *testing.T) {
 	}
 }
 
+func TestDecodeNormalizesBodyNumbers(t *testing.T) {
+	env, err := Decode([]byte(`{"v":3,"id":"n1","t":"config","ts_ms":1,"body":{"config":{"control_max_width":800,"scale":1.5,"enabled":true,"list":[1,2.25]}}}`))
+	if err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	cfg, ok := env.Body["config"].(map[string]any)
+	if !ok {
+		t.Fatalf("body.config 类型不符: %T", env.Body["config"])
+	}
+	if got, ok := cfg["control_max_width"].(int64); !ok || got != 800 {
+		t.Fatalf("整数应归一为 int64(800)，实际 %T(%v)", cfg["control_max_width"], cfg["control_max_width"])
+	}
+	if got, ok := cfg["scale"].(float64); !ok || got != 1.5 {
+		t.Fatalf("小数应归一为 float64(1.5)，实际 %T(%v)", cfg["scale"], cfg["scale"])
+	}
+	if got, ok := cfg["enabled"].(bool); !ok || !got {
+		t.Fatalf("布尔不应被改动: %T(%v)", cfg["enabled"], cfg["enabled"])
+	}
+	list, ok := cfg["list"].([]any)
+	if !ok || len(list) != 2 {
+		t.Fatalf("数组类型不符: %#v", cfg["list"])
+	}
+	if got, ok := list[0].(int64); !ok || got != 1 {
+		t.Fatalf("数组整数应归一为 int64(1)，实际 %T(%v)", list[0], list[0])
+	}
+	if got, ok := list[1].(float64); !ok || got != 2.25 {
+		t.Fatalf("数组小数应归一为 float64(2.25)，实际 %T(%v)", list[1], list[1])
+	}
+}
+
 // envelopeFromMapForTest 测试辅助：从 fixture map 构造信封（经严格校验路径）。
 func envelopeFromMapForTest(m map[string]any) (*Envelope, error) {
 	blob, err := json.Marshal(m)
