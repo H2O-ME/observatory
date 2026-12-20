@@ -44,7 +44,7 @@ from ..core.errors import AppError
 from ..core.models import Device, FileTransfer
 from . import audit
 from .deps import client_ip, require_admin, store
-from .devices import load_device
+from .devices import load_device, resolve_feature_target
 from .dto import budget_ms, stamp
 from .envelope import ConsoleRoute
 from .files import MAX_CHUNK_BYTES, _unwrap_agent_payload, ensure_reachable
@@ -234,7 +234,13 @@ async def run_transfer(app: Any, transfer_id: int) -> None:
             missing_device = True
             limit_bytes = DEFAULT_SIZE_LIMIT_BYTES
         else:
-            device_id = device.id
+            # 文件取回走 files 功能归属：go_features 显式切换且 Go 伴生有活
+            # 链路时才用 Go 会话，否则留在 Python（仅路由一次，不重放）。
+            links_state = getattr(app.state, "links", None)
+            target, _snapshot = await resolve_feature_target(session, device, "files")
+            if target.id != device.id and (links_state is None or links_state.get(target.id) is None):
+                target = device
+            device_id = target.id
             limit_bytes = _size_limit_bytes(await store().effective(session, device.settings or {}))
 
     part = _part_path(settings, storage_name)

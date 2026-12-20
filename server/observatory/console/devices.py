@@ -16,7 +16,7 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from .. import presence
-from ..core.settings_spec import PER_DEVICE_KEYS, SettingsError, normalize
+from ..core.settings_spec import PER_DEVICE_KEYS, SettingsError, go_features, normalize
 from ..core.db import get_session
 from ..core.errors import AppError, ErrorCode
 from ..core.models import Command, Device, Frame
@@ -174,6 +174,133 @@ async def _go_companion_for(session: AsyncSession, host_uid: str) -> dict[str, A
     return best
 
 
+# ---------------------------------------------------------------------------
+# Go 伴生功能归属（防打架的唯一执行者判定）
+#
+# 每台主机的每个功能在任一时刻只能由一端执行（Python 主机行 或 Go 伴生行）。
+# 三条硬规则：
+# 1. 默认归属 Python（go_features 为空）——切换是显式灰度动作；
+# 2. 仅当同机 Go 伴生在线且能力位确实声明支持该功能时才路由到 Go，否则
+#    预下发回退到 Python（不会出现两端都收不到的空洞）；
+# 3. 路由只发生在下发之前：已交给 Go 的请求失败绝不自动重放到 Python（避免
+#    write/exec 等副作用被执行两次）；救回靠清空/移除 go_features 后，后续
+#    请求立即回到 Python。
+# ---------------------------------------------------------------------------
+
+#: 可切换功能 → Go presence capabilities 里必须为 true 的能力位。
+#: exec 无独立能力位：在线 + exec_enabled 即视为可用（受控端本地也会再门控）。
+_FEATURE_CAPABILITY = {
+    "files": "files",
+    "control": "control",
+    "screenshot": "screenshot",
+    "timeline": "timeline",
+    "update": "update",
+    "uninstall": "uninstall",
+}
+#: 设备命令类型 → 功能归属（未列出的命令类型永远留在 Python）。
+_COMMAND_FEATURES = {
+    "exec": "exec",
+    "files": "files",
+    "screenshot": "screenshot",
+    "collect_now": "screenshot",
+    "uninstall": "uninstall",
+    "update": "update",
+}
+
+
+def _feature_enabled(effective: dict[str, Any], feature: str) -> bool:
+    return str(feature or "").strip().lower() in go_features(effective.get("go_features", ""))
+
+
+async def _go_companion_device(
+    session: AsyncSession, host_device: Device
+) -> tuple[Device, dict[str, Any], dict[str, Any]] | None:
+    """Best (online > degraded > offline) Go companion row + effective + snapshot."""
+
+    if presence.is_go_agent(host_device):
+        return None
+    wanted = str(host_device.uid or "").strip().upper()
+    if not wanted:
+        return None
+    rows = list(
+        (await session.execute(select(Device).where(Device.agent_impl == "go"))).scalars().all()
+    )
+    best: tuple[tuple[int, int], Device, dict[str, Any], dict[str, Any]] | None = None
+    for row in rows:
+        if row.uninstalled_at_ms or _go_host_uid(row) != wanted:
+            continue
+        effective, snapshot = await device_state_for(session, row)
+        state = str(snapshot.get("state") or "")
+        rank = (
+            2 if state == "online" else 1 if state == "degraded" else 0,
+            int(snapshot.get("last_seen_ms") or 0),
+        )
+        if best is None or rank > best[0]:
+            best = (rank, row, effective, snapshot)
+    if best is None:
+        return None
+    _, row, effective, snapshot = best
+    return row, effective, snapshot
+
+
+def _go_supports(feature: str, effective: dict[str, Any], snapshot: dict[str, Any]) -> bool:
+    if str(snapshot.get("state") or "") != "online":
+        return False
+    if feature == "exec":
+        return bool(effective.get("exec_enabled", True))
+    capability = _FEATURE_CAPABILITY.get(feature)
+    return bool(capability and (snapshot.get("capabilities") or {}).get(capability))
+
+
+async def resolve_feature_target(
+    session: AsyncSession, device: Device, feature: str
+) -> tuple[Device, dict[str, Any]]:
+    """Decide which device row executes *feature* for *device* (single owner).
+
+    Returns ``(target_device, target_snapshot)``. Default is the Python host
+    row; it only moves to the Go companion when ``go_features`` explicitly lists
+    the feature AND the companion is online AND its capability bit is true.
+    Never returns both (no fan-out), and never falls back by replaying — the
+    caller only uses this before dispatching a request.
+    """
+
+    effective, snapshot = await device_state_for(session, device)
+    if presence.is_go_agent(device) or not _feature_enabled(effective, feature):
+        return device, snapshot
+    found = await _go_companion_device(session, device)
+    if found is None:
+        return device, snapshot
+    companion, comp_effective, comp_snapshot = found
+    if not _go_supports(feature, comp_effective, comp_snapshot):
+        return device, snapshot
+    return companion, comp_snapshot
+
+
+async def resolve_command_target(
+    request: Request, session: AsyncSession, device: Device, command_type: str
+) -> Device:
+    """Feature owner for a device command; falls back before dispatch if no session."""
+
+    feature = _COMMAND_FEATURES.get(command_type)
+    if not feature:
+        return device
+    target, _snapshot = await resolve_feature_target(session, device, feature)
+    if target.id != device.id and get_links(request).get(target.id) is None:
+        # 预下发回退：目标当前没有活会话（尚未下发任何内容），本次留在 Python。
+        return device
+    return target
+
+
+async def _command_device_ids(session: AsyncSession, device: Device) -> set[int]:
+    """Host row + its Go companion row (both write into the host command history)."""
+
+    ids = {int(device.id)}
+    found = await _go_companion_device(session, device)
+    if found is not None:
+        ids.add(int(found[0].id))
+    return ids
+
+
 async def device_payload(session: AsyncSession, device: Device, *, latest_frame_id: int | None = None) -> dict[str, Any]:
     effective, snapshot = await device_state_for(session, device)
     companion = None
@@ -238,6 +365,10 @@ async def create_command(
     The record is persisted even when the device is unreachable: the legacy poll
     path and the new outbox both claim from the same journal, so "device offline"
     is a delivery detail, not a lost command.
+
+    0.3.31：命令按 ``go_features`` 归属解析到唯一执行者（通常为 Python 主机
+    行；显式切换且 Go 伴生在线/有活链路时为目标 Go 行）。记录只落在执行者
+    名下，另一实现收不到任何副本 —— 从源头杜绝双执行。
     """
 
     body = validate_command_payload(command_type, payload)
@@ -247,16 +378,17 @@ async def create_command(
         # 命令（如 timeout_s=600）的结果不能被判 TIMEOUT 丢回执；envelope 的
         # deadline_ms 对 exec 只约束"何时开始执行"，执行时长由 payload 决定。
         deadline_ms = max(deadline_ms, int(body.get("timeout_s", 60)) * 1000)
+    target = await resolve_command_target(request, session, device, command_type)
     record = await get_journal(request).create(
-        device.id,
+        target.id,
         command_type,
         body,
         actor=actor,
         timeout_ms=deadline_ms,
-        device_uid=str(device.uid or ""),
+        device_uid=str(target.uid or ""),
     )
     links = get_links(request)
-    agent_session = links.get(device.id)
+    agent_session = links.get(target.id)
     if agent_session is not None:
         # Hand exactly this record to the live carrier. The carrier owns delivery:
         # the outbox/replay re-reads the journal, so the console must not claim
@@ -623,7 +755,17 @@ async def list_commands(
     session: AsyncSession = Depends(get_session),
 ) -> dict[str, Any]:
     device = await load_device(session, uid)
-    commands = await get_journal(request).list(device.id, limit=limit, offset=offset)
+    device_ids = sorted(await _command_device_ids(session, device))
+    if len(device_ids) == 1:
+        commands = await get_journal(request).list(device.id, limit=limit, offset=offset)
+    else:
+        # 同机双实现的命令历史统一展示在主机名下（按时间倒序后分页）。
+        window = int(offset) + int(limit)
+        merged = []
+        for device_id in device_ids:
+            merged.extend(await get_journal(request).list(device_id, limit=window, offset=0))
+        merged.sort(key=lambda item: (item.created_at_ms, item.id), reverse=True)
+        commands = merged[int(offset) : int(offset) + int(limit)]
     return stamp({"commands": [command_out(command) for command in commands]})
 
 
@@ -636,7 +778,10 @@ async def get_command(
 ) -> dict[str, Any]:
     device = await load_device(session, uid)
     command = await get_journal(request).get(command_id)
-    if command is None or command.device_id is None or int(command.device_id) != int(device.id):
+    if command is None or command.device_id is None:
+        raise AppError.gone("命令不存在")
+    allowed = await _command_device_ids(session, device)
+    if int(command.device_id) not in allowed:
         raise AppError.gone("命令不存在")
     return command_out(command)
 
@@ -649,6 +794,8 @@ __all__ = [
     "device_state_for",
     "latest_frame_ids",
     "load_device",
+    "resolve_command_target",
+    "resolve_feature_target",
     "router",
     "uninstall_pending",
     "validate_command_payload",

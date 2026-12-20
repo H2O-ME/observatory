@@ -21,7 +21,7 @@ from ..core.db import get_session
 from ..core.errors import AppError
 from . import audit
 from .deps import client_ip, get_links, require_admin, store
-from .devices import device_state_for, load_device
+from .devices import device_state_for, load_device, resolve_feature_target
 from .dto import budget_ms, file_entry_out, stamp
 from .envelope import ConsoleRoute
 
@@ -88,9 +88,13 @@ async def run_file_op(
     device: Any,
     body: dict[str, Any],
 ) -> dict[str, Any]:
-    await ensure_reachable(request, session, device)
+    target, _snapshot = await resolve_feature_target(session, device, "files")
+    if target.id != device.id and get_links(request).get(target.id) is None:
+        # 预下发回退：Go 侧此刻没有活链路，本次请求仍由 Python 执行。
+        target = device
+    await ensure_reachable(request, session, target)
     deadline = budget_ms("files")
-    agent_session = get_links(request).get(device.id)
+    agent_session = get_links(request).get(target.id)
     if agent_session is None:
         raise AppError.unsupported("设备当前没有活动链路")
     result = await agent_session.request("files", body, timeout_s=deadline / 1000)

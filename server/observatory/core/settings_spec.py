@@ -59,6 +59,17 @@ SPECS: dict[str, Spec] = {
     "exec_enabled": Spec("bool", True, per_device=True, description="允许远程命令执行（SYSTEM 身份）"),
     # ---- updates -----------------------------------------------------------
     "auto_update": Spec("bool", True, per_device=True, description="允许自动更新"),
+    # Go 伴生受控端功能切换（0.3.31 起）：每台主机可逐个功能灰度切到同机 Go
+    # 版执行（exec/files/control/screenshot/timeline/update/uninstall，逗号
+    # 分隔）。留空 = 全部由现有 Python 受控端执行（默认）。服务端路由层保证
+    # 同一功能任一时刻只有一个执行者，不下发两端、失败不自动重放。
+    "go_features": Spec(
+        "str",
+        "",
+        per_device=True,
+        agent_visible=False,
+        description="由 Go 伴生受控端接管的功能（逗号分隔；留空=全部由 Python 版执行）",
+    ),
     # 灰度发布（Go 受控端并存 / 新版本分批）：非空时自动更新只推给名单内设备，
     # 先在灰度设备验证再清空名单全量。服务端门控，不下发给受控端。
     "update_rollout_uids": Spec(
@@ -120,6 +131,19 @@ def update_rollout_allows(values: dict[str, Any] | None, uid: str) -> bool:
 
     allowed = rollout_uids((values or {}).get("update_rollout_uids", ""))
     return not allowed or str(uid or "").strip().upper() in allowed
+
+
+def go_features(raw: Any) -> set[str]:
+    """Parse the per-device Go-owned feature list (comma/whitespace-separated)."""
+
+    if isinstance(raw, (list, tuple, set)):
+        parts = [str(item) for item in raw]
+    else:
+        text = str(raw or "")
+        for separator in ("\n", ";", " ", "\t"):
+            text = text.replace(separator, ",")
+        parts = text.split(",")
+    return {part.strip().lower() for part in parts if part.strip()}
 
 
 def normalize(key: str, value: Any) -> Any:
@@ -206,6 +230,7 @@ __all__ = [
     "Spec",
     "agent_view",
     "describe",
+    "go_features",
     "normalize",
     "public_view",
     "rollout_uids",
