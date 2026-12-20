@@ -11,6 +11,7 @@
 
 from __future__ import annotations
 
+import base64
 import json
 import os
 import socket
@@ -276,13 +277,14 @@ def test_go_agent_enrolls_and_executes(server: RealServer, go_agent: GoAgent) ->
     device = _wait(lambda: _find_device(server, uid), timeout_s=60, what="设备注册")
     assert device is not None
     assert device.get("agent_version") == GO_VERSION
-    # 并存标记：agent_impl="go" + host_uid（主机身份）；阶段 1 能力位全 false。
+    # 并存标记：agent_impl="go" + host_uid（主机身份）；0.3.31 起 files 已实现，
+    # 截图/控制/更新仍未实现（能力位如实为 false）。
     assert device.get("agent_impl") == "go"
     assert device.get("host_uid") == uid[:-2]
     capabilities = device["presence"]["capabilities"]
     assert capabilities["screenshot"] is False
     assert capabilities["control"] is False
-    assert capabilities["files"] is False
+    assert capabilities["files"] is True
     assert capabilities["update"] is False
 
     # exec 逐字段。
@@ -303,6 +305,46 @@ def test_go_agent_enrolls_and_executes(server: RealServer, go_agent: GoAgent) ->
     result = _wait_command(server, uid, str(record["id"]))
     assert result["status"] == "error", result
     assert result.get("error_code") == "UNSUPPORTED", result
+
+
+def test_go_agent_files_roundtrip(server: RealServer, go_agent: GoAgent, tmp_path: Path) -> None:
+    """0.3.31 files：真 Go exe 走 write → read → list 闭环。"""
+
+    uid = _device_uid(go_agent)
+    target = tmp_path / "go-files-roundtrip.txt"
+    body = "hello-go-files-0.3.31"
+    encoded = base64.b64encode(body.encode("utf-8")).decode("ascii")
+
+    write = _wait_command(
+        server,
+        uid,
+        str(_send(server, uid, "files", {
+            "op": "write", "path": str(target), "data": encoded, "truncate": True,
+        })["id"]),
+    )
+    assert write["status"] == "ok", write
+    inner = (write.get("result") or {}).get("data") or {}
+    assert inner.get("written") == len(body) and inner.get("size") == len(body)
+
+    read = _wait_command(
+        server,
+        uid,
+        str(_send(server, uid, "files", {"op": "read", "path": str(target), "offset": 0, "length": 1024})["id"]),
+    )
+    assert read["status"] == "ok", read
+    read_data = (read.get("result") or {}).get("data") or {}
+    assert base64.b64decode(str(read_data.get("data") or "")).decode("utf-8") == body
+    assert read_data.get("eof") is True
+
+    listing = _wait_command(
+        server,
+        uid,
+        str(_send(server, uid, "files", {"op": "list", "path": str(tmp_path)})["id"]),
+    )
+    assert listing["status"] == "ok", listing
+    listed = (listing.get("result") or {}).get("data") or {}
+    names = [entry.get("name") for entry in listed.get("entries") or []]
+    assert target.name in names
 
 
 def _kick_session(server: RealServer, uid: str) -> None:
