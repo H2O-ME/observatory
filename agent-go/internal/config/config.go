@@ -55,6 +55,13 @@ func DefaultSettings() map[string]any {
 		"capture_change_threshold": 8,
 		"jpeg_quality":             80,
 		"max_width":                1600,
+		// 实时控制参数：服务端按主机设备级覆盖下发（Go 伴生继承主机 effective），
+		// 必须出现在这里，applyServerConfig 的白名单才会接收；否则 control_max_width
+		// 永远落在本地 1024，设备级覆盖对 Go 控制流不生效。
+		"control_enabled":   true,
+		"control_fps":       8,
+		"control_quality":   40,
+		"control_max_width": 1024,
 	}
 }
 

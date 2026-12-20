@@ -330,6 +330,12 @@ def test_go_package_kind_is_manual_only(client) -> None:
     assert digest in script.text
     assert "ObservatoryAgentGo" in script.text
     assert "ObservatoryGo" in script.text
+    # 部署命令走 irm|iex，响应不能带 BOM（否则 PowerShell 首行报 `?#` 命令不存在）；
+    # ?download=1 保存为 .ps1 文件时才需要 BOM 让 5.1 按 UTF-8 解码。
+    assert not script.text.startswith("\ufeff")
+    downloaded = client.get("/api/v1/public/go-agent/install.ps1?download=1")
+    assert downloaded.status_code == 200
+    assert downloaded.text.startswith("\ufeff")
 
     # 上传 Go 包不会改变任何 Python 设备的自动更新 offer。
     assert _offer_for(client, py_uid)["version"] == "9.9.10"

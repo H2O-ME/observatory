@@ -398,7 +398,7 @@ export function SettingsPage() {
                           <span className="truncate">下载安装程序 (.cmd)</span>
                         </a>
                         <a
-                          href={install?.script_url ?? "/api/v1/public/install.ps1"}
+                          href={`${install?.script_url ?? "/api/v1/public/install.ps1"}?download=1`}
                           download={`Observatory-Install-${install?.version ?? ""}.ps1`}
                           className={cn(
                             buttonVariants({ variant: "outline", size: "sm" }),

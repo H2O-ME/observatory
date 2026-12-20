@@ -116,6 +116,13 @@ def _patch_settings(client, uid: str, settings: dict) -> None:
     assert response.status_code == 200, response.text
 
 
+def _recv_config(ws) -> dict:
+    while True:
+        message = ws.receive_json()
+        if message.get("t") == "config":
+            return message["body"]["config"]
+
+
 def _recv_control(ws, action: str, *, token: str | None = None, seen: set[str] | None = None) -> dict:
     while True:
         message = ws.receive_json()
@@ -236,6 +243,40 @@ def test_control_go_routing_and_single_viewer_lock(client) -> None:
                     # 新 start 只发 Python 主机会话；Go 会话不应收到 token3。
                     start3 = _recv_control(host_ws, "start", token=token3)
                     assert start3["body"]["session"] == token3
+
+
+def test_go_companion_inherits_host_control_overrides(client) -> None:
+    """Go 伴生的 runtime config 必须继承主机设备级控制覆盖（分辨率/帧率/画质）。
+
+    生产回归：主机设了 control_max_width=800，Go 控制帧仍是 1024——服务端
+    welcome/config 已带主机 effective，但 Go 的 applyServerConfig 白名单只遍历
+    DefaultSettings()，缺 control_* 键时被直接丢弃。
+    """
+
+    host = "OBS-CTL-OVERRIDE"
+    go = host + "-G"
+    host_token = _enroll(client, host)
+    go_token = _enroll(client, go, extra={"agent_impl": "go", "host_uid": host})
+    _patch_settings(client, host, {"control_max_width": 800, "control_fps": 5, "control_quality": 30})
+    with (
+        client.websocket_connect("/api/v1/agent/link", headers={"X-Device-Token": host_token}) as host_ws,
+        client.websocket_connect("/api/v1/agent/link", headers={"X-Device-Token": go_token}) as go_ws,
+    ):
+        host_ws.send_json(_hello(host))
+        assert host_ws.receive_json()["t"] == "welcome"
+        go_ws.send_json(_hello(go))
+        welcome = go_ws.receive_json()
+        assert welcome["t"] == "welcome"
+        config = welcome["body"]["config"]
+        assert config["control_max_width"] == 800
+        assert config["control_fps"] == 5
+        assert config["control_quality"] == 30
+
+        # 之后在主机上改覆盖，PATCH 同步推送给同机 Go 伴生。
+        _patch_settings(client, host, {"control_max_width": 640, "control_quality": 45})
+        pushed = _recv_config(go_ws)
+        assert pushed["control_max_width"] == 640
+        assert pushed["control_quality"] == 45
 
 
 def test_control_go_version_and_transport_gates(client) -> None:

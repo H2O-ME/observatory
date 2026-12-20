@@ -919,6 +919,11 @@ def test_a18_install_needs_no_credential_and_registers_automatically(tmp_dir: Pa
             assert "@@" not in text, f"{kind} 有未渲染占位符"
             assert "install-token" not in text, f"{kind} 仍引用安装令牌"
             assert "token=" not in text, f"{kind} 仍要求令牌参数"
+        # irm|iex 路线的响应不能带 BOM：PowerShell 会把 U+FEFF 交给
+        # Invoke-Expression，首行按 `?#` 命令报错；保存为 .ps1 的 download=1
+        # 路线才带 BOM，供 PowerShell 5.1 按 UTF-8 解码中文。
+        assert not client.get("/api/v1/public/install.ps1").text.startswith("\ufeff")
+        assert client.get("/api/v1/public/install.ps1?download=1").text.startswith("\ufeff")
 
         # 注册不需要任何凭据字段
         created = client.post("/api/v1/agent/enroll", json={"uid": "OBS-A18-A", "hostname": "a18-a"})

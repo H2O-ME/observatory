@@ -32,6 +32,25 @@ func TestNewDeviceUIDShape(t *testing.T) {
 	}
 }
 
+func TestDefaultSettingsIncludeControlKnobs(t *testing.T) {
+	settings := DefaultSettings()
+	want := map[string]any{
+		"control_enabled":   true,
+		"control_fps":       8,
+		"control_quality":   40,
+		"control_max_width": 1024,
+	}
+	for key, expected := range want {
+		got, ok := settings[key]
+		if !ok {
+			t.Fatalf("DefaultSettings 缺少 %s（服务端下发的设备级覆盖会被 applyServerConfig 丢弃）", key)
+		}
+		if got != expected {
+			t.Fatalf("%s 默认值应为 %v，实际 %v", key, expected, got)
+		}
+	}
+}
+
 func TestCoexistUIDAndPaths(t *testing.T) {
 	if got := CoexistUID("OBS-AAAAAAAAAAAA"); got != "OBS-AAAAAAAAAAAA-G" {
 		t.Fatalf("CoexistUID 不符: %q", got)

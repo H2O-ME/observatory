@@ -85,7 +85,15 @@ def _substitute(template: str, replacements: dict[str, str]) -> str:
     return rendered
 
 
-def render_ps1(request: Request) -> str:
+# Windows PowerShell 5.1 decodes a BOM-less .ps1 *file* as ANSI, so saved
+# downloads need the BOM. The `irm | iex` path must NOT get one: Invoke-RestMethod
+# returns the BOM as a leading U+FEFF character in the script string and
+# Invoke-Expression treats `\ufeff#` as a command name, printing
+# `无法将“?#”项识别为 cmdlet` before running the rest of the script.
+_PS1_BOM = "\ufeff"
+
+
+def render_ps1(request: Request, *, download: bool = False) -> str:
     settings = get_settings(request)
     template = _read_template("install.ps1")
     quoted = ", ".join(f"'{url}'" for url in settings.base_urls)
@@ -95,9 +103,8 @@ def render_ps1(request: Request) -> str:
         "@@CONSOLE_HOST@@": settings.console_hosts[0] if settings.console_hosts else "",
         "@@SERVER_TIME_MS@@": str(now_ms()),
     }
-    # Windows PowerShell 5.1 decodes a BOM-less .ps1 as ANSI; the download
-    # workflow requires the BOM (the `irm | iex` form ignores it).
-    return "\ufeff" + _substitute(template, replacements)
+    rendered = _substitute(template, replacements)
+    return (_PS1_BOM + rendered) if download else rendered
 
 
 def render_cmd(request: Request) -> str:
@@ -165,7 +172,7 @@ async def install_settings(
 @public_router.get("/install.ps1", response_class=PlainTextResponse)
 async def install_script(request: Request, download: int = 0) -> PlainTextResponse:
     _throttle_public(request, "ps1")
-    script = render_ps1(request)
+    script = render_ps1(request, download=bool(download))
     headers = {"Cache-Control": "no-store"}
     if download:
         headers["Content-Disposition"] = (
@@ -245,6 +252,7 @@ async def latest_go_agent(request: Request, session: AsyncSession = Depends(get_
 async def go_agent_install_script(
     request: Request,
     session: AsyncSession = Depends(get_session),
+    download: int = 0,
 ) -> PlainTextResponse:
     """手动灰度部署脚本：由操作者经设备 exec 命令通道执行（绝不自动下发）。"""
 
@@ -264,9 +272,12 @@ async def go_agent_install_script(
             "@@BASE_URLS@@": quoted,
         },
     )
-    # 与 install.ps1 同款 BOM：Windows PowerShell 5.1 对无 BOM 的 UTF-8 按 ANSI 解码。
+    # 同 install.ps1：irm|iex 不能带 BOM（否则首行报 `?#` 命令不存在），
+    # 保存为 .ps1 文件直接运行时才带 BOM 让 PowerShell 5.1 按 UTF-8 解码。
+    if download:
+        rendered = _PS1_BOM + rendered
     return PlainTextResponse(
-        "\ufeff" + rendered,
+        rendered,
         media_type="text/plain; charset=utf-8",
         headers={"Cache-Control": "no-store"},
     )
