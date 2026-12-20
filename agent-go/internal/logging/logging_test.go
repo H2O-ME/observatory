@@ -1,6 +1,7 @@
 package logging
 
 import (
+	stdlog "log"
 	"os"
 	"path/filepath"
 	"strings"
@@ -24,6 +25,30 @@ func TestFileAndConsoleOutput(t *testing.T) {
 	s := string(raw)
 	if !strings.Contains(s, "[INFO] hello world") || strings.Contains(s, "不该出现") {
 		t.Fatalf("日志内容不符: %q", s)
+	}
+}
+
+func TestBindStandardLogCapturesLogPrintf(t *testing.T) {
+	dir := t.TempDir()
+	l, err := New(dir, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(l.Close)
+	oldWriter := stdlog.Writer()
+	oldFlags := stdlog.Flags()
+	t.Cleanup(func() {
+		stdlog.SetOutput(oldWriter)
+		stdlog.SetFlags(oldFlags)
+	})
+	l.BindStandardLog()
+	stdlog.Printf("实时控制流开始 fps=%d", 5)
+	raw, err := os.ReadFile(filepath.Join(dir, "agent.log"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(raw), "[INFO] 实时控制流开始 fps=5") {
+		t.Fatalf("标准 log 输出未进入日志文件: %q", string(raw))
 	}
 }
 

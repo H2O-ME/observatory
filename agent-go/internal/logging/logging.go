@@ -1,13 +1,15 @@
 // Package logging 受控端日志：滚动文件（2MiB×3）+ 控制台双写。
-// 位置 %ProgramData%\Observatory\logs\agent.log（OBS_PROGRAM_DATA 覆盖根）；
+// 位置 %ProgramData%\ObservatoryGo\logs\agent.log（OBS_PROGRAM_DATA 覆盖根）；
 // --console 模式下控制台也输出，服务模式只写文件（COMPATIBILITY.md §2/§14）。
 package logging
 
 import (
 	"fmt"
 	"io"
+	stdlog "log"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
@@ -61,6 +63,24 @@ func New(logsDir string, console bool) (*Logger, error) {
 
 // SetLevel 调整输出门槛（OBS_LOG_LEVEL 环境变量在 main 里解析后调用）。
 func (l *Logger) SetLevel(min Level) { l.min = min }
+
+// BindStandardLog 把标准库 log.Printf 的输出接到本日志器。受控端各包用
+// log.Printf 输出诊断（控制会话起停、采集失败、上传重试等）；服务模式下
+// stderr 不被 Windows SCM 收集，不接线这些日志会全部丢失。
+func (l *Logger) BindStandardLog() {
+	stdlog.SetFlags(0)
+	stdlog.SetOutput(&stdWriter{l: l})
+}
+
+type stdWriter struct{ l *Logger }
+
+func (w *stdWriter) Write(p []byte) (int, error) {
+	msg := strings.TrimRight(string(p), "\r\n")
+	if msg != "" {
+		w.l.logf(Info, "%s", msg)
+	}
+	return len(p), nil
+}
 
 // Close 关闭底层文件句柄（Windows 下不关会导致文件被锁无法删除）。
 func (l *Logger) Close() {
