@@ -12,7 +12,6 @@
 from __future__ import annotations
 
 import asyncio
-import os
 from pathlib import Path
 
 import pytest
@@ -47,10 +46,14 @@ def test_probe_staging_writable_creates_dir_and_cleans_probe(tmp_path: Path) -> 
     assert not (target / upd._AV_PROBE_NAME).exists(), "成功探针后必须删掉探针文件"
 
 
-def test_is_permission_error_covers_winerror5() -> None:
+def test_is_permission_error_covers_winerror5(monkeypatch) -> None:
+    monkeypatch.setattr(upd, "_IS_WINDOWS", True)
     assert upd._is_permission_error(PermissionError(13, "denied")) is True
     assert upd._is_permission_error(OSError(5, "access denied")) is True  # winerror 场景 errno=5
     assert upd._is_permission_error(OSError(28, "no space")) is False
+    # 非 Windows 上 errno=5 是 EIO，不能当权限错误。
+    monkeypatch.setattr(upd, "_IS_WINDOWS", False)
+    assert upd._is_permission_error(OSError(5, "access denied")) is False
 
 
 def test_fallback_dirs_same_volume_only(tmp_path: Path, monkeypatch) -> None:
@@ -58,20 +61,26 @@ def test_fallback_dirs_same_volume_only(tmp_path: Path, monkeypatch) -> None:
     monkeypatch.setattr(upd, "_IS_WINDOWS", True)
     temp = tmp_path / "temp"
     temp.mkdir()
+
+    # 平台无关的盘符解析：POSIX 上 splitdrive 恒为空串，无法测同卷约束。
+    def fake_splitdrive(path):
+        text = str(path)
+        if len(text) >= 2 and text[1] == ":":
+            return text[:2], text[2:]
+        return "", text
+
+    monkeypatch.setattr(upd.os.path, "splitdrive", fake_splitdrive)
     monkeypatch.setenv("TEMP", str(temp))
     monkeypatch.setenv("TMP", str(temp))
     monkeypatch.setenv("LOCALAPPDATA", str(temp))
-    # SystemDrive 指向 tmp_path 所在卷，构造一个跨卷 install（另一盘符）时
-    # 所有候选都应被过滤。这里用反例验证同卷约束生效。
-    install = Path("Z:\\install")
-    candidates = upd._fallback_staging_dirs(Path("Z:\\primary"), install)
-    assert candidates == [], "跨卷候选不得进入回退列表"
-    # 同卷时 temp 候选应入选。
-    local_drive = os.path.splitdrive(str(tmp_path))[0]
-    candidates_same = upd._fallback_staging_dirs(
-        Path(f"{local_drive}\\primary"), Path(f"{local_drive}\\install")
-    )
-    assert (temp / "Observatory-staging") in candidates_same
+    monkeypatch.delenv("SystemDrive", raising=False)
+
+    # 跨卷 install：temp 候选不得入选（盘符不同）。
+    cross = upd._fallback_staging_dirs(Path("Z:\\primary"), Path("Z:\\install"))
+    assert (temp / "Observatory-staging") not in cross, "跨卷候选不得进入回退列表"
+    # 同卷 install：temp 候选必须入选。
+    same = upd._fallback_staging_dirs(tmp_path / "primary", tmp_path / "install")
+    assert (temp / "Observatory-staging") in same
 
 
 def test_fallback_dirs_empty_off_windows(monkeypatch) -> None:
