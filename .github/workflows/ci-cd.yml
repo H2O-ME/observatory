@@ -40,6 +40,7 @@ jobs:
     timeout-minutes: 5
     outputs:
       agent: ${{ steps.decide.outputs.agent }}
+      agent_go: ${{ steps.decide.outputs.agent_go }}
       webui: ${{ steps.filter.outputs.webui }}
     steps:
       - uses: actions/checkout@v4
@@ -50,6 +51,9 @@ jobs:
             agent:
               - 'agent/**'
               - 'VERSION'
+            agent_go:
+              - 'agent-go/**'
+              - 'VERSION'
             webui:
               - 'webui/**'
       # 修门禁的提交未必再动 agent/**，主分支也要补建尚未发布的 VERSION。
@@ -57,25 +61,39 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           AGENT_CHANGED: ${{ steps.filter.outputs.agent }}
+          AGENT_GO_CHANGED: ${{ steps.filter.outputs.agent_go }}
           FORCE_AGENT: ${{ inputs.force_agent }}
         run: |
           set -euo pipefail
           agent="$AGENT_CHANGED"
+          agent_go="$AGENT_GO_CHANGED"
           if [ "$FORCE_AGENT" = "true" ]; then
             agent="true"
             echo "手动触发：强制构建受控端 exe"
-          elif [ "$agent" != "true" ] && [ "$GITHUB_REF" = "refs/heads/main" ]; then
+          fi
+          if [ "$GITHUB_REF" = "refs/heads/main" ]; then
             version="$(<VERSION)"
             [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
-            published="$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
-              --jq '.[] | select(.tag_name == "latest-agent" and (.draft | not)) | .assets[] | select(.state == "uploaded") | .name')"
-            if ! grep -Fxq -- "observatory-agent-$version.zip" <<< "$published"; then
-              agent="true"
-              printf '受控端 %s 尚未发布，补建产物\n' "$version"
+            if [ "$agent" != "true" ]; then
+              published="$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
+                --jq '.[] | select(.tag_name == "latest-agent" and (.draft | not)) | .assets[] | select(.state == "uploaded") | .name')"
+              if ! grep -Fxq -- "observatory-agent-$version.zip" <<< "$published"; then
+                agent="true"
+                printf '受控端 %s 尚未发布，补建产物\n' "$version"
+              fi
+            fi
+            if [ "$agent_go" != "true" ]; then
+              published_go="$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
+                --jq '.[] | select(.tag_name == "latest-go-agent" and (.draft | not)) | .assets[] | select(.state == "uploaded") | .name')"
+              if ! grep -Fxq -- "observatory-goagent-$version.zip" <<< "$published_go"; then
+                agent_go="true"
+                printf 'Go 受控端 %s 尚未发布，补建产物\n' "$version"
+              fi
             fi
           fi
           echo "agent=$agent" >> "$GITHUB_OUTPUT"
-          echo "受控端需要构建: $agent"
+          echo "agent_go=$agent_go" >> "$GITHUB_OUTPUT"
+          echo "受控端需要构建: $agent / Go 受控端需要构建: $agent_go"
 
   gate-python:
     name: Python 检查
@@ -179,6 +197,61 @@ jobs:
             --repo "$GITHUB_REPOSITORY" \
             --title "Latest Agent Package" \
             --notes "Auto-built from ${GITHUB_SHA}"
+
+  build-agent-go:
+    name: Go 受控端并存包（仅 agent-go 变更时）
+    # 独立 Release latest-go-agent：绝不与 latest-agent 混放——服务器上线脚本
+    # 会把 latest-agent 的第一个 zip 当作 Python 受控端包登记，混放会登记错包。
+    # 严格灰度：Go 包只供控制台「Go 受控端」面板手动部署，不参与自动更新 offer。
+    needs: [changes, gate]
+    if: needs.changes.outputs.agent_go == 'true' && needs.gate.result == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: agent-go/go.mod
+          cache-dependency-path: agent-go/go.sum
+      - name: 构建 Go 受控端包（纯 Go 交叉编译 Windows amd64）
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd agent-go
+          version="$(<../VERSION)"
+          mkdir -p dist
+          GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" \
+            -o dist/observatory-agent.exe ./cmd/agent
+          printf '%s' "$version" > dist/VERSION
+          python3 - <<'PY'
+          import hashlib
+          import pathlib
+          import zipfile
+
+          dist = pathlib.Path("dist")
+          version = (pathlib.Path("..") / "VERSION").read_text().strip()
+          name = f"observatory-goagent-{version}.zip"
+          target = dist / name
+          with zipfile.ZipFile(target, "w", zipfile.ZIP_DEFLATED) as archive:
+              archive.write(dist / "observatory-agent.exe", "observatory-agent.exe")
+              archive.write(dist / "VERSION", "VERSION")
+          digest = hashlib.sha256(target.read_bytes()).hexdigest()
+          (dist / "SHA256SUMS").write_text(f"{digest}  {name}\n", encoding="ascii")
+          print(f"built {name} ({target.stat().st_size} bytes) sha256={digest}")
+          PY
+      - name: 发布到固定 Release（latest-go-agent）
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          gh release delete latest-go-agent --repo "$GITHUB_REPOSITORY" --yes --cleanup-tag || true
+          gh release create latest-go-agent agent-go/dist/observatory-goagent-*.zip agent-go/dist/SHA256SUMS \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "Latest Go Companion Agent Package" \
+            --notes "Auto-built from ${GITHUB_SHA}; coexist/manual deploy only (never auto-offered)"
 
   build-server:
     name: 服务端镜像 → ghcr
