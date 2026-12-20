@@ -20,6 +20,16 @@ from .core.db import Database
 from .core.models import Package
 
 _VERSION_RE = re.compile(r"\d+\.\d+\.\d+")
+#: Go 并存包文件名识别（与 console/updates.parse_filename 同口径）：独立 kind，
+#: 避免 Action 构建的 Go 包被误登记成 Python 受控端包。
+_GO_AGENT_NAME_RE = re.compile(r"(?:^|[-_.])agent[-_.]?go(?:[-_.]|$)", re.IGNORECASE)
+
+
+def _package_kind(filename: str) -> str:
+    lowered = Path(filename).name.lower()
+    if "goagent" in lowered or _GO_AGENT_NAME_RE.search(lowered):
+        return "goagent"
+    return "agent"
 
 
 def _serve(args: argparse.Namespace) -> int:
@@ -75,9 +85,9 @@ def _package_list(_args: argparse.Namespace) -> int:
                 if not rows:
                     print("没有已上传的受控端安装包。")
                     return 0
-                print(f"{'版本':<10}{'大小':>10}  sha256")
+                print(f"{'类型':<8}{'版本':<10}{'大小':>10}  sha256")
                 for row in rows:
-                    print(f"{row.version:<10}{row.size_bytes:>10}  {(row.sha256 or '')[:16]}…")
+                    print(f"{row.kind:<8}{row.version:<10}{row.size_bytes:>10}  {(row.sha256 or '')[:16]}…")
         finally:
             await database.close()
         return 0
@@ -101,8 +111,9 @@ def _package_add(args: argparse.Namespace) -> int:
     except ValueError as exc:
         print(str(exc), file=sys.stderr)
         return 1
+    kind = _package_kind(path.name)
     settings = get_settings()
-    target = settings.packages_dir / f"observatory-agent-{version}.zip"
+    target = settings.packages_dir / f"observatory-{kind}-{version}.zip"
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_bytes(data)
 
@@ -113,11 +124,11 @@ def _package_add(args: argparse.Namespace) -> int:
             async with database.sessionmaker() as session:
                 existing = (
                     await session.execute(
-                        sqlalchemy.select(Package).where(Package.kind == "agent", Package.version == version)
+                        sqlalchemy.select(Package).where(Package.kind == kind, Package.version == version)
                     )
                 ).scalars().first()
                 if existing is None:
-                    existing = Package(kind="agent", version=version, filename=target.name)
+                    existing = Package(kind=kind, version=version, filename=target.name)
                     session.add(existing)
                 existing.filename = target.name
                 existing.size_bytes = len(data)
@@ -125,7 +136,7 @@ def _package_add(args: argparse.Namespace) -> int:
                 existing.notes = args.notes[:255]
                 existing.created_at_ms = now_ms()
                 await session.commit()
-                print(f"已登记 {version}: {target.name} ({len(data)} bytes)")
+                print(f"已登记 {kind} {version}: {target.name} ({len(data)} bytes)")
         finally:
             await database.close()
         return 0

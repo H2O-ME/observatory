@@ -286,16 +286,18 @@ jobs:
 
   deploy-hk:
     name: 香港服务器拉取上线
-    needs: [changes, gate, build-server, build-agent]
+    needs: [changes, gate, build-server, build-agent, build-agent-go]
     if: >-
       always() &&
       needs.changes.result == 'success' &&
       needs.gate.result == 'success' &&
       needs.build-server.result == 'success' &&
-      (needs.build-agent.result == 'success' || needs.build-agent.result == 'skipped')
+      (needs.build-agent.result == 'success' || needs.build-agent.result == 'skipped') &&
+      (needs.build-agent-go.result == 'success' || needs.build-agent-go.result == 'skipped' || needs.build-agent-go.result == 'failure')
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
+      - uses: actions/checkout@v4
       - name: 写入部署密钥
         env:
           OBS_DEPLOY_KEY: ${{ secrets.OBS_DEPLOY_KEY }}
@@ -321,6 +323,39 @@ jobs:
               exit 0
             fi
             echo "部署脚本失败（第 $attempt/3 次）" >&2
+            sleep 10
+          done
+          exit 1
+      - name: 自动登记 Action 构建的最新 Go 受控端包
+        env:
+          GH_TOKEN: ${{ github.token }}
+          OBS_DEPLOY_HOST: ${{ secrets.OBS_DEPLOY_HOST }}
+          OBS_DEPLOY_PORT: ${{ secrets.OBS_DEPLOY_PORT }}
+          OBS_DEPLOY_USER: ${{ secrets.OBS_DEPLOY_USER }}
+        run: |
+          set -euo pipefail
+          version="$(<VERSION)"
+          name="observatory-goagent-$version.zip"
+          mkdir -p go-release
+          if ! gh release download latest-go-agent --repo "$GITHUB_REPOSITORY" \
+            --pattern "$name" --pattern SHA256SUMS --dir go-release 2>/dev/null; then
+            echo "latest-go-agent 尚无 $version 的 Go 包，跳过登记"
+            exit 0
+          fi
+          (cd go-release && sha256sum -c SHA256SUMS)
+          scp_base=(-i "$HOME/obs_deploy_key" -P "$OBS_DEPLOY_PORT" \
+            -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=15)
+          ssh_base=(-i "$HOME/obs_deploy_key" -p "$OBS_DEPLOY_PORT" \
+            -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new \
+            -o ConnectTimeout=15 -o ServerAliveInterval=15)
+          for attempt in 1 2 3; do
+            if scp "${scp_base[@]}" "go-release/$name" \
+              "$OBS_DEPLOY_USER@$OBS_DEPLOY_HOST:/opt/observatory/agent/dist/$name" \
+              && ssh "${ssh_base[@]}" "$OBS_DEPLOY_USER@$OBS_DEPLOY_HOST" \
+                "set -e; docker cp /opt/observatory/agent/dist/$name observatory-api:/data/tmp/$name; docker exec observatory-api rm -f /data/packages/$name >/dev/null 2>&1 || true; docker exec -w /srv observatory-api python -m observatory.cli package-add /data/tmp/$name; docker exec observatory-api rm -f /data/tmp/$name"; then
+              exit 0
+            fi
+            echo "Go 包登记失败（第 $attempt/3 次）" >&2
             sleep 10
           done
           exit 1
