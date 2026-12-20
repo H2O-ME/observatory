@@ -84,8 +84,9 @@ def test_v10_to_v11_creates_file_transfers(tmp_dir: Path) -> None:
 
     report = asyncio.run(run())
     assert report.from_version == 10
-    assert report.to_version == SCHEMA_VERSION == 11
-    assert report.applied == (11,)
+    assert report.to_version == SCHEMA_VERSION
+    # v10 老库迁移到当前最新版：11 以及之后追加的迁移全部应用（当前为 v12）。
+    assert report.applied == tuple(range(11, SCHEMA_VERSION + 1))
     assert report.backup_path is not None and report.backup_path.exists(), "跨版本迁移必须先备份"
 
     connection = sqlite3.connect(database_path)
@@ -93,7 +94,7 @@ def test_v10_to_v11_creates_file_transfers(tmp_dir: Path) -> None:
         assert _columns(connection, "file_transfers") == _EXPECTED_COLUMNS
         assert "ix_file_transfers_status_expires" in _indexes(connection, "file_transfers")
         assert "ix_file_transfers_device_uid" in _indexes(connection, "file_transfers")
-        assert connection.execute("SELECT MAX(version) FROM schema_version").fetchone()[0] == 11
+        assert connection.execute("SELECT MAX(version) FROM schema_version").fetchone()[0] == SCHEMA_VERSION
         # 老数据（设备表）不能被迁移影响
         assert connection.execute("SELECT COUNT(*) FROM devices").fetchone()[0] == 1
     finally:
