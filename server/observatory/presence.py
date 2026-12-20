@@ -42,6 +42,16 @@ _CAPTURE_BLOCKING_STATES = frozenset({"blocked", "no_session"})
 #: 触控板（仅输入、不传画面）从 0.3.29 起受控端才支持；旧版会忽略 video
 #: 标志继续采屏上行，因此不能向他们开放这个模式。
 CONTROL_INPUT_ONLY_SINCE = "0.3.29"
+#: Go 伴生受控端从 0.3.31 起实现 files（12 种操作 + 分片读写）；旧 Go 版
+#: 未实现 files，能力位必须如实为 false（否则服务端会把文件操作路由给旧版）。
+GO_FILES_SINCE = "0.3.31"
+
+
+def _version_at_least(agent_version: str | None, floor: str) -> bool:
+    try:
+        return parse_version(agent_version or "0.0.0") >= parse_version(floor)
+    except ValueError:
+        return False
 
 
 def is_go_agent(device_or_impl: Any) -> bool:
@@ -239,12 +249,13 @@ def _capabilities(
     """The single capability derivation (A13). Nothing else may compute this."""
 
     if is_go_agent(device.agent_impl):
-        # Go 阶段 1：链路/心跳 + exec/sysinfo 可用；截图/实时控制/文件/时间线/
-        # 自动更新/远程卸载都未实现，能力位必须如实为 false（控制台据此隐藏入口）。
+        # Go 端能力按版本逐个补齐：0.3.31 files；截图/实时控制/时间线/自动更新/
+        # 远程卸载尚未实现，能力位必须如实为 false（控制台据此隐藏入口）。
+        active = state == STATE_ONLINE
         return {
             "control": False,
             "control_input": False,
-            "files": False,
+            "files": active and _version_at_least(device.agent_version, GO_FILES_SINCE),
             "screenshot": False,
             "timeline": False,
             "update": False,

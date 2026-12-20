@@ -23,7 +23,7 @@ import (
 )
 
 // FALLBACK_VERSION 与 Python version.py 保持一致；正常取 exe 旁的 VERSION 文件。
-const FALLBACK_VERSION = "0.3.30"
+const FALLBACK_VERSION = "0.3.31"
 
 var versionRE = regexp.MustCompile(`^\d+\.\d+\.\d+$`)
 
@@ -71,6 +71,8 @@ type App struct {
 	mu sync.Mutex
 	// execEnabled 服务端下发的 exec_enabled 门控（原子读取，命令 worker 并发安全）。
 	execEnabled atomic.Bool
+	// fileWriteEnabled 服务端下发的 file_write_enabled 门控（files 写操作）。
+	fileWriteEnabled atomic.Bool
 }
 
 // Build 读取配置、初始化日志与链路。未注册（无 token）也会构建成功：
@@ -105,6 +107,7 @@ func Build(console bool) (*App, error) {
 		client:  client,
 	}
 	a.execEnabled.Store(cfg.ExecEnabled())
+	a.fileWriteEnabled.Store(cfg.BoolSetting("file_write_enabled", true))
 
 	auth := link.NewAuthCoordinator(a.reEnroll)
 	// 心跳/轮询间隔来自 config.settings（服务端可远程调整）。
@@ -127,6 +130,7 @@ func Build(console bool) (*App, error) {
 
 	a.disp = command.NewDispatcher(1024)
 	command.RegisterExec(a.disp, func() bool { return a.execEnabled.Load() })
+	command.RegisterFiles(a.disp, func() bool { return a.fileWriteEnabled.Load() })
 	command.RegisterSysinfo(a.disp, version)
 	a.worker = command.NewWorker(store, a.disp, lk.Wake, version)
 	return a, nil
@@ -207,6 +211,7 @@ func (a *App) applyServerConfigLocked(raw map[string]any) bool {
 	}
 	if changed {
 		a.execEnabled.Store(a.Config.ExecEnabled())
+		a.fileWriteEnabled.Store(a.Config.BoolSetting("file_write_enabled", true))
 	}
 	return changed
 }

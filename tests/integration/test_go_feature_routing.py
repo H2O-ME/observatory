@@ -48,14 +48,14 @@ def _admin(client) -> dict[str, str]:
     return {"Authorization": f"Bearer {response.json()['data']['token']}"}
 
 
-def _enroll(client, uid: str, *, extra: dict | None = None) -> str:
+def _enroll(client, uid: str, *, extra: dict | None = None, version: str = "0.3.30") -> str:
     payload: dict = {
         "uid": uid,
         "hostname": "route-host",
         "os_name": "Windows",
         "os_version": "11",
         "arch": "AMD64",
-        "agent_version": "0.3.30",
+        "agent_version": version,
     }
     payload.update(extra or {})
     response = client.post("/api/v1/agent/enroll", json=payload)
@@ -182,3 +182,39 @@ def test_go_offline_and_capability_gate_fall_back_to_python(client) -> None:
     assert _link_probe(client, go_token).status_code == 200
     go_cmd = _exec(client, host, "echo go")
     assert _exactly_one_device(client, go_cmd["id"]) == go
+
+
+def test_files_capability_and_routing_require_go_0_3_31(client) -> None:
+    """Go ≥0.3.31 才声明 files 能力并可接管；旧版 Go 即使勾选也不路由。"""
+
+    host = "OBS-ROUTE-FILES31"
+    go = host + "-G"
+    host_token = _enroll(client, host, version="0.3.31")
+    go_token = _enroll(client, go, extra={"agent_impl": "go", "host_uid": host}, version="0.3.31")
+    assert _link_probe(client, host_token).status_code == 200
+    assert _link_probe(client, go_token).status_code == 200
+
+    detail = client.get(f"/api/v1/devices/{go}", headers=_admin(client))
+    assert detail.status_code == 200, detail.text
+    capabilities = detail.json()["data"]["device"]["presence"]["capabilities"]
+    assert capabilities["files"] is True, "Go 0.3.31 应声明 files 能力"
+
+    _patch_settings(client, host, {"go_features": "files"})
+    resp = client.post(
+        f"/api/v1/devices/{host}/commands",
+        json={"type": "files", "payload": {"op": "list", "path": "C:\\"}},
+        headers=_admin(client),
+    )
+    assert resp.status_code == 200, resp.text
+    assert _exactly_one_device(client, resp.json()["data"]["id"]) == go
+
+    # 旧版 Go（0.3.29）即使勾选 exec 也不得路由（不消费服务端配置会直接 UNSUPPORTED）。
+    old_host = "OBS-ROUTE-OLD29"
+    old_go = old_host + "-G"
+    old_host_token = _enroll(client, old_host, version="0.3.29")
+    old_go_token = _enroll(client, old_go, extra={"agent_impl": "go", "host_uid": old_host}, version="0.3.29")
+    assert _link_probe(client, old_host_token).status_code == 200
+    assert _link_probe(client, old_go_token).status_code == 200
+    _patch_settings(client, old_host, {"go_features": "exec"})
+    old_cmd = _exec(client, old_host, "echo old")
+    assert _exactly_one_device(client, old_cmd["id"]) == old_host

@@ -6,11 +6,11 @@ Usage::
     python tools/set_version.py --bump    # increment the patch component
     python tools/set_version.py --check   # fail if any copy drifted
 
-The repository root ``VERSION`` file wins. The two ``FALLBACK_VERSION`` constants
-(server + agent) are rewritten to match so an offline build still reports the
-right number, the WebUI package.json version is kept in step, and the
-version statements in ``README.md`` / ``docs/*.md`` / README artwork are checked
-and synced (A19).
+The repository root ``VERSION`` file wins. The three ``FALLBACK_VERSION``
+constants (server + agent + Go agent) are rewritten to match so an offline build
+still reports the right number, the WebUI package.json version is kept in step,
+and the version statements in ``README.md`` / ``docs/*.md`` / README artwork are
+checked and synced (A19).
 """
 
 from __future__ import annotations
@@ -29,6 +29,11 @@ TARGETS = [
     ROOT / "agent" / "observatory_agent" / "version.py",
 ]
 PATTERN = re.compile(r'^FALLBACK_VERSION\s*=\s*"[^"]*"$', re.MULTILINE)
+#: Go 受控端的版本常量是 ``const FALLBACK_VERSION = "..."`` 形态。
+GO_TARGETS = [
+    ROOT / "agent-go" / "internal" / "app" / "app.go",
+]
+GO_PATTERN = re.compile(r'^const FALLBACK_VERSION\s*=\s*"[^"]*"$', re.MULTILINE)
 
 PACKAGE_JSONS = [
     ROOT / "webui" / "package.json",
@@ -151,6 +156,18 @@ def sync(version: str) -> list[str]:
             target.write_text(updated, encoding="utf-8", newline="\n")
             changed.append(str(target.relative_to(ROOT)))
 
+    for target in GO_TARGETS:
+        if not target.exists():
+            continue
+        original = target.read_text(encoding="utf-8")
+        replacement = f'const FALLBACK_VERSION = "{version}"'
+        updated, count = GO_PATTERN.subn(replacement, original)
+        if count != 1:
+            raise SystemExit(f"{target}: expected exactly one const FALLBACK_VERSION assignment, found {count}")
+        if updated != original:
+            target.write_text(updated, encoding="utf-8", newline="\n")
+            changed.append(str(target.relative_to(ROOT)))
+
     for pkg_path in PACKAGE_JSONS:
         if not pkg_path.exists():
             continue
@@ -176,6 +193,15 @@ def check() -> int:
             problems.append(f"{target.relative_to(ROOT)}: missing FALLBACK_VERSION")
         elif match.group(1) != version:
             problems.append(f"{target.relative_to(ROOT)}: {match.group(1)} != {version}")
+    for target in GO_TARGETS:
+        if not target.exists():
+            continue
+        text = target.read_text(encoding="utf-8")
+        match = re.search(r'^const FALLBACK_VERSION\s*=\s*"([^"]*)"$', text, re.MULTILINE)
+        if not match:
+            problems.append(f"{target.relative_to(ROOT)}: missing const FALLBACK_VERSION")
+        elif match.group(1) != version:
+            problems.append(f"{target.relative_to(ROOT)}: {match.group(1)} != {version}")
     for pkg_path in PACKAGE_JSONS:
         if not pkg_path.exists():
             continue
@@ -189,7 +215,7 @@ def check() -> int:
         print(f"\n{len(problems)} place(s) out of sync with VERSION={version}.")
         return 1
     print(f"VERSION={version} consistent everywhere.")
-    print("checked: VERSION, FALLBACK_VERSION x2, webui/package.json, README.md, docs/*.md, README artwork")
+    print("checked: VERSION, FALLBACK_VERSION x3, webui/package.json, README.md, docs/*.md, README artwork")
     return 0
 
 

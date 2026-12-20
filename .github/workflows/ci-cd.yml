@@ -178,6 +178,9 @@ jobs:
         with:
           go-version-file: agent-go/go.mod
           cache-dependency-path: agent-go/go.sum
+      - name: Go 受控端单测
+        working-directory: agent-go
+        run: go test ./...
       - name: 构建 Go 受控端 exe（windows_only 集成测试需要）
         shell: bash
         run: |

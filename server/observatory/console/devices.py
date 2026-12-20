@@ -16,6 +16,7 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from .. import presence
+from ..core.config import parse_version
 from ..core.settings_spec import PER_DEVICE_KEYS, SettingsError, go_features, normalize
 from ..core.db import get_session
 from ..core.errors import AppError, ErrorCode
@@ -243,7 +244,24 @@ async def _go_companion_device(
     return row, effective, snapshot
 
 
-def _go_supports(feature: str, effective: dict[str, Any], snapshot: dict[str, Any]) -> bool:
+#: Go 端各功能的最低受控端版本：低于底线即使能力位/配置看似可用也不路由
+#: （exec 0.3.30 才消费服务端 exec_enabled；files 0.3.31 才实现）。
+_GO_FEATURE_MIN_VERSION = {"exec": "0.3.30", "files": "0.3.31"}
+
+
+def _go_version_at_least(agent_version: str, floor: str) -> bool:
+    try:
+        return parse_version(agent_version or "0.0.0") >= parse_version(floor)
+    except ValueError:
+        return False
+
+
+def _go_supports(
+    feature: str, effective: dict[str, Any], snapshot: dict[str, Any], agent_version: str
+) -> bool:
+    floor = _GO_FEATURE_MIN_VERSION.get(feature)
+    if floor and not _go_version_at_least(agent_version, floor):
+        return False
     if str(snapshot.get("state") or "") != "online":
         return False
     if feature == "exec":
@@ -271,7 +289,7 @@ async def resolve_feature_target(
     if found is None:
         return device, snapshot
     companion, comp_effective, comp_snapshot = found
-    if not _go_supports(feature, comp_effective, comp_snapshot):
+    if not _go_supports(feature, comp_effective, comp_snapshot, str(companion.agent_version or "")):
         return device, snapshot
     return companion, comp_snapshot
 
