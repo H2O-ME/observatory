@@ -330,6 +330,11 @@ def test_go_package_kind_is_manual_only(client) -> None:
     assert digest in script.text
     assert "ObservatoryAgentGo" in script.text
     assert "ObservatoryGo" in script.text
+    # 自升级安全：stage1 通过 WMI 独立进程拉起 stage2 后立即返回，避免 Go
+    # 执行 install.ps1 时停掉自己导致 pending 命令重放死循环（不依赖 Python）。
+    assert "param(" in script.text and "[switch]$Stage2" in script.text
+    assert "Win32_Process" in script.text
+    assert "-Stage2" in script.text
     # 部署命令走 irm|iex，响应不能带 BOM（否则 PowerShell 首行报 `?#` 命令不存在）；
     # ?download=1 保存为 .ps1 文件时才需要 BOM 让 5.1 按 UTF-8 解码。
     assert not script.text.startswith("\ufeff")

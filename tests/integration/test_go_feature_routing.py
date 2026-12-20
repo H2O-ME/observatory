@@ -155,6 +155,28 @@ def test_exec_switch_to_go_and_rescue_back_to_python(client) -> None:
     assert _exactly_one_device(client, rescue_cmd["id"]) == host
 
 
+def test_go_install_exec_is_executed_by_go_without_python_host(client) -> None:
+    """exec 已切给 Go 时，Go 安装脚本同样由 Go 执行（未来全面 Go 不依赖 Python 行）。
+
+    安全性由 install.ps1 的两段式自升级保证：stage1 返回回执，stage2 由 WMI
+    独立进程在回执落盘后再停服替换，不会触发 pending 命令重放死循环。
+    """
+
+    host = "OBS-ROUTE-INSTALL-GO"
+    go = host + "-G"
+    host_token = _enroll(client, host)
+    go_token = _enroll(client, go, extra={"agent_impl": "go", "host_uid": host})
+    assert _link_probe(client, host_token).status_code == 200
+    assert _link_probe(client, go_token).status_code == 200
+    _patch_settings(client, host, {"go_features": "exec"})
+    install = _exec(
+        client,
+        host,
+        'powershell -NoProfile -ExecutionPolicy Bypass -Command "irm https://console.example/api/v1/public/go-agent/install.ps1 | iex"',
+    )
+    assert _exactly_one_device(client, install["id"]) == go
+
+
 def test_go_offline_and_capability_gate_fall_back_to_python(client) -> None:
     host = "OBS-ROUTE-FALLBACK"
     go = host + "-G"

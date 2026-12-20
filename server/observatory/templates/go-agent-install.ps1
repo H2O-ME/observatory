@@ -8,6 +8,18 @@
 #   - 设备标识 OBS-<MachineGuid12>-G（host_uid = OBS-<MachineGuid12>）
 # 不触碰现有 Python 受控端（服务 ObservatoryAgent / 目录 Observatory），也不改安装程序。
 # 本脚本绝不自动下发：只对操作者选中的设备逐台执行（手动灰度）。
+#
+# 自升级安全（0.3.36+）：脚本分两段执行。stage1 只把渲染后的脚本副本放到
+# 临时目录，用 WMI Win32_Process.Create 在独立进程里拉起 stage2 后立即退出；
+# stage2 等 2 秒再停服/替换/注册服务。这样无论 exec 由 Python 还是 Go 执行，
+# 执行者的命令回执都会先落盘发出，不会出现「Go 停自己 → pending 命令重放 →
+# 新服务启动又被同一条命令打死」的循环，也不依赖 Python 版存在。
+
+[CmdletBinding()]
+param(
+    # 内部参数：由 stage1 通过 WMI 独立进程拉起，真正执行停服/替换/注册。
+    [switch]$Stage2
+)
 
 $ErrorActionPreference = 'Stop'
 $GoVersion   = '@@VERSION@@'
@@ -18,6 +30,7 @@ $InstallDir  = Join-Path $env:ProgramFiles 'ObservatoryGo'
 $DataDir     = Join-Path $env:ProgramData 'ObservatoryGo'
 $ServiceName = 'ObservatoryAgentGo'
 $ExeName     = 'observatory-agent.exe'
+$StageLog    = Join-Path $DataDir 'logs\install.log'
 $PyConfigs   = @(
     (Join-Path $env:ProgramData 'Observatory\config.json'),
     (Join-Path $env:ProgramFiles 'Observatory\observatory-config.json')
@@ -25,6 +38,15 @@ $PyConfigs   = @(
 
 function Write-Step([string]$message) {
     Write-Host "[go-agent] $message"
+    if ($Stage2) {
+        try {
+            $logDir = Split-Path -Parent $StageLog
+            if (-not (Test-Path -LiteralPath $logDir)) {
+                New-Item -ItemType Directory -Path $logDir -Force | Out-Null
+            }
+            Add-Content -LiteralPath $StageLog -Value ("{0} {1}" -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $message) -Encoding UTF8 -ErrorAction SilentlyContinue
+        } catch { }
+    }
 }
 
 # console exec 默认以 SYSTEM 运行；非提权（人工误跑）时明确失败，不弹 UAC。
@@ -34,6 +56,44 @@ if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administra
     Write-Host '[go-agent] 需要管理员或 SYSTEM 身份执行（请通过控制台 exec 命令通道下发）'
     exit 1
 }
+
+# 0) stage1 → 独立后台 stage2。WMI 创建的进程不在调用方的 Job Object 里
+#    （Go exec / PowerShell 退出不会连带杀掉它），且本进程立即返回让命令回执
+#    先完成；stage2 等待 2 秒后才开始停服与替换。
+if (-not $Stage2) {
+    $stageFile = Join-Path $env:TEMP ("observatory-go-install-" + [guid]::NewGuid().ToString('N').Substring(0, 8) + ".ps1")
+    $fetched = $false
+    foreach ($base in $BaseUrls) {
+        $scriptUrl = $base.TrimEnd('/') + '/api/v1/public/go-agent/install.ps1?download=1'
+        try {
+            Invoke-WebRequest -UseBasicParsing -TimeoutSec 60 -Uri $scriptUrl -OutFile $stageFile
+            if ((Get-Item -LiteralPath $stageFile).Length -gt 1000) {
+                $fetched = $true
+                break
+            }
+        } catch { }
+    }
+    if (-not $fetched) {
+        Write-Host '[go-agent] 所有线路都无法获取后台安装脚本'
+        exit 1
+    }
+    $stageCmd = 'powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "{0}" -Stage2' -f $stageFile
+    try {
+        $created = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{ CommandLine = $stageCmd } -ErrorAction Stop
+        if ($created.ReturnValue -ne 0) {
+            throw ("Win32_Process.Create 返回 " + $created.ReturnValue)
+        }
+        Write-Host ("[go-agent] 已启动后台安装进程 pid={0}；服务将在数秒后重启为版本 {1}" -f $created.ProcessId, $GoVersion)
+        exit 0
+    } catch {
+        Write-Host ("[go-agent] 启动后台安装进程失败：" + $_.Exception.Message)
+        exit 1
+    }
+}
+
+# stage2：给执行者留出把本次命令回执落盘并发出的时间，再停服替换。
+Start-Sleep -Milliseconds 2000
+Write-Step "后台安装开始（版本 $GoVersion）"
 
 # 1) 下载 Go 包并按嵌入的 sha256 校验（主备线路依次尝试）。
 $tmpZip = Join-Path $env:TEMP "observatory-goagent-$GoVersion.zip"
