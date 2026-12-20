@@ -68,7 +68,7 @@ from ..core.log import log_event
 from ..core.models import Device, DeviceTokenHistory
 from . import audit
 from .deps import client_ip, store
-from .dto import device_safe_config
+from .go_runtime import runtime_agent_config
 
 log = logging.getLogger(__name__)
 
@@ -229,7 +229,7 @@ async def _response(request: Request, session: AsyncSession, device: Device, tok
     return {
         "device_uid": device.uid,
         "token": token,
-        "config": device_safe_config(effective),
+        "config": await runtime_agent_config(session, device, effective),
         "base_urls": list(settings.base_urls),
         "server_version": resolve_version(),
         "server_time_ms": now_ms(),

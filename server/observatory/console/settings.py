@@ -23,6 +23,7 @@ from . import audit
 from .deps import client_ip, get_links, get_settings, require_admin, store
 from .dto import device_safe_config, stamp
 from .envelope import ConsoleRoute
+from .go_runtime import runtime_agent_config
 
 log = logging.getLogger(__name__)
 
@@ -60,7 +61,7 @@ async def push_config(
         if agent_session is None:
             continue
         effective = await settings_values.effective(session, row.settings or {})
-        safe = device_safe_config(effective)
+        safe = await runtime_agent_config(session, row, effective)
         try:
             await agent_session.send(
                 "config",

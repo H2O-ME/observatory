@@ -101,7 +101,7 @@ async def link_http(
             settings=settings,
             carrier="http",
             protocol=batch.protocol,
-            agent_config=await build_agent_config(request.app, identity.settings),
+            agent_config=await build_agent_config(request.app, identity),
             device_reporter=make_agent_report_reporter(request.app),
             update_offer_provider=getattr(request.app.state, "update_offer_provider", None),
             event_sink=getattr(request.app.state, "agent_event_sink", None),
@@ -123,7 +123,7 @@ async def link_http(
     elif stale:
         # The agent was offline longer than the poll window: refresh the safe
         # config and drain commands journaled while nobody was listening.
-        session.agent_config = await build_agent_config(request.app, identity.settings)
+        session.agent_config = await build_agent_config(request.app, identity)
         replayed = await session.replay_pending()
         log_event(
             log,

@@ -242,5 +242,10 @@ func (l *Link) sendHello() error {
 	if l.opts.HostUID != "" {
 		body["host_uid"] = l.opts.HostUID
 	}
+	if l.opts.HeartbeatPayload != nil {
+		for key, value := range l.opts.HeartbeatPayload() {
+			body[key] = value
+		}
+	}
 	return l.Send("hello", body)
 }

@@ -239,10 +239,13 @@ def test_a04_secrets_never_reach_agent_or_devices_api(tmp_dir: Path) -> None:
         assert effective.status_code == 200
         assert "archive_token" not in json.dumps(effective.json(), ensure_ascii=False)
 
-    # 2) 静态：所有出站 config 路径都走同一个投影函数
+    # 2) 静态：所有出站 config 路径都走同一个投影函数（0.3.32 起受控端
+    # 出站配置可经 runtime_agent_config，它内部唯一调用 device_safe_config）。
     server = REPO_ROOT / "server/observatory"
     for relative in ("console/settings.py", "console/devices.py", "console/enroll.py"):
-        assert "device_safe_config" in (server / relative).read_text(encoding="utf-8"), relative
+        text = (server / relative).read_text(encoding="utf-8")
+        assert "device_safe_config" in text or "runtime_agent_config" in text, relative
+    assert "device_safe_config" in (server / "console/go_runtime.py").read_text(encoding="utf-8")
 
 
 def test_a05_revoke_stops_ctrl_in_and_ttl_closes(tmp_dir: Path) -> None:

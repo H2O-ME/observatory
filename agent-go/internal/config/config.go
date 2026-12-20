@@ -37,16 +37,24 @@ var DefaultBaseUrls = []string{"https://control.tianhw.top", "https://observator
 // secretKeySubstrings 服务端推送设置里的敏感键不持久化（Python SECRET_KEYS 语义）。
 var secretKeySubstrings = []string{"archive_token", "secret_key", "password", "github_token", "api_token"}
 
-// DefaultSettings 阶段 1 用到的键（服务端 agent_view 推送会覆盖）。
+// DefaultSettings 受控端用到的键（服务端 agent_view 推送会覆盖）。
+// capture_enabled 本地默认 false：Go 与 Python 同机并存时，只有服务端按
+// go_features 归属明确下发 true 才启动周期采集，避免开机到 welcome 之间抢采。
 func DefaultSettings() map[string]any {
 	return map[string]any{
-		"heartbeat_interval_s": 20,
-		"poll_interval_s":      5,
-		"transport_reprobe_s":  120,
-		"exec_enabled":         false,
-		"auto_update":          true,
-		"file_write_enabled":   true,
-		"file_upload_max_mb":   512,
+		"heartbeat_interval_s":     20,
+		"poll_interval_s":          5,
+		"transport_reprobe_s":      120,
+		"exec_enabled":             false,
+		"auto_update":              true,
+		"file_write_enabled":       true,
+		"file_upload_max_mb":       512,
+		"capture_enabled":          false,
+		"capture_interval_s":       30,
+		"capture_on_change_only":   false,
+		"capture_change_threshold": 8,
+		"jpeg_quality":             80,
+		"max_width":                1600,
 	}
 }
 

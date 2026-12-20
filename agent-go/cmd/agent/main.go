@@ -24,6 +24,7 @@ import (
 	"golang.org/x/sys/windows/svc"
 
 	"github.com/H2O-ME/observatory/agent-go/internal/app"
+	"github.com/H2O-ME/observatory/agent-go/internal/capture"
 	"github.com/H2O-ME/observatory/agent-go/internal/config"
 	"github.com/H2O-ME/observatory/agent-go/internal/service"
 )
@@ -38,11 +39,21 @@ func main() {
 	stop := flag.Bool("stop", false, "停止服务")
 	status := flag.Bool("status", false, "查看服务状态")
 	doctor := flag.Bool("doctor", false, "打印诊断信息")
+	captureOnce := flag.Bool("capture-once", false, "（内部）抓一帧 JPEG 写到 stdout，由服务跨会话拉起")
+	captureQuality := flag.Int("capture-quality", 80, "（内部）截图 JPEG 质量")
+	captureMaxWidth := flag.Int("capture-max-width", 1600, "（内部）截图最长边像素")
 	baseURLs := urlFlag("base-url", "服务器地址（可多次）")
 	enrollCode := flag.String("enroll-code", "", "部署准入密钥（可选；对应服务端 OBS_ENROLL_KEY）")
 	exePath := flag.String("exe", "", "注册服务时使用的可执行文件路径")
 	flag.Parse()
 
+	if *captureOnce {
+		if err := capture.RunOnce(*captureQuality, *captureMaxWidth, os.Stdout); err != nil {
+			fmt.Fprintf(os.Stderr, "采屏失败：%v\n", err)
+			os.Exit(1)
+		}
+		return
+	}
 	if *version {
 		fmt.Println(app.ResolveVersion())
 		return

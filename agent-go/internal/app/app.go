@@ -15,15 +15,17 @@ import (
 	"sync"
 	"sync/atomic"
 
+	"github.com/H2O-ME/observatory/agent-go/internal/capture"
 	"github.com/H2O-ME/observatory/agent-go/internal/command"
 	"github.com/H2O-ME/observatory/agent-go/internal/config"
+	"github.com/H2O-ME/observatory/agent-go/internal/frameq"
 	"github.com/H2O-ME/observatory/agent-go/internal/link"
 	"github.com/H2O-ME/observatory/agent-go/internal/logging"
 	"github.com/H2O-ME/observatory/agent-go/internal/state"
 )
 
 // FALLBACK_VERSION 与 Python version.py 保持一致；正常取 exe 旁的 VERSION 文件。
-const FALLBACK_VERSION = "0.3.31"
+const FALLBACK_VERSION = "0.3.32"
 
 var versionRE = regexp.MustCompile(`^\d+\.\d+\.\d+$`)
 
@@ -66,6 +68,11 @@ type App struct {
 	disp   *command.Dispatcher
 	worker *command.Worker
 	client *link.Client
+	auth   *link.AuthCoordinator
+
+	captureEngine *capture.Engine
+	frames        *frameq.Queue
+	captureWake   chan struct{}
 
 	// mu 串行化配置读写/落盘（重注册与 welcome/config 推送可能并发）。
 	mu sync.Mutex
@@ -99,31 +106,52 @@ func Build(console bool) (*App, error) {
 	clock := &link.Clock{}
 
 	a := &App{
-		Logger:  logger,
-		Config:  cfg,
-		Paths:   paths,
-		Version: version,
-		BootID:  bootID,
-		client:  client,
+		Logger:      logger,
+		Config:      cfg,
+		Paths:       paths,
+		Version:     version,
+		BootID:      bootID,
+		client:      client,
+		captureWake: make(chan struct{}, 1),
 	}
 	a.execEnabled.Store(cfg.ExecEnabled())
 	a.fileWriteEnabled.Store(cfg.BoolSetting("file_write_enabled", true))
 
+	// 采屏 helper：console 模式在当前会话直接起子进程；服务模式跨会话拉进
+	// 交互式桌面（SYSTEM/Session 0 看不到用户桌面）。
+	exePath, _ := os.Executable()
+	grabber := &capture.ProcessGrabber{ExePath: exePath, Local: console}
+	a.captureEngine = capture.NewEngine(grabber.Grab, capture.SettingsFromMap(cfg.Settings), nil)
+	if frames, qerr := frameq.New(filepath.Join(paths.DataDir, "frames-pending"), frameq.DefaultMaxEntries); qerr != nil {
+		log.Printf("帧队列目录不可用（截图/时间线上传禁用）: %v", qerr)
+	} else {
+		a.frames = frames
+		a.captureEngine.SetOnFrame(func(frame capture.Frame) {
+			if err := frames.Enqueue(frame); err != nil {
+				log.Printf("帧入队失败: %v", err)
+				return
+			}
+			frames.Wake()
+		})
+	}
+
 	auth := link.NewAuthCoordinator(a.reEnroll)
+	a.auth = auth
 	// 心跳/轮询间隔来自 config.settings（服务端可远程调整）。
 	linkOpts := link.Options{
-		Client:         client,
-		Store:          store,
-		Clock:          clock,
-		Auth:           auth,
-		DeviceUID:      cfg.DeviceUID,
-		HostUID:        cfg.HostUID,
-		AgentImpl:      config.AgentImpl,
-		AgentVersion:   version,
-		BootID:         bootID,
-		HeartbeatS:     cfg.HeartbeatIntervalS(),
-		PollIntervalS:  cfg.IntSetting("poll_interval_s", 5),
-		OnServerConfig: a.applyServerConfig,
+		Client:           client,
+		Store:            store,
+		Clock:            clock,
+		Auth:             auth,
+		DeviceUID:        cfg.DeviceUID,
+		HostUID:          cfg.HostUID,
+		AgentImpl:        config.AgentImpl,
+		AgentVersion:     version,
+		BootID:           bootID,
+		HeartbeatS:       cfg.HeartbeatIntervalS(),
+		PollIntervalS:    cfg.IntSetting("poll_interval_s", 5),
+		OnServerConfig:   a.applyServerConfig,
+		HeartbeatPayload: a.heartbeatPayload,
 	}
 	lk := link.New(linkOpts)
 	a.Link = lk
@@ -132,6 +160,7 @@ func Build(console bool) (*App, error) {
 	command.RegisterExec(a.disp, func() bool { return a.execEnabled.Load() })
 	command.RegisterFiles(a.disp, func() bool { return a.fileWriteEnabled.Load() })
 	command.RegisterSysinfo(a.disp, version)
+	command.RegisterCapture(a.disp, a.captureEngine)
 	a.worker = command.NewWorker(store, a.disp, lk.Wake, version)
 	return a, nil
 }
@@ -212,6 +241,13 @@ func (a *App) applyServerConfigLocked(raw map[string]any) bool {
 	if changed {
 		a.execEnabled.Store(a.Config.ExecEnabled())
 		a.fileWriteEnabled.Store(a.Config.BoolSetting("file_write_enabled", true))
+		if a.captureEngine != nil {
+			a.captureEngine.UpdateSettings(capture.SettingsFromMap(a.Config.Settings))
+			select {
+			case a.captureWake <- struct{}{}:
+			default:
+			}
+		}
 	}
 	return changed
 }
@@ -227,6 +263,12 @@ func (a *App) Run(ctx context.Context) error {
 		a.worker.Run(runCtx)
 	}()
 	go a.Link.HeartbeatLoop(runCtx)
+	if a.captureEngine != nil {
+		go a.captureLoop(runCtx)
+	}
+	if a.frames != nil {
+		go a.frameUploadLoop(runCtx)
+	}
 	go func() {
 		<-ctx.Done()
 		a.Link.Close()

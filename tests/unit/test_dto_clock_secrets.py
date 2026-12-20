@@ -58,7 +58,12 @@ def test_webui_code_never_uses_date_now() -> None:
 
 
 def test_outbound_config_paths_use_the_single_projection() -> None:
-    """所有把 config 发给浏览器/受控端的路径都必须走 device_safe_config。"""
+    """所有把 config 发给浏览器/受控端的路径都必须走脱敏投影。
+
+    0.3.32 起受控端配置还包含 Go/Python 采集归属派生，统一入口是
+    ``go_runtime.runtime_agent_config``；它内部仍调用唯一的
+    ``device_safe_config``，因此允许上述两个函数名之一出现在调用方。
+    """
 
     server = REPO_ROOT / "server/observatory"
     for relative in (
@@ -67,7 +72,11 @@ def test_outbound_config_paths_use_the_single_projection() -> None:
         "console/enroll.py",
     ):
         text = (server / relative).read_text(encoding="utf-8")
-        assert "device_safe_config" in text, f"{relative} 未走脱敏投影"
+        assert "device_safe_config" in text or "runtime_agent_config" in text, (
+            f"{relative} 未走脱敏投影"
+        )
+    runtime = (server / "console/go_runtime.py").read_text(encoding="utf-8")
+    assert "device_safe_config" in runtime, "go_runtime 必须复用 device_safe_config"
 
 
 def test_console_files_dto_uses_server_clock_and_device_time_names() -> None:

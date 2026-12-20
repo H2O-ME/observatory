@@ -45,6 +45,9 @@ CONTROL_INPUT_ONLY_SINCE = "0.3.29"
 #: Go 伴生受控端从 0.3.31 起实现 files（12 种操作 + 分片读写）；旧 Go 版
 #: 未实现 files，能力位必须如实为 false（否则服务端会把文件操作路由给旧版）。
 GO_FILES_SINCE = "0.3.31"
+#: Go 0.3.32 起实现 screenshot 命令与周期采屏/帧上传（timeline）；旧版 Go
+#: 不声明这两个能力，服务端路由/采集归属都不会落到旧版。
+GO_SCREENSHOT_SINCE = "0.3.32"
 
 
 def _version_at_least(agent_version: str | None, floor: str) -> bool:
@@ -249,15 +252,18 @@ def _capabilities(
     """The single capability derivation (A13). Nothing else may compute this."""
 
     if is_go_agent(device.agent_impl):
-        # Go 端能力按版本逐个补齐：0.3.31 files；截图/实时控制/时间线/自动更新/
-        # 远程卸载尚未实现，能力位必须如实为 false（控制台据此隐藏入口）。
+        # Go 端能力按版本逐个补齐：0.3.31 files；0.3.32 screenshot/timeline。
+        # 实时控制/自动更新/远程卸载尚未实现，能力位必须如实为 false。
         active = state == STATE_ONLINE
+        capture_state = str((capture or {}).get("state") or "")
+        capture_ok = capture_state not in _CAPTURE_BLOCKING_STATES
+        screenshot_ready = active and _version_at_least(device.agent_version, GO_SCREENSHOT_SINCE)
         return {
             "control": False,
             "control_input": False,
             "files": active and _version_at_least(device.agent_version, GO_FILES_SINCE),
-            "screenshot": False,
-            "timeline": False,
+            "screenshot": screenshot_ready and capture_ok,
+            "timeline": screenshot_ready,
             "update": False,
             "uninstall": False,
         }

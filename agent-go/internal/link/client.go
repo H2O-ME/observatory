@@ -8,6 +8,8 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -23,6 +25,7 @@ const (
 
 	HTTPHoldS     = 20 * time.Second // 服务端 hold 上限
 	HTTPTimeoutS  = 30 * time.Second // 客户端超时 ≥ hold+10s（规格 §5.3）
+	FrameTimeoutS = 30 * time.Second // 单帧上传超时
 	EnrollTimeS   = 30 * time.Second
 	ConnectTimeS  = 10 * time.Second
 	WSOpenTimeS   = 12 * time.Second
@@ -181,6 +184,31 @@ func (c *Client) Request(ctx context.Context, method, path string, body []byte, 
 		return &Response{Status: resp.StatusCode, Header: resp.Header, Body: raw, RTT: time.Since(started)}, nil
 	}
 	return nil, Unavailable("%s %s 全部线路不可达: %v", method, path, lastErr)
+}
+
+// UploadFrame 上传一帧 JPEG 到 POST /api/v1/agent/frames（link.py:1481-1500 语义）。
+// device_ts_ms 是设备采集时刻；frameID 作为 X-Frame-Id 幂等键。
+func (c *Client) UploadFrame(ctx context.Context, data []byte, deviceTSMS int64, kind, frameID string) error {
+	if len(data) == 0 {
+		return &Error{Kind: KindBadRequest, Msg: "帧载荷为空", MsgIDs: []string{frameID}}
+	}
+	if kind == "" {
+		kind = "screen"
+	}
+	query := url.Values{}
+	query.Set("device_ts_ms", strconv.FormatInt(deviceTSMS, 10))
+	query.Set("session_id", "0")
+	query.Set("kind", kind)
+	path := FramePath + "?" + query.Encode()
+	headers := map[string]string{
+		"Content-Type": "image/jpeg",
+		"X-Frame-Id":   frameID,
+	}
+	resp, err := c.Request(ctx, http.MethodPost, path, data, FrameTimeoutS, headers)
+	if err != nil {
+		return err
+	}
+	return RaiseForStatus(resp, []string{frameID}, "frames")
 }
 
 // RaiseForStatus HTTP 状态码 → 链路错误（规格 §5.5 映射，link.py:1733-1760）。

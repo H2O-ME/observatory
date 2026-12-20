@@ -337,12 +337,21 @@ def _load_agent_config_provider() -> Any | None:
     try:
         from .console.deps import store
         from .console.dto import device_safe_config
+        from .console.go_runtime import runtime_agent_config
+        from .core.models import Device
     except ImportError as exc:
         log.warning("console agent-config provider unavailable (%s); welcome.config uses safe defaults", exc)
         return None
 
-    async def provider(session: Any, device_settings: dict[str, Any]) -> dict[str, Any]:
-        return device_safe_config(await store().effective(session, device_settings))
+    async def provider(
+        session: Any, device_id: Any, device_settings: dict[str, Any]
+    ) -> dict[str, Any]:
+        effective = await store().effective(session, device_settings)
+        if device_id is not None:
+            device = await session.get(Device, int(device_id))
+            if device is not None:
+                return await runtime_agent_config(session, device, effective)
+        return device_safe_config(effective)
 
     return provider
 

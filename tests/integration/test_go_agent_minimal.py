@@ -277,12 +277,13 @@ def test_go_agent_enrolls_and_executes(server: RealServer, go_agent: GoAgent) ->
     device = _wait(lambda: _find_device(server, uid), timeout_s=60, what="设备注册")
     assert device is not None
     assert device.get("agent_version") == GO_VERSION
-    # 并存标记：agent_impl="go" + host_uid（主机身份）；0.3.31 起 files 已实现，
-    # 截图/控制/更新仍未实现（能力位如实为 false）。
+    # 并存标记：agent_impl="go" + host_uid（主机身份）；0.3.32 起 screenshot/
+    # timeline 已实现，控制/更新仍未实现（能力位如实为 false）。
     assert device.get("agent_impl") == "go"
     assert device.get("host_uid") == uid[:-2]
     capabilities = device["presence"]["capabilities"]
-    assert capabilities["screenshot"] is False
+    assert capabilities["screenshot"] is True
+    assert capabilities["timeline"] is True
     assert capabilities["control"] is False
     assert capabilities["files"] is True
     assert capabilities["update"] is False
@@ -300,8 +301,8 @@ def test_go_agent_enrolls_and_executes(server: RealServer, go_agent: GoAgent) ->
     assert payload.get("timed_out") is False
     assert isinstance(payload.get("duration_ms"), int)
 
-    # UNSUPPORTED：Go 阶段 1 未注册 screenshot。
-    record = _send(server, uid, "screenshot", {})
+    # UNSUPPORTED：Go 端尚未实现的命令类型（log_tail 不在 Go 处理器表里）。
+    record = _send(server, uid, "log_tail", {"lines": 10})
     result = _wait_command(server, uid, str(record["id"]))
     assert result["status"] == "error", result
     assert result.get("error_code") == "UNSUPPORTED", result
@@ -345,6 +346,33 @@ def test_go_agent_files_roundtrip(server: RealServer, go_agent: GoAgent, tmp_pat
     listed = (listing.get("result") or {}).get("data") or {}
     names = [entry.get("name") for entry in listed.get("entries") or []]
     assert target.name in names
+
+
+def test_go_agent_screenshot_roundtrip(server: RealServer, go_agent: GoAgent) -> None:
+    """0.3.32 screenshot：真 Go exe 抓屏回执 + 帧上传落库（无桌面时至少不得 UNSUPPORTED）。"""
+
+    uid = _device_uid(go_agent)
+    record = _send(server, uid, "screenshot", {})
+    result = _wait_command(server, uid, str(record["id"]))
+    assert result.get("error_code") != "UNSUPPORTED", result
+    if result["status"] != "ok":
+        # CI 会话 0 / 锁屏环境采不到桌面：只要求失败可观测（不是能力缺失）。
+        assert "截图失败" in str(result.get("error")), result
+        pytest.skip(f"当前会话无可采集桌面：{result.get('error')}")
+    payload = result.get("result") or {}
+    assert int(payload.get("width") or 0) > 0
+    assert int(payload.get("height") or 0) > 0
+    assert int(payload.get("bytes") or 0) > 0
+    assert isinstance(payload.get("frame_ts"), int)
+
+    def frame_uploaded():  # type: ignore[no-untyped-def]
+        device = _find_device(server, uid)
+        return device.get("latest_frame_id") if device else None
+
+    frame_id = _wait(frame_uploaded, timeout_s=30, what="Go 截图上帧")
+    latest = server.console("GET", f"/api/v1/devices/{uid}/frames/latest")
+    data = latest.get("data") or latest
+    assert (data.get("frame") or {}).get("id") == frame_id
 
 
 def _kick_session(server: RealServer, uid: str) -> None:

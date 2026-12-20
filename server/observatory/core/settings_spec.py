@@ -63,12 +63,14 @@ SPECS: dict[str, Spec] = {
     # 版执行（exec/files/control/screenshot/timeline/update/uninstall，逗号
     # 分隔）。留空 = 全部由现有 Python 受控端执行（默认）。服务端路由层保证
     # 同一功能任一时刻只有一个执行者，不下发两端、失败不自动重放。
+    # timeline=周期采屏/时间线帧归属 Go：服务端同时把 Python 主机行
+    # capture_enabled 派生为 false、Go 伴生行派生为 true，防止两端同时抓屏。
     "go_features": Spec(
         "str",
         "",
         per_device=True,
         agent_visible=False,
-        description="由 Go 伴生受控端接管的功能（逗号分隔；留空=全部由 Python 版执行）",
+        description="由 Go 伴生受控端接管的功能（逗号分隔；timeline=周期采屏归属 Go；留空=全部由 Python 版执行）",
     ),
     # 灰度发布（Go 受控端并存 / 新版本分批）：非空时自动更新只推给名单内设备，
     # 先在灰度设备验证再清空名单全量。服务端门控，不下发给受控端。

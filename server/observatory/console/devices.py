@@ -22,8 +22,10 @@ from ..core.db import get_session
 from ..core.errors import AppError, ErrorCode
 from ..core.models import Command, Device, Frame
 from . import audit
+from .companions import companions_of
 from .deps import client_ip, get_journal, get_links, get_settings, require_admin, store
 from .dto import budget_ms, command_out, device_out, device_state, stamp
+from .go_runtime import owns_periodic_capture
 from .envelope import ConsoleRoute
 from .settings import push_config
 from .updates import require_sha256
@@ -103,13 +105,40 @@ async def uninstall_pending_many(session: AsyncSession, device_ids: list[int]) -
     return {int(row[0]) for row in result.fetchall()}
 
 
-async def latest_frame_ids(session: AsyncSession, device_ids: list[int]) -> dict[int, int]:
+async def latest_frame_ids(session: AsyncSession, device_ids: list[int]) -> dict[int, int | None]:
+    """Latest frame per card: host cards include their Go companion's frames."""
     if not device_ids:
         return {}
-    result = await session.execute(
-        select(Frame.device_id, func.max(Frame.id)).where(Frame.device_id.in_(device_ids)).group_by(Frame.device_id)
+    rows = list((await session.execute(select(Device).where(Device.id.in_(device_ids)))).scalars().all())
+    go_rows = list(
+        (await session.execute(select(Device).where(Device.agent_impl == "go"))).scalars().all()
     )
-    return {int(row[0]): int(row[1]) for row in result.fetchall() if row[1] is not None}
+    groups: dict[int, list[int]] = {int(row.id): [int(row.id)] for row in rows}
+    for row in rows:
+        if presence.is_go_agent(row.agent_impl):
+            continue
+        host_uid = str(row.uid or "").strip().upper()
+        if not host_uid:
+            continue
+        for go in go_rows:
+            if go.uninstalled_at_ms or int(go.id) == int(row.id):
+                continue
+            if _go_host_uid(go) == host_uid:
+                groups[int(row.id)].append(int(go.id))
+    all_ids = sorted({item for ids in groups.values() for item in ids})
+    if not all_ids:
+        return {}
+    result = await session.execute(
+        select(Frame.device_id, func.max(Frame.id))
+        .where(Frame.device_id.in_(all_ids))
+        .group_by(Frame.device_id)
+    )
+    max_by = {int(row[0]): int(row[1]) for row in result.fetchall() if row[1] is not None}
+    out: dict[int, int | None] = {}
+    for row in rows:
+        candidates = [max_by[item] for item in groups[int(row.id)] if item in max_by]
+        out[int(row.id)] = max(candidates) if candidates else None
+    return out
 
 
 async def device_state_for(session: AsyncSession, device: Device) -> tuple[dict[str, Any], dict[str, Any]]:
@@ -146,7 +175,21 @@ def _go_companion_out(device: Device, snapshot: dict[str, Any]) -> dict[str, Any
         "last_seen_ms": int(snapshot.get("last_seen_ms") or 0),
         "age_ms": snapshot.get("age_ms"),
         "protocol": int(snapshot.get("protocol") or 0),
+        "capture": snapshot.get("capture"),
     }
+
+
+def _fold_owner_capture(
+    snapshot: dict[str, Any], effective: dict[str, Any], companion: dict[str, Any] | None
+) -> dict[str, Any]:
+    """When Go owns timeline capture, the host card shows the Go companion's capture health."""
+
+    if not companion or not owns_periodic_capture(effective):
+        return snapshot
+    capture = companion.get("capture")
+    if not capture:
+        return snapshot
+    return {**snapshot, "capture": capture}
 
 
 def _go_companion_rank(companion: dict[str, Any]) -> tuple[int, int]:
@@ -245,8 +288,14 @@ async def _go_companion_device(
 
 
 #: Go 端各功能的最低受控端版本：低于底线即使能力位/配置看似可用也不路由
-#: （exec 0.3.30 才消费服务端 exec_enabled；files 0.3.31 才实现）。
-_GO_FEATURE_MIN_VERSION = {"exec": "0.3.30", "files": "0.3.31"}
+#: （exec 0.3.30 才消费服务端 exec_enabled；files 0.3.31 才实现；screenshot/
+#: timeline 0.3.32 才实现）。
+_GO_FEATURE_MIN_VERSION = {
+    "exec": "0.3.30",
+    "files": "0.3.31",
+    "screenshot": "0.3.32",
+    "timeline": "0.3.32",
+}
 
 
 def _go_version_at_least(agent_version: str, floor: str) -> bool:
@@ -324,6 +373,7 @@ async def device_payload(session: AsyncSession, device: Device, *, latest_frame_
     companion = None
     if not presence.is_go_agent(device):
         companion = await _go_companion_for(session, str(device.uid or ""))
+        snapshot = _fold_owner_capture(snapshot, effective, companion)
     return device_out(
         device,
         state=snapshot,
@@ -474,6 +524,8 @@ async def list_devices(
             continue
         effective, snapshot = rendered[int(device.id)]
         picked = None if presence.is_go_agent(device) else companions.get(str(device.uid or "").strip().upper())
+        if picked is not None:
+            snapshot = _fold_owner_capture(snapshot, effective, picked)
         payloads.append(
             device_out(
                 device,
@@ -579,7 +631,13 @@ async def patch_device(
     from .events import EVENT_DEVICE_UPDATED, emit
 
     await emit(EVENT_DEVICE_UPDATED, device_uid=device.uid, data={"changes": list(changes)})
-    await push_config(session, links=get_links(request), device=device)
+    links = get_links(request)
+    await push_config(session, links=links, device=device)
+    # 主机设置变更（尤其 go_features 采集归属）必须同步推给同机 Go 伴生：
+    # 只推主机行会让 Go 继续按旧 capture_enabled 采屏，出现两版同时采集。
+    if not presence.is_go_agent(device):
+        for companion in await companions_of(session, device):
+            await push_config(session, links=links, device=companion)
 
     frame_ids = await latest_frame_ids(session, [device.id])
     out = await device_payload(session, device, latest_frame_id=frame_ids.get(device.id))

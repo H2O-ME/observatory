@@ -218,3 +218,165 @@ def test_files_capability_and_routing_require_go_0_3_31(client) -> None:
     _patch_settings(client, old_host, {"go_features": "exec"})
     old_cmd = _exec(client, old_host, "echo old")
     assert _exactly_one_device(client, old_cmd["id"]) == old_host
+
+def _device_id(client, uid: str) -> int:
+    rows = _sql(client, "SELECT id FROM devices WHERE uid = ?", (uid,))
+    assert len(rows) == 1, f"设备行缺失: {uid}"
+    return int(rows[0][0])
+
+
+def _session_config(client, uid: str) -> dict:
+    session = client.app.state.links.get(_device_id(client, uid))
+    assert session is not None, f"设备没有活会话: {uid}"
+    return dict(session.agent_config)
+
+
+def _jpeg_bytes() -> bytes:
+    from io import BytesIO  # noqa: PLC0415
+
+    from PIL import Image  # noqa: PLC0415
+
+    buffer = BytesIO()
+    Image.new("RGB", (32, 24), (12, 34, 56)).save(buffer, format="JPEG", quality=80)
+    return buffer.getvalue()
+
+
+def test_go_screenshot_timeline_capability_and_routing_require_0_3_32(client) -> None:
+    host = "OBS-ROUTE-SHOT32"
+    go = host + "-G"
+    host_token = _enroll(client, host, version="0.3.32")
+    go_token = _enroll(client, go, extra={"agent_impl": "go", "host_uid": host}, version="0.3.32")
+    assert _link_probe(client, host_token).status_code == 200
+    assert _link_probe(client, go_token).status_code == 200
+
+    detail = client.get(f"/api/v1/devices/{go}", headers=_admin(client))
+    assert detail.status_code == 200, detail.text
+    capabilities = detail.json()["data"]["device"]["presence"]["capabilities"]
+    assert capabilities["screenshot"] is True
+    assert capabilities["timeline"] is True
+
+    _patch_settings(client, host, {"go_features": "screenshot"})
+    resp = client.post(
+        f"/api/v1/devices/{host}/commands",
+        json={"type": "screenshot", "payload": {}},
+        headers=_admin(client),
+    )
+    assert resp.status_code == 200, resp.text
+    assert _exactly_one_device(client, resp.json()["data"]["id"]) == go
+
+    # 旧版 Go 0.3.31 不声明 screenshot/timeline，也不得被路由。
+    old_host = "OBS-ROUTE-SHOT31"
+    old_go = old_host + "-G"
+    old_host_token = _enroll(client, old_host, version="0.3.31")
+    old_go_token = _enroll(client, old_go, extra={"agent_impl": "go", "host_uid": old_host}, version="0.3.31")
+    assert _link_probe(client, old_host_token).status_code == 200
+    assert _link_probe(client, old_go_token).status_code == 200
+    old_detail = client.get(f"/api/v1/devices/{old_go}", headers=_admin(client))
+    old_caps = old_detail.json()["data"]["device"]["presence"]["capabilities"]
+    assert old_caps["screenshot"] is False
+    assert old_caps["timeline"] is False
+    _patch_settings(client, old_host, {"go_features": "screenshot,timeline"})
+    old_resp = client.post(
+        f"/api/v1/devices/{old_host}/commands",
+        json={"type": "screenshot", "payload": {}},
+        headers=_admin(client),
+    )
+    assert old_resp.status_code == 200, old_resp.text
+    assert _exactly_one_device(client, old_resp.json()["data"]["id"]) == old_host
+
+
+def test_capture_ownership_handoff_between_python_and_go(client) -> None:
+    """timeline 归属 Go 时：Python 停采、Go 开采；清空立即反向救回。"""
+
+    host = "OBS-ROUTE-CAPTURE"
+    go = host + "-G"
+    host_token = _enroll(client, host, version="0.3.32")
+    go_token = _enroll(client, go, extra={"agent_impl": "go", "host_uid": host}, version="0.3.32")
+    assert _link_probe(client, host_token).status_code == 200
+    assert _link_probe(client, go_token).status_code == 200
+
+    # 默认：周期采屏归 Python；Go 默认不采（避免两版同时抓屏）。
+    assert _session_config(client, host)["capture_enabled"] is True
+    assert _session_config(client, go)["capture_enabled"] is False
+
+    _patch_settings(client, host, {"go_features": "timeline"})
+    assert _session_config(client, host)["capture_enabled"] is False, "切换后 Python 必须停采"
+    assert _session_config(client, go)["capture_enabled"] is True, "切换后 Go 必须开采"
+    # 用户设置本身不被篡改（设备设置页仍显示用户开关原值）。
+    payload = client.get(f"/api/v1/devices/{host}", headers=_admin(client)).json()["data"]["device"]
+    assert payload["settings"]["capture_enabled"] is True
+    assert payload["go"]["uid"] == go
+
+    # 一键救回：清空 go_features → Python 恢复采集、Go 停止。
+    _patch_settings(client, host, {"go_features": ""})
+    assert _session_config(client, host)["capture_enabled"] is True
+    assert _session_config(client, go)["capture_enabled"] is False
+
+
+def test_capture_ownership_respects_user_capture_enabled_switch(client) -> None:
+    host = "OBS-ROUTE-CAPOFF"
+    go = host + "-G"
+    host_token = _enroll(client, host, version="0.3.32")
+    go_token = _enroll(client, go, extra={"agent_impl": "go", "host_uid": host}, version="0.3.32")
+    assert _link_probe(client, host_token).status_code == 200
+    assert _link_probe(client, go_token).status_code == 200
+    _patch_settings(client, host, {"capture_enabled": False, "go_features": "timeline"})
+    assert _session_config(client, host)["capture_enabled"] is False
+    assert _session_config(client, go)["capture_enabled"] is False, "主机采集总开关关闭时 Go 也不得采"
+
+
+def test_go_frames_fold_into_host_card(client) -> None:
+    """Go 伴生上传的帧在主机卡片的 latest/frames/timeline/下载/清空里可见。"""
+
+    host = "OBS-ROUTE-FRAMES"
+    go = host + "-G"
+    host_token = _enroll(client, host, version="0.3.32")
+    go_token = _enroll(client, go, extra={"agent_impl": "go", "host_uid": host}, version="0.3.32")
+    assert _link_probe(client, host_token).status_code == 200
+    assert _link_probe(client, go_token).status_code == 200
+    _patch_settings(client, host, {"go_features": "timeline"})
+
+    now_ms = int(time.time() * 1000)
+    upload = client.post(
+        "/api/v1/agent/frames",
+        params={"device_ts_ms": now_ms, "kind": "screen"},
+        headers={"X-Device-Token": go_token, "X-Frame-Id": "go-frame-fold-1"},
+        content=_jpeg_bytes(),
+    )
+    assert upload.status_code == 200, upload.text
+    frame_id = int(upload.json()["frame_id"])
+
+    latest = client.get(f"/api/v1/devices/{host}/frames/latest", headers=_admin(client))
+    assert latest.status_code == 200, latest.text
+    assert latest.json()["data"]["frame"]["id"] == frame_id
+
+    listing = client.get(f"/api/v1/devices/{host}/frames", headers=_admin(client))
+    assert listing.status_code == 200, listing.text
+    assert frame_id in {item["id"] for item in listing.json()["data"]["frames"]}
+
+    timeline = client.get(
+        f"/api/v1/devices/{host}/timeline",
+        params={"from_ms": now_ms - 60_000, "to_ms": now_ms + 60_000},
+        headers=_admin(client),
+    )
+    assert timeline.status_code == 200, timeline.text
+    assert timeline.json()["data"]["total_frames"] == 1
+
+    content = client.get(
+        f"/api/v1/devices/{host}/frames/{frame_id}",
+        params={"variant": "full"},
+        headers=_admin(client),
+    )
+    assert content.status_code == 200, content.text
+
+    # 设备列表的 latest_frame_id 也折叠到主机卡片。
+    devices = client.get("/api/v1/devices", headers=_admin(client)).json()["data"]["devices"]
+    row = next(item for item in devices if item["uid"] == host)
+    assert row["latest_frame_id"] == frame_id
+
+    # 主机清空画面时连伴生帧一起清掉，避免时间线"清了还在"。
+    purged = client.delete(f"/api/v1/devices/{host}/frames", headers=_admin(client))
+    assert purged.status_code == 200, purged.text
+    assert purged.json()["data"]["deleted"] == 1
+    empty = client.get(f"/api/v1/devices/{host}/frames/latest", headers=_admin(client))
+    assert empty.json()["data"]["frame"] is None

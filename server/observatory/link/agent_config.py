@@ -17,7 +17,7 @@ from ..core.settings_spec import DEFAULT_SETTINGS, agent_view
 
 log = logging.getLogger(__name__)
 
-AgentConfigProvider = Callable[[Any, dict[str, Any]], Awaitable[dict[str, Any]]]
+AgentConfigProvider = Callable[[Any, Any, dict[str, Any]], Awaitable[dict[str, Any]]]
 
 
 def fallback_agent_config() -> dict[str, Any]:
@@ -26,12 +26,24 @@ def fallback_agent_config() -> dict[str, Any]:
     return agent_view(dict(DEFAULT_SETTINGS))
 
 
-async def build_agent_config(app: Any, device_settings: Mapping[str, Any] | None) -> dict[str, Any]:
+async def build_agent_config(app: Any, identity_or_settings: Any) -> dict[str, Any]:
     """Resolve the agent-facing config through the injected provider.
+
+    *identity_or_settings* is normally the :class:`ResolvedDevice` snapshot from
+    the carrier (so the provider can apply Go/Python capture ownership by device
+    row); a plain mapping is still accepted for older callers/tests.
 
     A provider/DB failure degrades to the *safe defaults* projection instead of
     blocking the link, and is always logged (never silently swallowed).
     """
+
+    if isinstance(identity_or_settings, Mapping):
+        device_id = None
+        device_settings: Mapping[str, Any] | None = identity_or_settings
+    else:
+        device_id = getattr(identity_or_settings, "device_id", None)
+        raw_settings = getattr(identity_or_settings, "settings", None)
+        device_settings = raw_settings if isinstance(raw_settings, Mapping) else {}
 
     provider = getattr(app.state, "agent_config_provider", None)
     database = getattr(app.state, "db", None)
@@ -39,7 +51,7 @@ async def build_agent_config(app: Any, device_settings: Mapping[str, Any] | None
         return fallback_agent_config()
     try:
         async with database.sessionmaker() as session:
-            config = await provider(session, dict(device_settings or {}))
+            config = await provider(session, device_id, dict(device_settings or {}))
     except Exception as exc:  # noqa: BLE001 - link must survive a settings read failure
         log.warning("agent config provider failed (%s); using safe defaults", exc)
         return fallback_agent_config()

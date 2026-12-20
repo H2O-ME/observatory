@@ -34,6 +34,9 @@ type Options struct {
 	// OnServerConfig 服务端 welcome/config 推送的生效设置（agent_view 白名单）。
 	// App 据此刷新 exec_enabled 等门控并落盘。
 	OnServerConfig func(config map[string]any)
+	// HeartbeatPayload 心跳/hello 的附加载荷（sysinfo、state.capture 等）。
+	// 与 Python _heartbeat_payload 对齐；App 注入。
+	HeartbeatPayload func() map[string]any
 }
 
 // Link 唯一链路。Send/Recv 语义与 Python 版逐字段一致。
@@ -509,6 +512,11 @@ func (l *Link) HeartbeatLoop(ctx context.Context) {
 		}
 		if l.opts.HostUID != "" {
 			body["host_uid"] = l.opts.HostUID
+		}
+		if l.opts.HeartbeatPayload != nil {
+			for key, value := range l.opts.HeartbeatPayload() {
+				body[key] = value
+			}
 		}
 		l.sendSafe("heartbeat", body)
 	}

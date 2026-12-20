@@ -20,6 +20,7 @@ from ..core.db import get_session
 from ..core.errors import AppError
 from ..core.models import Device, Frame
 from . import audit
+from .companions import companion_ids
 from .deps import client_ip, require_admin
 from .dto import stamp
 from .envelope import ConsoleRoute
@@ -75,9 +76,13 @@ def choose_bucket(from_ms: int, to_ms: int, suggested_ms: int | None = None) -> 
 @router.get("/{uid}/frames/latest")
 async def latest_frame(uid: str, session: AsyncSession = Depends(get_session)) -> dict[str, Any]:
     device = await _load_device(session, uid)
+    device_ids = await companion_ids(session, device)
     frame = (
         await session.execute(
-            select(Frame).where(Frame.device_id == device.id).order_by(Frame.ts_ms.desc(), Frame.id.desc()).limit(1)
+            select(Frame)
+            .where(Frame.device_id.in_(device_ids))
+            .order_by(Frame.ts_ms.desc(), Frame.id.desc())
+            .limit(1)
         )
     ).scalars().first()
     return stamp({"frame": _frame_out(frame) if frame else None})
@@ -93,8 +98,9 @@ async def list_frames(
     session: AsyncSession = Depends(get_session),
 ) -> dict[str, Any]:
     device = await _load_device(session, uid)
-    statement = select(Frame).where(Frame.device_id == device.id)
-    counter = select(func.count(Frame.id)).where(Frame.device_id == device.id)
+    device_ids = await companion_ids(session, device)
+    statement = select(Frame).where(Frame.device_id.in_(device_ids))
+    counter = select(func.count(Frame.id)).where(Frame.device_id.in_(device_ids))
     if from_ms:
         statement = statement.where(Frame.ts_ms >= from_ms)
         counter = counter.where(Frame.ts_ms >= from_ms)
@@ -135,6 +141,7 @@ async def device_timeline(
     if to_ms - from_ms > MAX_SPAN_MS:
         raise AppError.bad_request("时间线跨度不能超过 31 天")
     bucket = choose_bucket(from_ms, to_ms, bucket_ms)
+    device_ids = await companion_ids(session, device)
     bucket_index = (Frame.ts_ms / bucket).label("bucket_index")
     result = await session.execute(
         select(
@@ -144,7 +151,7 @@ async def device_timeline(
             func.min(Frame.ts_ms).label("first_ts"),
             func.min(Frame.session).label("session"),
         )
-        .where(Frame.device_id == device.id, Frame.ts_ms >= from_ms, Frame.ts_ms < to_ms)
+        .where(Frame.device_id.in_(device_ids), Frame.ts_ms >= from_ms, Frame.ts_ms < to_ms)
         .group_by(bucket_index)
         .order_by(bucket_index)
     )
@@ -178,8 +185,9 @@ async def frame_content(
     session: AsyncSession = Depends(get_session),
 ) -> FileResponse:
     device = await _load_device(session, uid)
+    allowed_ids = set(await companion_ids(session, device))
     frame = await session.get(Frame, frame_id)
-    if frame is None or int(frame.device_id) != int(device.id):
+    if frame is None or int(frame.device_id) not in allowed_ids:
         raise AppError.gone("画面不存在")
     relative = frame.thumb_path if variant == "thumb" else frame.path
     if not relative:
@@ -221,7 +229,13 @@ async def purge_frames(
         from ..media import retention, settings as media_settings
     except ImportError as exc:  # pragma: no cover - W0 skeleton guard
         raise AppError.internal("媒体存储层未就绪") from exc
-    stats = await retention.purge_device_frames(session, device.id, await media_settings.load(session))
+    media_settings = await media_settings.load(session)
+    device_ids = await companion_ids(session, device)
+    stats: dict[str, Any] = {"frames": 0, "files": 0, "archives_converged": 0, "duration_ms": 0}
+    for target_id in device_ids:
+        part = await retention.purge_device_frames(session, target_id, media_settings)
+        for key in ("frames", "files", "archives_converged", "duration_ms"):
+            stats[key] = int(stats.get(key, 0) or 0) + int(part.get(key, 0) or 0)
     removed = int(stats.get("frames", 0) or 0)
     await audit.record(
         session,
