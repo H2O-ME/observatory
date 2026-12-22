@@ -21,7 +21,26 @@ const (
 	WSCloseGone         = 4410
 	WSCloseGoneLegacy   = 4002
 	WSCloseRateLimited  = 4429
+
+	// WSWriteTimeoutS 单条文本/控制帧写截止：半开连接（NAT 失效/对端不读）
+	// 不能把 WS 主循环无限阻塞在 WriteMessage 上。
+	WSWriteTimeoutS = 10 * time.Second
+	// wsReadTimeoutMin 读截止下限：服务端每个心跳回 pong/定期 ping，超过
+	// max(90s, 3×心跳) 没有任何下行即可判定连接已死并重连（走 HTTP 兜底）。
+	wsReadTimeoutMin = 90 * time.Second
 )
+
+// wsReadTimeout 根据当前心跳间隔计算 WS 读截止（对齐服务端 idle 窗口口径）。
+func wsReadTimeout(heartbeat time.Duration) time.Duration {
+	if heartbeat < 10*time.Second {
+		heartbeat = 10 * time.Second
+	}
+	timeout := heartbeat * 3
+	if timeout < wsReadTimeoutMin {
+		timeout = wsReadTimeoutMin
+	}
+	return timeout
+}
 
 // mapWSHandshake 握手失败映射：401/403/410 是鉴权/终态，不做域名轮换。
 func mapWSHandshake(status int, err error) *Error {
@@ -119,6 +138,8 @@ func (l *Link) runWS(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	// 与 HTTP 载体同一个上限，防止异常服务端/中间人发超大帧打爆内存。
+	ws.SetReadLimit(WSMaxMessageB)
 	l.mu.Lock()
 	l.policy.ResetAfterConnect()
 	l.mu.Unlock()
@@ -145,6 +166,9 @@ func (l *Link) runWS(ctx context.Context) error {
 	readErrCh := make(chan error, 1)
 	go func() {
 		for {
+			// 每次读前重设读截止：服务端心跳回 pong/定期 ping 会持续续期；
+			// 半开连接（无任何下行）到点超时，交给主循环降级 HTTP/重连。
+			_ = ws.SetReadDeadline(time.Now().Add(wsReadTimeout(time.Duration(l.HeartbeatIntervalS()) * time.Second)))
 			_, raw, err := ws.ReadMessage()
 			if err != nil {
 				readErrCh <- mapWSClose(err)
@@ -220,8 +244,13 @@ func (l *Link) flushWS(ws *websocket.Conn, sent map[string]bool) error {
 		if err != nil {
 			continue // 序列化失败条目由 HTTP 载体的超限清扫兜底
 		}
-		if err := ws.WriteMessage(websocket.TextMessage, blob); err != nil {
-			return mapWSClose(err)
+		// 半开连接/对端不读时 WriteMessage 可能无限阻塞：必须设写截止，
+		// 超时后返回错误让载具循环关闭连接并降级 HTTP/重连。
+		_ = ws.SetWriteDeadline(time.Now().Add(WSWriteTimeoutS))
+		werr := ws.WriteMessage(websocket.TextMessage, blob)
+		_ = ws.SetWriteDeadline(time.Time{})
+		if werr != nil {
+			return mapWSClose(werr)
 		}
 		sent[env.ID] = true
 	}

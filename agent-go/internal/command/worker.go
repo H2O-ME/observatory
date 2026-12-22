@@ -7,6 +7,7 @@ package command
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"log"
 	"time"
 
@@ -16,6 +17,12 @@ import (
 
 // PollInterval pending 队列的轮询间隔；命令到达到起跑的最坏延迟。
 const PollInterval = 200 * time.Millisecond
+
+// handlerWatchdog 单条命令处理器的最长等待（Python 0.3.21
+// COMMAND_HANDLER_WATCHDOG_S=660s 同语义）：处理器挂死（例如网络盘 IO 卡死）
+// 绝不能冻结 worker 导致所有后续命令永远不执行。到点放弃等待回 TIMEOUT，
+// 卡住的 goroutine 随进程生命周期结束（后续命令继续处理）。
+var handlerWatchdog = 660 * time.Second
 
 // Waker 结果落盘后唤醒链路（由 Link 注入：立即 flush outbox）。
 type Waker func()
@@ -76,13 +83,41 @@ func (w *Worker) executePending() bool {
 			result = ExpiredResult(cmd)
 		} else {
 			started := time.Now()
-			result = w.disp.Dispatch(cmd)
+			result = w.dispatchWithWatchdog(cmd)
 			elapsed = time.Since(started).Milliseconds()
 		}
 		w.finishBody(pc, result.ToBody(cmd.ID, time.Now().UnixMilli(), elapsed))
 		handled = true
 	}
 	return handled
+}
+
+// dispatchWithWatchdog 在独立 goroutine 执行处理器并限时等待；超时回
+// TIMEOUT 并继续处理后续命令（不阻塞 worker 循环）。
+func (w *Worker) dispatchWithWatchdog(cmd *Command) *Result {
+	timeout := handlerWatchdog
+	if cmd.DeadlineMS > 0 {
+		if budget := time.Duration(cmd.DeadlineMS)*time.Millisecond + 30*time.Second; budget > timeout {
+			timeout = budget
+		}
+	}
+	if timeout <= 0 {
+		return w.disp.Dispatch(cmd)
+	}
+	done := make(chan *Result, 1)
+	go func() { done <- w.disp.Dispatch(cmd) }()
+	select {
+	case result := <-done:
+		return result
+	case <-time.After(timeout):
+		log.Printf("命令 %s（type=%s）处理器超过 %.0fs 未返回，放弃等待（worker 继续）",
+			cmd.ID, cmd.Type, timeout.Seconds())
+		return &Result{
+			OK:        false,
+			Error:     fmt.Sprintf("命令处理器超过 %.0fs 未返回，已放弃等待，worker 继续处理后续命令", timeout.Seconds()),
+			ErrorCode: ERROR_TIMEOUT,
+		}
+	}
 }
 
 // finishBody 结果入 outbox + 移除 pending（同一提交），然后唤醒链路。
