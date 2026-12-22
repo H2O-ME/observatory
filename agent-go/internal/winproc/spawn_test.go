@@ -12,7 +12,7 @@ func TestProcessAliveAndWait(t *testing.T) {
 	if !ProcessAlive(os.Getpid()) {
 		t.Fatal("当前进程应存活")
 	}
-	if ProcessAlive(0) || ProcessAlive(1 << 30) {
+	if ProcessAlive(0) || ProcessAlive(1<<30) {
 		t.Fatal("无效 pid 应判不存活")
 	}
 	if WaitForProcessExit(os.Getpid(), 50*time.Millisecond) {

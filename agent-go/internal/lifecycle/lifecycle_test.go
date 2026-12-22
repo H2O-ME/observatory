@@ -127,6 +127,31 @@ func TestRestartAgentCommitsThenExitsNonZero(t *testing.T) {
 	}
 }
 
+func TestRestartAgentRejectedWhenBlocked(t *testing.T) {
+	exitCalled := make(chan struct{}, 1)
+	commitCalled := false
+	d := newDispatcher(Options{
+		RestartBlocker: func() string { return "更新进行中，拒绝重启" },
+		CommitRestart: func() (RestartOutcome, error) {
+			commitCalled = true
+			return RestartOutcome{Registered: true, Recovery: true}, nil
+		},
+		Exit: func(int) { exitCalled <- struct{}{} },
+	})
+	res := d.Dispatch(&command.Command{ID: "restart-blocked", Type: "restart_agent", Payload: map[string]any{}})
+	if res.OK || res.ErrorCode != command.ERROR_BAD_REQUEST || !strings.Contains(res.Error, "更新进行中") {
+		t.Fatalf("更新中应 BAD_REQUEST 拒绝重启: %+v", res)
+	}
+	if commitCalled {
+		t.Fatal("被阻止时不得登记重启机制")
+	}
+	select {
+	case <-exitCalled:
+		t.Fatal("被阻止时不得退出进程")
+	case <-time.After(30 * time.Millisecond):
+	}
+}
+
 func TestRestartAgentFailsWithoutAnyMechanism(t *testing.T) {
 	exitCalled := make(chan struct{}, 1)
 	d := newDispatcher(Options{

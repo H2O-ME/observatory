@@ -697,6 +697,9 @@ type Options struct {
 	Emit           func(event string, data map[string]any)
 	Shutdown       func(reason string)
 	Now            func() time.Time
+	// TryLock/Unlock 进程级维护互斥（更新/卸载/重启只能有一个在进行）。
+	TryLock func() bool
+	Unlock  func()
 }
 
 // Manager update 命令处理器（并发保护 + 后台任务 + 事件上报）。
@@ -768,13 +771,27 @@ func (m *Manager) Handle(cmd *command.Command) *command.Result {
 			ErrorCode: command.ERROR_BAD_REQUEST,
 		}
 	}
+	if m.opts.TryLock != nil && !m.opts.TryLock() {
+		m.running.Store(false)
+		return &command.Result{
+			OK:        false,
+			Result:    map[string]any{"version": version},
+			Error:     "已有更新、卸载或重启在进行中",
+			ErrorCode: command.ERROR_BAD_REQUEST,
+		}
+	}
 	sizeBytes := int64Value(cmd.Payload["size_bytes"])
 	go m.run(version, checksum, sizeBytes)
 	return &command.Result{OK: true, Result: map[string]any{"started": true, "version": version}}
 }
 
 func (m *Manager) run(version, checksum string, sizeBytes int64) {
-	defer m.running.Store(false)
+	defer func() {
+		m.running.Store(false)
+		if m.opts.Unlock != nil {
+			m.opts.Unlock()
+		}
+	}()
 	m.emit("update_started", map[string]any{"version": version})
 	pid, err := Apply(context.Background(), ApplyOptions{
 		Version:    version,
@@ -914,6 +931,29 @@ func resetInstallACL(path string) {
 	}
 }
 
+// hardenInstallConfigs 对保留到新安装目录的配置/回退配置重新收紧 ACL：
+// icacls /reset 会重置整棵安装树 DACL，而回退配置里含设备令牌/准入密钥，
+// 不能让本地 Users 通过 Program Files 默认权限读到。
+func hardenInstallConfigs(installDir string) {
+	systemRoot := strings.TrimRight(os.Getenv("SystemRoot"), `\/`)
+	if systemRoot == "" {
+		systemRoot = `C:\Windows`
+	}
+	icacls := filepath.Join(systemRoot, "System32", "icacls.exe")
+	for _, name := range []string{"observatory-config.json", "config.json", "config.json.bak"} {
+		path := filepath.Join(installDir, name)
+		if !fileExists(path) {
+			continue
+		}
+		out, code, err := winproc.RunExe(icacls, []string{
+			path, "/inheritance:r", "/grant:r", "SYSTEM:(F)", "/grant:r", "Administrators:(F)",
+		}, 30*time.Second)
+		if err != nil || code != 0 {
+			log.Printf("harden preserved config %s failed: rc=%d %v %s", path, code, err, strings.TrimSpace(out))
+		}
+	}
+}
+
 func swapDirectories(plan swapPlan) (bool, error) {
 	if err := os.RemoveAll(plan.BackupDir); err != nil && !os.IsNotExist(err) {
 		return false, fmt.Errorf("清理旧备份失败: %w", err)
@@ -939,6 +979,7 @@ func swapDirectories(plan swapPlan) (bool, error) {
 	}
 	log.Printf("swap complete: %s -> %s", plan.Payload, plan.InstallDir)
 	resetInstallACL(plan.InstallDir)
+	hardenInstallConfigs(plan.InstallDir)
 	return false, nil
 }
 

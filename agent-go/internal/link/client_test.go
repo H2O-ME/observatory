@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 )
@@ -172,6 +174,67 @@ func TestEnrollCarriesCoexistIdentity(t *testing.T) {
 	}
 	if gotBody["host_uid"] != "OBS-AAAAAAAAAAAA" {
 		t.Fatalf("host_uid 不符: %v", gotBody["host_uid"])
+	}
+}
+
+// 断点续传：已有半截包时带 Range，206 追加成完整文件。
+func TestDownloadResumesPartialFile(t *testing.T) {
+	body := []byte("hello-agent-package")
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		rangeHeader := r.Header.Get("Range")
+		if rangeHeader == "bytes=5-" {
+			w.Header().Set("Content-Range", "bytes 5-18/19")
+			w.WriteHeader(http.StatusPartialContent)
+			_, _ = w.Write(body[5:])
+			return
+		}
+		_, _ = w.Write(body)
+	}))
+	defer srv.Close()
+	dir := t.TempDir()
+	dst := filepath.Join(dir, "pkg.zip")
+	if err := os.WriteFile(dst+".part", body[:5], 0o600); err != nil {
+		t.Fatal(err)
+	}
+	client := NewClient([]string{srv.URL}, "tok", "test")
+	if err := client.DownloadGoPackage(context.Background(), "0.3.38", dst); err != nil {
+		t.Fatalf("续传应成功: %v", err)
+	}
+	got, err := os.ReadFile(dst)
+	if err != nil || string(got) != string(body) {
+		t.Fatalf("续传结果不符: err=%v got=%q", err, got)
+	}
+}
+
+// 脏 .part 导致 416：应丢弃半截包并立即整包重下，而不是永久失败。
+func TestDownloadResetsOnRange416(t *testing.T) {
+	body := []byte("fresh-package")
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Range") != "" {
+			w.Header().Set("Content-Range", "bytes */13")
+			w.WriteHeader(http.StatusRequestedRangeNotSatisfiable)
+			return
+		}
+		_, _ = w.Write(body)
+	}))
+	defer srv.Close()
+	dir := t.TempDir()
+	dst := filepath.Join(dir, "pkg.zip")
+	// 半截包比服务端包还大 → 服务端回 416。
+	if err := os.WriteFile(dst+".part", []byte("stale-part-much-longer-than-server-file"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	client := NewClient([]string{srv.URL}, "tok", "test")
+	start := time.Now()
+	if err := client.DownloadGoPackage(context.Background(), "0.3.38", dst); err != nil {
+		t.Fatalf("416 后应整包重下成功: %v", err)
+	}
+	if time.Since(start) > 2*time.Second {
+		t.Fatalf("416 自愈不应等待重试退避: %s", time.Since(start))
+	}
+	got, err := os.ReadFile(dst)
+	if err != nil || string(got) != string(body) {
+		t.Fatalf("重下结果不符: err=%v got=%q", err, got)
 	}
 }
 

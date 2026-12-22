@@ -28,16 +28,16 @@ const (
 	VersionFile = "VERSION"
 	StatusFile  = "uninstall-status.json"
 
-	RC_OK              = 0
-	RC_CONFIRM_FAILED  = 2
-	RC_SERVICE_FAILED  = 3
-	RC_REMOVE_FAILED   = 4
-	ConfirmationS      = 90 * time.Second
-	ConfirmationPollS  = 100 * time.Millisecond
-	WaitPIDTimeoutS    = 120 * time.Second
-	RemoveAttempts     = 6
-	RemoveBackoffS     = time.Second
-	purgeLogTailLimit  = 800
+	RC_OK             = 0
+	RC_CONFIRM_FAILED = 2
+	RC_SERVICE_FAILED = 3
+	RC_REMOVE_FAILED  = 4
+	ConfirmationS     = 90 * time.Second
+	ConfirmationPollS = 100 * time.Millisecond
+	WaitPIDTimeoutS   = 120 * time.Second
+	RemoveAttempts    = 6
+	RemoveBackoffS    = time.Second
+	purgeLogTailLimit = 800
 )
 
 // StatusDocument uninstall-status.json 的固定契约。
@@ -289,6 +289,9 @@ type Options struct {
 	Shutdown   func(reason string)
 	Ack        func(ctx context.Context, commandID string, helperPID int) error
 	Now        func() time.Time
+	// TryLock/Unlock 进程级维护互斥（更新/卸载/重启只能有一个在进行）。
+	TryLock func() bool
+	Unlock  func()
 }
 
 // Manager uninstall 命令处理器（并发保护 + 后台任务）。
@@ -307,13 +310,22 @@ func (m *Manager) Handle(cmd *command.Command) *command.Result {
 	if !m.running.CompareAndSwap(false, true) {
 		return &command.Result{OK: false, Error: "已有卸载在进行中", ErrorCode: command.ERROR_BAD_REQUEST}
 	}
+	if m.opts.TryLock != nil && !m.opts.TryLock() {
+		m.running.Store(false)
+		return &command.Result{OK: false, Error: "已有更新、卸载或重启在进行中", ErrorCode: command.ERROR_BAD_REQUEST}
+	}
 	commandID := cmd.ID
 	go m.run(commandID)
 	return &command.Result{OK: true, Result: map[string]any{"started": true}}
 }
 
 func (m *Manager) run(commandID string) {
-	defer m.running.Store(false)
+	defer func() {
+		m.running.Store(false)
+		if m.opts.Unlock != nil {
+			m.opts.Unlock()
+		}
+	}()
 	pid, err := PerformRemote(context.Background(), PerformOptions{
 		InstallDir: m.opts.InstallDir,
 		DataDir:    m.opts.DataDir,

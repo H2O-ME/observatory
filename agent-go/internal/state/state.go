@@ -21,6 +21,22 @@ import (
 // MaxOutbox outbox 条目上限（与 Python outbox 256 对齐）；溢出丢最旧。
 const MaxOutbox = 256
 
+// maxOutboxBytes outbox 总字节上限（Python OBS_OUTBOX_MAX_BYTES 默认 32MiB）：
+// 只限条数不限字节时，离线设备堆积大结果会把 agent-state.json 撑到几百 MB，
+// 每次原子写盘都全量重写，拖垮磁盘与恢复。
+var maxOutboxBytes = 32 * 1024 * 1024
+
+func outboxEntryBytes(e *envelope.Envelope) int {
+	if e == nil {
+		return 0
+	}
+	blob, err := json.Marshal(e)
+	if err != nil {
+		return 0
+	}
+	return len(blob)
+}
+
 // PendingCommand 已接收、尚未产出结果的下行命令。
 type PendingCommand struct {
 	EnvelopeID string          `json:"envelope_id"` // 下行信封 id（去重/回滚锚点）
@@ -153,8 +169,14 @@ func (s *Store) EnqueueOutbox(e *envelope.Envelope) error {
 }
 
 func appendOutbox(st *State, e *envelope.Envelope) error {
-	for len(st.Outbox) >= MaxOutbox {
-		st.Outbox = st.Outbox[1:] // 溢出丢最旧（Python OVERFLOW_DROP_OLDEST 语义）
+	total := outboxEntryBytes(e)
+	for _, item := range st.Outbox {
+		total += outboxEntryBytes(item)
+	}
+	// 条数或字节数任一超限：丢最旧（Python OVERFLOW_DROP_OLDEST 语义）。
+	for len(st.Outbox) > 0 && (len(st.Outbox)+1 > MaxOutbox || total > maxOutboxBytes) {
+		total -= outboxEntryBytes(st.Outbox[0])
+		st.Outbox = st.Outbox[1:]
 	}
 	st.Outbox = append(st.Outbox, e)
 	return nil

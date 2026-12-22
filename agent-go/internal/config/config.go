@@ -5,13 +5,15 @@ package config
 import (
 	"encoding/json"
 	"fmt"
+	"log"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"time"
 
 	"golang.org/x/sys/windows/registry"
+
+	"github.com/H2O-ME/observatory/agent-go/internal/winproc"
 )
 
 // 契约常量（COMPATIBILITY.md §1/§2）。
@@ -136,41 +138,107 @@ func NewDeviceUID() (string, error) {
 	return UIDPrefix + digits[:12], nil
 }
 
-// Load 读取配置：主路径缺失/损坏时从回退文件合并 token 等关键键；
-// 主路径损坏 → 隔离为 config.json.corrupt-<unix_ms> 后重建。
+// Load 读取配置：主路径缺失/损坏/暂时不可读时尝试 .bak 与安装目录 fallback，
+// 避免一次 DACL/IO 异常就丢设备令牌（Python 0.3.10 失忆事故后的双路径兜底）。
+// 主路径损坏 → 隔离为 config.json.corrupt-<unix_ms> 后从 .bak 恢复内容。
 func Load(p Paths) (*Config, error) {
 	// BaseUrls 留空交给 normalize：env OBS_BASE_URLS 覆盖优先于内置默认。
 	cfg := &Config{Settings: DefaultSettings(), Protocol: Protocol}
-	raw, err := os.ReadFile(p.ConfigPath)
-	if err == nil {
-		if err := json.Unmarshal(raw, cfg); err != nil {
-			_ = os.Rename(p.ConfigPath, fmt.Sprintf("%s.corrupt-%d", p.ConfigPath, time.Now().UnixMilli()))
-		} else {
-			return finishLoad(cfg)
+	if raw := readPrimaryConfig(p.ConfigPath); raw != nil {
+		if blob, err := json.Marshal(raw); err == nil {
+			loaded := &Config{Settings: DefaultSettings(), Protocol: Protocol}
+			if json.Unmarshal(blob, loaded) == nil {
+				cfg = loaded
+			}
 		}
-	} else if !os.IsNotExist(err) {
-		return nil, fmt.Errorf("读 config 失败: %w", err)
 	}
-	// 回退文件合并（Python _write_fallback/load 合并语义）。
-	if fb, err := os.ReadFile(p.FallbackPath); err == nil {
-		var fbCfg Config
-		if json.Unmarshal(fb, &fbCfg) == nil {
-			if cfg.Token == "" {
-				cfg.Token = fbCfg.Token
+	// 主配置缺 token / 准入码（含主路径缺失、损坏、暂时读不了）时从安装目录
+	// fallback 回补：否则一次失败的更新重启会让设备永久失忆（Python 0.3.11）。
+	if cfg.Token == "" || cfg.EnrollKey == "" {
+		if fb := readConfigObject(p.FallbackPath); fb != nil {
+			if cfg.Token == "" && strValue(fb, "token") != "" {
+				cfg.Token = strValue(fb, "token")
 			}
-			if cfg.EnrollKey == "" {
-				cfg.EnrollKey = fbCfg.EnrollKey
+			if cfg.EnrollKey == "" && strValue(fb, "enroll_key") != "" {
+				cfg.EnrollKey = strValue(fb, "enroll_key")
 			}
-			if cfg.DeviceUID == "" {
-				cfg.DeviceUID = fbCfg.DeviceUID
+			if cfg.DeviceUID == "" && strValue(fb, "device_uid") != "" {
+				cfg.DeviceUID = strValue(fb, "device_uid")
 			}
-			if len(fbCfg.BaseUrls) > 0 {
-				cfg.BaseUrls = fbCfg.BaseUrls
+			if len(cfg.BaseUrls) == 0 && fb["base_urls"] != nil {
+				if err := json.Unmarshal(mustMarshal(fb["base_urls"]), &cfg.BaseUrls); err != nil {
+					cfg.BaseUrls = nil
+				}
 			}
 		}
 	}
 	// Python load 语义：uid 缺失时内存补生成（save 才落盘）。
 	return finishLoad(cfg)
+}
+
+func mustMarshal(value any) []byte {
+	blob, _ := json.Marshal(value)
+	return blob
+}
+
+func strValue(obj map[string]any, key string) string {
+	value, ok := obj[key]
+	if !ok || value == nil {
+		return ""
+	}
+	if text, ok := value.(string); ok {
+		return text
+	}
+	return fmt.Sprintf("%v", value)
+}
+
+func parseConfigObject(raw []byte) (map[string]any, bool) {
+	var value any
+	if err := json.Unmarshal(raw, &value); err != nil {
+		return nil, false
+	}
+	obj, ok := value.(map[string]any)
+	return obj, ok
+}
+
+// readConfigObject 纯读取（不隔离不改写）：用于 fallback 与 .bak。
+func readConfigObject(path string) map[string]any {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return nil
+	}
+	obj, ok := parseConfigObject(raw)
+	if !ok {
+		return nil
+	}
+	return obj
+}
+
+// readPrimaryConfig 读取主配置；损坏时隔离坏文件并只读 .bak 内容作为本次配置；
+// 读取失败（权限/IO）时同样只读 .bak，不改写可能暂时不可读的原文件。
+func readPrimaryConfig(path string) map[string]any {
+	backup := path + ".bak"
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		if !os.IsNotExist(err) {
+			log.Printf("读取配置失败 %s: %v（尝试读取 .bak，不覆盖原文件）", path, err)
+		}
+		return readConfigObject(backup)
+	}
+	if obj, ok := parseConfigObject(raw); ok {
+		return obj
+	}
+	quarantine := fmt.Sprintf("%s.corrupt-%d", path, time.Now().UnixMilli())
+	if err := os.Rename(path, quarantine); err != nil {
+		log.Printf("隔离损坏配置 %s 失败: %v", path, err)
+	} else {
+		log.Printf("配置 JSON 损坏，已隔离为 %s", quarantine)
+	}
+	if obj := readConfigObject(backup); obj != nil {
+		log.Printf("已从备份配置 %s 恢复配置内容", backup)
+		return obj
+	}
+	return nil
 }
 
 // CoexistUID 由主机身份（OBS-<12hex>）派生并存形态设备标识（追加 -G）。
@@ -325,9 +393,12 @@ func (c *Config) Save(p Paths) error {
 	}
 	if err := atomicWriteWithBackup(p.ConfigPath, blob); err == nil {
 		hardenACLFunc(p.ConfigPath)
-		return nil
+		if configReadbackFunc(p.ConfigPath, c.Token) {
+			return nil
+		}
+		log.Printf("config 写入后读回校验失败（能写不能读的 DACL 状态），改用回退路径 %s", p.FallbackPath)
 	}
-	// 主路径不可写（ProgramData 权限异常等）：写安装目录回退文件。
+	// 主路径不可写/读回失败（ProgramData 权限异常等）：写安装目录回退文件。
 	if err := atomicWriteWithBackup(p.FallbackPath, blob); err != nil {
 		return fmt.Errorf("config 主路径与回退路径均写失败: %w", err)
 	}
@@ -335,24 +406,49 @@ func (c *Config) Save(p Paths) error {
 	return nil
 }
 
+// configReadbackOK 保存后立即读回 config，确认本进程下一次启动能读到自己的
+// token（Python 0.3.12：能写不能读的 DACL 状态必须按失败处理走 fallback）。
+func configReadbackOK(path, token string) bool {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return false
+	}
+	obj, ok := parseConfigObject(raw)
+	if !ok {
+		return false
+	}
+	if token != "" && strValue(obj, "token") != token {
+		return false
+	}
+	return true
+}
+
+// configReadbackFunc 可注入（单测模拟 DACL 回读失败走 fallback）。
+var configReadbackFunc = configReadbackOK
+
 func atomicWriteWithBackup(path string, blob []byte) error {
 	if dir := filepath.Dir(path); dir != "" {
 		_ = os.MkdirAll(dir, 0o700)
 	}
-	tmp := path + ".tmp"
-	f, err := os.Create(tmp)
+	// 临时名带 pid：服务与 CLI（--install/--doctor 之外的写入方）并发 save 时，
+	// 固定 ".tmp" 会互相覆盖出半截文件（Python F38 同款约束）。
+	tmp := fmt.Sprintf("%s.%d.tmp", path, os.Getpid())
+	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
 	if err != nil {
 		return err
 	}
 	if _, err := f.Write(blob); err != nil {
 		f.Close()
+		_ = os.Remove(tmp)
 		return err
 	}
 	if err := f.Sync(); err != nil {
 		f.Close()
+		_ = os.Remove(tmp)
 		return err
 	}
 	if err := f.Close(); err != nil {
+		_ = os.Remove(tmp)
 		return err
 	}
 	// .bak 轮换：现文件存在则先让位（对齐 Python rotate：旧 bak 被直接覆盖）。
@@ -362,11 +458,50 @@ func atomicWriteWithBackup(path string, blob []byte) error {
 			_ = os.Remove(tmp)
 			return fmt.Errorf("备份轮换失败: %w", err)
 		}
+		if err := os.Rename(tmp, path); err != nil {
+			// 替换失败必须把旧主文件还原，否则主配置消失（只剩 .bak）。
+			if rbErr := os.Rename(path+".bak", path); rbErr != nil {
+				log.Printf("配置替换失败且旧文件还原失败: %v", rbErr)
+			}
+			_ = os.Remove(tmp)
+			return fmt.Errorf("原子替换失败: %w", err)
+		}
+		return nil
 	}
 	if err := os.Rename(tmp, path); err != nil {
+		_ = os.Remove(tmp)
 		return fmt.Errorf("原子替换失败: %w", err)
 	}
 	return nil
+}
+
+// HardenDataDir 收紧数据目录 DACL 到 SYSTEM+Administrators（Python A2：
+// ProgramData 子目录默认允许本地 Users 读取，agent-state/outbox/日志/帧队列
+// 都在这里）。只对真实生产目录生效：OBS_PROGRAM_DATA 覆盖的测试/便携目录跳过，
+// 否则会把自己锁在目录外（与 Python is_production_path 同语义）。
+func HardenDataDir(p Paths) {
+	if os.Getenv("OBS_PROGRAM_DATA") != "" {
+		return
+	}
+	programData := os.Getenv("ProgramData")
+	if programData == "" {
+		programData = `C:\ProgramData`
+	}
+	expected := filepath.Join(programData, DataDirName)
+	if !strings.EqualFold(filepath.Clean(p.DataDir), filepath.Clean(expected)) {
+		return
+	}
+	systemRoot := strings.TrimRight(os.Getenv("SystemRoot"), `\/`)
+	if systemRoot == "" {
+		systemRoot = `C:\Windows`
+	}
+	icacls := filepath.Join(systemRoot, "System32", "icacls.exe")
+	out, code, err := winproc.RunExe(icacls, []string{
+		p.DataDir, "/inheritance:r", "/grant:r", "SYSTEM:(OI)(CI)F", "/grant:r", "Administrators:(OI)(CI)F",
+	}, 30*time.Second)
+	if err != nil || code != 0 {
+		log.Printf("数据目录 ACL 收紧失败 %s: rc=%d %v %s", p.DataDir, code, err, strings.TrimSpace(out))
+	}
 }
 
 // hardenACL icacls：仅 SYSTEM 与 Administrators（继承断开）。失败只记注释级
@@ -382,6 +517,15 @@ func hardenACL(path string) {
 	if os.Getenv("OBS_SKIP_ACL_HARDEN") == "1" {
 		return
 	}
-	_ = exec.Command("icacls", path, "/inheritance:r",
-		"/grant:r", "SYSTEM:(F)", "/grant:r", "Administrators:(F)").Run()
+	systemRoot := strings.TrimRight(os.Getenv("SystemRoot"), `\/`)
+	if systemRoot == "" {
+		systemRoot = `C:\Windows`
+	}
+	icacls := filepath.Join(systemRoot, "System32", "icacls.exe")
+	out, code, err := winproc.RunExe(icacls, []string{
+		path, "/inheritance:r", "/grant:r", "SYSTEM:(F)", "/grant:r", "Administrators:(F)",
+	}, 60*time.Second)
+	if err != nil || code != 0 {
+		log.Printf("配置 ACL 收紧失败 %s: rc=%d %v %s", path, code, err, strings.TrimSpace(out))
+	}
 }

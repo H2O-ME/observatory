@@ -221,3 +221,106 @@ func TestBaseUrlsEnvOverride(t *testing.T) {
 		t.Fatalf("env 覆盖/尾斜杠清理不符: %v", cfg.BaseUrls)
 	}
 }
+
+func TestLoadRecoversFromBackupWhenPrimaryCorrupt(t *testing.T) {
+	disableACL(t)
+	dir := t.TempDir()
+	p := Paths{DataDir: dir, ConfigPath: filepath.Join(dir, "config.json"), FallbackPath: filepath.Join(dir, "obs-config.json")}
+	cfg, _ := Load(p)
+	cfg.Token = "tok-v1"
+	cfg.HostUID = "OBS-AAAAAAAAAAAA"
+	cfg.DeviceUID = "OBS-AAAAAAAAAAAA-G"
+	if err := cfg.Save(p); err != nil {
+		t.Fatal(err)
+	}
+	cfg.Token = "tok-v2"
+	if err := cfg.Save(p); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(p.ConfigPath, []byte("{broken"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	recovered, err := Load(p)
+	if err != nil {
+		t.Fatalf("损坏主配置应从 .bak 恢复: %v", err)
+	}
+	if recovered.Token != "tok-v1" || recovered.DeviceUID != "OBS-AAAAAAAAAAAA-G" {
+		t.Fatalf(".bak 恢复内容不符: %+v", recovered)
+	}
+	matches, _ := filepath.Glob(p.ConfigPath + ".corrupt-*")
+	if len(matches) != 1 {
+		t.Fatalf("损坏文件应被隔离")
+	}
+}
+
+func TestLoadUsesBackupWhenPrimaryMissing(t *testing.T) {
+	disableACL(t)
+	dir := t.TempDir()
+	p := Paths{DataDir: dir, ConfigPath: filepath.Join(dir, "config.json"), FallbackPath: filepath.Join(dir, "obs-config.json")}
+	bak := `{"device_uid":"OBS-BBBBBBBBBBBB-G","host_uid":"OBS-BBBBBBBBBBBB","token":"tok-bak","settings":{}}`
+	if err := os.WriteFile(p.ConfigPath+".bak", []byte(bak), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := Load(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Token != "tok-bak" || cfg.DeviceUID != "OBS-BBBBBBBBBBBB-G" {
+		t.Fatalf("主配置缺失时应读取 .bak: %+v", cfg)
+	}
+}
+
+func TestLoadMergesFallbackWhenPrimaryTokenMissing(t *testing.T) {
+	dir := t.TempDir()
+	p := Paths{DataDir: dir, ConfigPath: filepath.Join(dir, "config.json"), FallbackPath: filepath.Join(dir, "obs-config.json")}
+	primary := `{"device_uid":"OBS-CCCCCCCCCCCC-G","host_uid":"OBS-CCCCCCCCCCCC","token":"","settings":{}}`
+	if err := os.WriteFile(p.ConfigPath, []byte(primary), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	fallback := `{"device_uid":"OBS-CCCCCCCCCCCC-G","token":"tok-fallback","enroll_key":"key-fallback","base_urls":["https://fb.example"],"settings":{}}`
+	if err := os.WriteFile(p.FallbackPath, []byte(fallback), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := Load(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Token != "tok-fallback" || cfg.EnrollKey != "key-fallback" {
+		t.Fatalf("主配置缺 token/准入码时应从 fallback 回补: %+v", cfg)
+	}
+	if len(cfg.BaseUrls) != 1 || cfg.BaseUrls[0] != "https://fb.example" {
+		t.Fatalf("fallback base_urls 应回补: %v", cfg.BaseUrls)
+	}
+}
+
+func TestSaveFallsBackWhenReadbackFails(t *testing.T) {
+	disableACL(t)
+	dir := t.TempDir()
+	p := Paths{DataDir: dir, ConfigPath: filepath.Join(dir, "config.json"), FallbackPath: filepath.Join(dir, "obs-config.json")}
+	cfg, _ := Load(p)
+	cfg.Token = "tok-readback"
+	cfg.HostUID = "OBS-DDDDDDDDDDDD"
+	cfg.DeviceUID = "OBS-DDDDDDDDDDDD-G"
+	original := configReadbackFunc
+	configReadbackFunc = func(string, string) bool { return false }
+	t.Cleanup(func() { configReadbackFunc = original })
+	if err := cfg.Save(p); err != nil {
+		t.Fatalf("回读失败应写 fallback 而不是报错: %v", err)
+	}
+	raw, err := os.ReadFile(p.FallbackPath)
+	if err != nil || !strings.Contains(string(raw), "tok-readback") {
+		t.Fatalf("fallback 应包含 token: err=%v raw=%s", err, raw)
+	}
+	// 再用 Load（恢复原回读函数后）验证能从 fallback 读回。
+	configReadbackFunc = original
+	if err := os.Remove(p.ConfigPath); err != nil && !os.IsNotExist(err) {
+		t.Fatal(err)
+	}
+	again, err := Load(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if again.Token != "tok-readback" {
+		t.Fatalf("应从 fallback 恢复 token: %+v", again)
+	}
+}

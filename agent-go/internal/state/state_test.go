@@ -2,8 +2,10 @@ package state
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/H2O-ME/observatory/agent-go/internal/envelope"
@@ -94,6 +96,38 @@ func TestOutboxOverflowDropsOldest(t *testing.T) {
 	}
 	if got := len(s.Snapshot().Outbox); got != MaxOutbox {
 		t.Fatalf("溢出后应为 %d 条，实际 %d", MaxOutbox, got)
+	}
+}
+
+func TestOutboxOverflowDropsOldestByBytes(t *testing.T) {
+	original := maxOutboxBytes
+	maxOutboxBytes = 400
+	t.Cleanup(func() { maxOutboxBytes = original })
+	s, _ := openTemp(t)
+	for i := 0; i < 6; i++ {
+		entry := envelope.NewEnvelope(
+			"event",
+			map[string]any{"pad": strings.Repeat("x", 100)},
+			1000,
+			fmt.Sprintf("big-%d", i),
+		)
+		if err := s.EnqueueOutbox(entry); err != nil {
+			t.Fatal(err)
+		}
+	}
+	snap := s.Snapshot()
+	if len(snap.Outbox) >= 6 {
+		t.Fatalf("字节超限应淘汰旧条目: len=%d", len(snap.Outbox))
+	}
+	total := 0
+	for _, entry := range snap.Outbox {
+		total += outboxEntryBytes(entry)
+	}
+	if total > maxOutboxBytes {
+		t.Fatalf("淘汰后仍超字节上限: %d > %d", total, maxOutboxBytes)
+	}
+	if len(snap.Outbox) == 0 || snap.Outbox[len(snap.Outbox)-1].ID != "big-5" {
+		t.Fatalf("最新条目应保留: %+v", snap.Outbox)
 	}
 }
 

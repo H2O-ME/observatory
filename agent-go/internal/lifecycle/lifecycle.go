@@ -51,6 +51,9 @@ type Options struct {
 	LogPath string
 	// ConfigSnapshot 返回当前生效设置快照（线程安全拷贝）。
 	ConfigSnapshot func() map[string]any
+	// RestartBlocker 返回非空原因时拒绝 restart_agent（更新/卸载进行中）。
+	// 对齐 Python F34g：更新中重启会把后台更新任务与 helper 状态一起带走。
+	RestartBlocker func() string
 	// CommitRestart 登记重启机制；至少一个为 true 才算提交成功。
 	CommitRestart func() (RestartOutcome, error)
 	// Exit 退出进程（生产 os.Exit）；收到 1 表示异常退出让 SCM recovery 接管。
@@ -133,6 +136,12 @@ func handleReloadConfig(opts Options) *command.Result {
 }
 
 func handleRestartAgent(opts Options) *command.Result {
+	if opts.RestartBlocker != nil {
+		if reason := strings.TrimSpace(opts.RestartBlocker()); reason != "" {
+			log.Printf("拒绝 restart_agent：%s", reason)
+			return &command.Result{OK: false, Error: reason, ErrorCode: command.ERROR_BAD_REQUEST}
+		}
+	}
 	if opts.CommitRestart == nil {
 		return &command.Result{OK: false, Error: "重启组件不可用", ErrorCode: command.ERROR_INTERNAL}
 	}

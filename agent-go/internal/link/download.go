@@ -164,6 +164,13 @@ func (c *Client) downloadOnce(
 		_ = resp.Body.Close()
 	}()
 	status := resp.StatusCode
+	if status == http.StatusRequestedRangeNotSatisfiable && offset > 0 {
+		// 半截文件比服务端包还大/偏移失效：丢弃 .part 立即整包重下，
+		// 不能把可自愈的脏 .part 变成永久更新失败。
+		log.Printf("续传被服务端拒绝（HTTP 416），丢弃半截安装包重新下载")
+		_ = os.Remove(part)
+		return c.downloadOnce(ctx, base, path, part, 0)
+	}
 	if status < 200 || status >= 300 {
 		preview := make([]byte, downloadBodyPreview)
 		n, _ := io.ReadFull(io.LimitReader(resp.Body, int64(len(preview))), preview)

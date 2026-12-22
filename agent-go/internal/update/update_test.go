@@ -187,6 +187,25 @@ func TestManagerValidation(t *testing.T) {
 	}
 }
 
+func TestManagerRejectsWhenMaintenanceBusy(t *testing.T) {
+	manager := NewManager(Options{
+		CurrentVersion: "0.3.37",
+		AutoUpdate:     func() bool { return true },
+		TryLock:        func() bool { return false },
+	})
+	result := manager.Handle(&command.Command{
+		ID:      "busy",
+		Type:    "update",
+		Payload: map[string]any{"version": "0.3.38", "sha256": strings.Repeat("c", 64)},
+	})
+	if result.OK || result.ErrorCode != command.ERROR_BAD_REQUEST || !strings.Contains(result.Error, "已有更新、卸载或重启在进行中") {
+		t.Fatalf("维护互斥拒绝回执不符: %+v", result)
+	}
+	if manager.running.Load() {
+		t.Fatal("互斥拒绝后 running 标志必须复位")
+	}
+}
+
 func TestPlanSwapValidation(t *testing.T) {
 	root := t.TempDir()
 	install := filepath.Join(root, "ObservatoryGo")

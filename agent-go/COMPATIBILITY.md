@@ -352,6 +352,7 @@ P0 修正项。HTTP 401 与 WS 4401 共享一个协调器：
 | Go 独立安装（无 Python 裸机） | `go-agent/install.ps1` 支持 `-EnrollCode` 参数与 `OBS_ENROLL_KEY` 环境变量（服务端启用部署准入密钥时）；有 Python 配置时仍自动复用其 `enroll_key`（优先级：显式参数/环境变量 > Python 配置） |
 | 回执缓存不持久化 | 与 Python 等价（同为内存 LRU）；重复执行为已接受边界 |
 | sysinfo 字段子集 | gopsutil 提供 §6 列出的全部键；缺省键不发（服务端容忍缺键） |
+| 可靠性/安全强化（0.3.39） | 配置保存后读回校验失败回落安装目录 fallback；Load 支持损坏隔离后 `.bak` 恢复、权限/IO 读失败时只读 `.bak`/fallback 回补 token·enroll_key；数据目录整树与保留到安装目录的回退配置收紧 ACL 到 SYSTEM+Administrators；update/uninstall/restart 进程级互斥（更新/卸载中拒绝 restart_agent，提交成功后才回 ok）；下载 `.part` 续传遇 416 立即丢弃整包重下；outbox 增加 32MiB 字节上限（丢最旧）；命令处理器 panic 恢复为 INTERNAL 回执 |
 
 ## 17. 安装器兼容（已源码核实，`install.ps1:314-610`）
 

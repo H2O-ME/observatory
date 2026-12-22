@@ -34,7 +34,7 @@ import (
 )
 
 // FALLBACK_VERSION 与 Python version.py 保持一致；正常取 exe 旁的 VERSION 文件。
-const FALLBACK_VERSION = "0.3.38"
+const FALLBACK_VERSION = "0.3.39"
 
 var versionRE = regexp.MustCompile(`^\d+\.\d+\.\d+$`)
 
@@ -97,21 +97,31 @@ type App struct {
 	// shutdownCh 进程内主动停服信号（update ready / uninstall 确认后）。
 	shutdownCh   chan struct{}
 	shutdownOnce sync.Once
+	// maintenanceMu/maintenanceKind 进程级维护互斥：更新、卸载、重启任一时刻
+	// 只允许一个进行，避免 swap 与 purge 互删目录 / 重启打断 helper。
+	maintenanceMu   sync.Mutex
+	maintenanceKind string
 }
 
 // Build 读取配置、初始化日志与链路。未注册（无 token）也会构建成功：
 // 首条链路请求会以 401 走单飞重注册，这是零凭据设备的正常上线路径。
 func Build(console bool) (*App, error) {
 	paths := config.ResolvePaths("")
-	cfg, err := config.Load(paths)
-	if err != nil {
-		return nil, fmt.Errorf("读配置失败: %w", err)
-	}
+	// 先初始化日志再加载配置：配置损坏隔离 / .bak 恢复 / fallback 回补的诊断
+	// 需要落进滚动日志（服务模式 stderr 不被 SCM 收集）。
 	logger, err := logging.New(paths.LogsDir, console)
 	if err != nil {
 		return nil, fmt.Errorf("初始化日志失败: %w", err)
 	}
 	logger.BindStandardLog()
+	cfg, err := config.Load(paths)
+	if err != nil {
+		logger.Close()
+		return nil, fmt.Errorf("读配置失败: %w", err)
+	}
+	// 数据目录（状态/outbox/日志/帧队列）收紧到 SYSTEM+Administrators；
+	// 对 OBS_PROGRAM_DATA/非生产路径自动跳过（Python A2 同语义）。
+	config.HardenDataDir(paths)
 	store, err := state.Open(paths.StatePath)
 	if err != nil {
 		logger.Close()
@@ -223,6 +233,8 @@ func Build(console bool) (*App, error) {
 		},
 		Emit:     a.updateEvent,
 		Shutdown: a.Shutdown,
+		TryLock:  func() bool { return a.tryMaintenance("update") },
+		Unlock:   func() { a.releaseMaintenance("update") },
 	})
 	a.disp.Register("update", a.updateMgr.Handle)
 
@@ -233,6 +245,8 @@ func Build(console bool) (*App, error) {
 		Emit:       a.SendEvent,
 		Shutdown:   a.Shutdown,
 		Ack:        a.uninstallAck,
+		TryLock:    func() bool { return a.tryMaintenance("uninstall") },
+		Unlock:     func() { a.releaseMaintenance("uninstall") },
 	})
 	a.disp.Register("uninstall", a.uninstallMgr.Handle)
 
@@ -242,12 +256,30 @@ func Build(console bool) (*App, error) {
 	lifecycle.Register(a.disp, lifecycle.Options{
 		LogPath:        filepath.Join(paths.LogsDir, "agent.log"),
 		ConfigSnapshot: a.configSnapshot,
+		RestartBlocker: func() string {
+			switch busy := a.maintenanceBusy(); busy {
+			case "update":
+				return "更新进行中，拒绝重启"
+			case "uninstall":
+				return "卸载进行中，拒绝重启"
+			case "":
+				return ""
+			default:
+				return "维护操作进行中，拒绝重启"
+			}
+		},
 		CommitRestart: func() (lifecycle.RestartOutcome, error) {
+			if !a.tryMaintenance("restart") {
+				return lifecycle.RestartOutcome{}, fmt.Errorf("更新或卸载进行中，拒绝重启")
+			}
 			registered, recovery := service.CommitRestart(
 				filepath.Join(paths.DataDir, "staging"),
 				time.Now(),
 				service.RestartDelayS,
 			)
+			if !registered && !recovery {
+				a.releaseMaintenance("restart")
+			}
 			return lifecycle.RestartOutcome{Registered: registered, Recovery: recovery}, nil
 		},
 		Exit: os.Exit,
@@ -267,6 +299,34 @@ func (a *App) configSnapshot() map[string]any {
 		out[key] = value
 	}
 	return out
+}
+
+// tryMaintenance 进入进程级维护互斥（更新/卸载/重启）。失败返回 false。
+func (a *App) tryMaintenance(kind string) bool {
+	a.maintenanceMu.Lock()
+	defer a.maintenanceMu.Unlock()
+	if a.maintenanceKind != "" {
+		log.Printf("维护操作互斥：%s 进行中，拒绝 %s", a.maintenanceKind, kind)
+		return false
+	}
+	a.maintenanceKind = kind
+	return true
+}
+
+// releaseMaintenance 释放维护互斥（仅当持有者是 kind）。
+func (a *App) releaseMaintenance(kind string) {
+	a.maintenanceMu.Lock()
+	defer a.maintenanceMu.Unlock()
+	if a.maintenanceKind == kind {
+		a.maintenanceKind = ""
+	}
+}
+
+// maintenanceBusy 返回当前维护动作类型（空 = 空闲）。
+func (a *App) maintenanceBusy() string {
+	a.maintenanceMu.Lock()
+	defer a.maintenanceMu.Unlock()
+	return a.maintenanceKind
 }
 
 // autoUpdateEnabled 读取 auto_update 开关（受 a.mu 保护）。
