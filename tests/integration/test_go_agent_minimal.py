@@ -3,7 +3,7 @@
 覆盖（验收 A 清单的真机等价项）：
 - 零凭据 enroll：无 token 的 Go agent 上线 → 服务端自动建设备记录
 - exec 逐字段：exit_code/stdout/stderr/stdout_truncated/stderr_truncated/duration_ms/timed_out
-- UNSUPPORTED：Go 阶段 1 未实现的命令类型返回明确错误码
+- 生命周期命令：log_tail / reload_config 由 Go 自身执行并返回正确形状
 - 401 轮换：服务端同 uid 重注册（令牌轮换）→ agent 旧 token 401 → 单飞重注册 → 新 token 落盘
 - 410 终态：uninstall/ack 立墓碑 → agent 进程退出
 - 重启恢复：pending 命令在 agent 重启后重执行、结果补发到服务端
@@ -277,8 +277,8 @@ def test_go_agent_enrolls_and_executes(server: RealServer, go_agent: GoAgent) ->
     device = _wait(lambda: _find_device(server, uid), timeout_s=60, what="设备注册")
     assert device is not None
     assert device.get("agent_version") == GO_VERSION
-    # 并存标记：agent_impl="go" + host_uid（主机身份）；0.3.33 起 screenshot/
-    # timeline/control 已实现，自动更新/远程卸载仍未实现（能力位如实为 false）。
+    # 并存标记：agent_impl="go" + host_uid（主机身份）；0.3.37 起 update/
+    # uninstall 已实现：uninstall 能力位在线即 true，update 需要服务端存在更新包。
     def control_ready():  # type: ignore[no-untyped-def]
         item = _find_device(server, uid)
         if not item:
@@ -295,6 +295,7 @@ def test_go_agent_enrolls_and_executes(server: RealServer, go_agent: GoAgent) ->
     assert capabilities["control"] is True
     assert capabilities["control_input"] is True
     assert capabilities["files"] is True
+    assert capabilities["uninstall"] is True
     assert capabilities["update"] is False
 
     # exec 逐字段。
@@ -310,11 +311,16 @@ def test_go_agent_enrolls_and_executes(server: RealServer, go_agent: GoAgent) ->
     assert payload.get("timed_out") is False
     assert isinstance(payload.get("duration_ms"), int)
 
-    # UNSUPPORTED：Go 端尚未实现的命令类型（log_tail 不在 Go 处理器表里）。
+    # 0.3.38 生命周期命令：log_tail / reload_config 由 Go 自身执行。
     record = _send(server, uid, "log_tail", {"lines": 10})
     result = _wait_command(server, uid, str(record["id"]))
-    assert result["status"] == "error", result
-    assert result.get("error_code") == "UNSUPPORTED", result
+    assert result["status"] == "ok", result
+    lines = (result.get("result") or {}).get("lines")
+    assert isinstance(lines, list), result
+    reload_record = _send(server, uid, "reload_config", {})
+    reload_result = _wait_command(server, uid, str(reload_record["id"]))
+    assert reload_result["status"] == "ok", reload_result
+    assert isinstance((reload_result.get("result") or {}).get("config"), dict), reload_result
 
 
 def test_go_agent_files_roundtrip(server: RealServer, go_agent: GoAgent, tmp_path: Path) -> None:
