@@ -342,6 +342,15 @@ def test_go_update_and_uninstall_capabilities_and_routing_require_0_3_37(client)
     assert _link_probe(client, host_token).status_code == 200
     assert _link_probe(client, go_token).status_code == 200
 
+    # 灰度名单按主机 uid 配置（生产形态）：Go 伴生 uid 带 -G，能力位与路由
+    # 必须跟同机主机行一起被放行，不能因后缀不在名单里回退到 Python。
+    rollout = client.patch(
+        "/api/v1/settings",
+        json={"values": {"update_rollout_uids": host}},
+        headers=_admin(client),
+    )
+    assert rollout.status_code == 200, rollout.text
+
     go_detail = client.get(f"/api/v1/devices/{go}", headers=_admin(client)).json()["data"]["device"]
     go_caps = go_detail["presence"]["capabilities"]
     assert go_caps["update"] is True, "Go 0.3.37 + 新 Go 包应声明 update 能力"
@@ -382,6 +391,14 @@ def test_go_update_and_uninstall_capabilities_and_routing_require_0_3_37(client)
     assert uninstall.status_code == 200, uninstall.text
     command_id = uninstall.json()["data"]["command_id"]
     assert _exactly_one_device(client, command_id) == go
+
+    # 清空灰度名单，避免影响同模块后续用例。
+    cleared = client.patch(
+        "/api/v1/settings",
+        json={"values": {"update_rollout_uids": ""}},
+        headers=_admin(client),
+    )
+    assert cleared.status_code == 200, cleared.text
 
     # 旧 Go 0.3.36：能力位 false，归属面板 readiness 为 false，不路由。
     old_host = "OBS-ROUTE-UPD36"

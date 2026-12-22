@@ -238,6 +238,24 @@ class PresenceContext:
             return "受控端版本未知，无法自动升级，需重新运行安装脚本"
         return f"受控端 {version} 无法自动升级，需重新运行安装脚本"
 
+    def _go_rollout_allows(self, state: DeviceState) -> bool:
+        """Go 伴生的灰度名单判定：名单按主机 uid 配置，也可直接写 -G uid。
+
+        主机卡片的 offer/routing 都以主机 uid 参与灰度（``update_offer``），
+        presence 若只拿伴生行自己的 uid 判定，会让名单内的主机在能力位上
+        看不到 ``update``，路由随之预下发回退到 Python。
+        """
+
+        values = dict(state.settings)
+        if update_rollout_allows(values, state.uid):
+            return True
+        host_uid = str(state.host_uid or "").strip().upper()
+        if not host_uid:
+            uid = str(state.uid or "").strip()
+            if uid.upper().endswith("-G") and len(uid) > 2:
+                host_uid = uid[:-2].upper()
+        return bool(host_uid) and update_rollout_allows(values, host_uid)
+
     def _has_newer_package(self, state: DeviceState) -> bool:
         """A newer agent package exists and the device is on an upgradeable base."""
 
@@ -245,7 +263,7 @@ class PresenceContext:
             latest = (self.latest_go_agent_version or "").strip()
             if not latest:
                 return False
-            if not update_rollout_allows(dict(state.settings), state.uid):
+            if not self._go_rollout_allows(state):
                 return False
             return is_newer(latest, state.agent_version or "")
         latest = (self.latest_agent_version or "").strip()

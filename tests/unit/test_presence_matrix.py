@@ -233,6 +233,32 @@ def test_go_update_and_uninstall_capabilities_from_0_3_37() -> None:
     )
     assert gated["capabilities"]["update"] is False
 
+    # 名单按主机 uid 配置：Go 伴生（-G）随同机主机行一起放行，不能因后缀被漏掉。
+    host_listed = context.snapshot(
+        _device(
+            uid="OBS-CANARY-G",
+            host_uid="OBS-CANARY",
+            agent_impl="go",
+            agent_version="0.3.37",
+            settings={"update_rollout_uids": "OBS-CANARY"},
+            capture={"state": "ok", "at_ms": NOW},
+        )
+    )
+    assert host_listed["capabilities"]["update"] is True
+
+    # 主机不在名单里时仍被门控。
+    host_unlisted = context.snapshot(
+        _device(
+            uid="OBS-OTHER-G",
+            host_uid="OBS-OTHER",
+            agent_impl="go",
+            agent_version="0.3.37",
+            settings={"update_rollout_uids": "OBS-CANARY"},
+            capture={"state": "ok", "at_ms": NOW},
+        )
+    )
+    assert host_unlisted["capabilities"]["update"] is False
+
 
 def test_python_host_update_suppressed_when_go_owns_update() -> None:
     """go_features=update：Python 主机不再宣称可自动更新，避免与 Go 双更新。"""
