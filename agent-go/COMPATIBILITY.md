@@ -251,13 +251,23 @@ P0 修正项。HTTP 401 与 WS 4401 共享一个协调器：
 - 幂等：回执缓存按 `command_id`（LRU 1024，阶段 1 不持久化——重启后重复
   执行为已接受边界）；执行中重复收到同一 id → 回 `IN_FLIGHT`；
   缓存命中 → 原回执重发。
-- 阶段 1 处理器：
+- 处理器（按版本补齐，0.3.38 起命令面已对齐 Python）：
   - `exec`（§12）、`sysinfo`（§6 的 sysinfo 组装复用）。
-  - 其余一切类型（含 `files`、`screenshot`、`control` 转发类、`update`、
-    `uninstall`、`log_tail`、`reload_config` 等）→
-    `UNSUPPORTED`：error 文案 `该版本的受控端不支持此命令（<type>）`。
-    注：`uninstall`/`update` 是下发给服务进程的 command；阶段 1 回
-    UNSUPPORTED 而不是静默忽略（与 Python"没有处理器"路径一致）。
+  - `files`（0.3.31）、`screenshot`/`collect_now`（0.3.32）、`update`/`uninstall`
+    （0.3.37）。
+  - `log_tail`/`reload_config`/`restart_agent`/`reboot`/`poweroff`（0.3.38）：
+    - `log_tail`：读 `%ProgramData%\ObservatoryGo\logs\agent.log` 尾部（最多
+      256KiB 回看，返回 `{"lines": [...]}`）；`role` 合法字符白名单对齐
+      Python，只支持 `agent`（`worker-N` 按缺失文件返回空列表）。
+    - `reload_config`：返回当前生效设置快照 `{"config": {...}}`（Python 同语义）。
+    - `restart_agent`：先登记重启机制（SCM failure recovery + 一次性计划任务
+      `ObservatoryAgentGo-Restart`，`sc.exe start ObservatoryAgentGo`，StartBoundary
+      +10s、TTL 2min）；至少一个成功才回 ok；等回执发出（1.5s）后以退出码 1
+      退出进程，交给 SCM recovery 重启。机制全失败回 INTERNAL 并保持运行。
+    - `reboot`/`poweroff`：同步执行 `shutdown.exe /r|/s /t 5`（不带 `/f`，与
+      Python `_shutdown_machine` 一致），按真实退出码回执 `{ok, reboot, commit}`；
+      失败回 INTERNAL 并上报 `power_failed` 事件。
+  - 未知类型 → `UNSUPPORTED`：error 文案 `该版本的受控端不支持此命令（<type>）`。
 
 ## 12. exec 契约（`tasks/exec.py` 语义 + P0 修正项）
 
@@ -298,6 +308,11 @@ P0 修正项。HTTP 401 与 WS 4401 共享一个协调器：
   （载具 context 取消、job 终止、state 落盘）→ 报 STOPPED。
 - 删除：停止 → `DeleteService` → 轮询查询直到脱离 MARKED_FOR_DELETE（≤10s，
   超时只警告）。
+- 重启提交（0.3.38 `restart_agent`）：`CommitRestart` 同时登记一次性计划任务
+  （`schtasks.exe /Create /XML`，SYSTEM + HighestAvailable，`sc.exe start
+  ObservatoryAgentGo`，StartBoundary now+10s / EndBoundary +2m /
+  DeleteExpiredTaskAfter PT2M）与 SCM failure recovery；提交结果回执后进程以
+  退出码 1 退出（不向 SCM 报 STOPPED），由恢复动作或计划任务把服务拉起。
 - 服务模式不弹控制台；winerror 1063（非 SCM 启动）→ 走 console 模式。
 
 ## 14. CLI 面（`main.py:39-134` 子集）
@@ -312,8 +327,9 @@ P0 修正项。HTTP 401 与 WS 4401 共享一个协调器：
 | `--uninstall [--purge]` | 见 §15 |
 | `--install-token` | `--enroll-code` 别名 |
 
-不实现（对齐 Python 但阶段 1 缺失）：`--worker`、`--update-helper`、
-`--apply-update`、`--purge-helper/--purge`（purge-helper 形态）、`--log-tail`。
+不实现（相对 Python CLI 的差异）：`--worker`（Go 单进程无 worker 管道）、
+`--log-tail`（日志读取改走 command `log_tail`）。内部 helper 参数
+`--update-helper`/`--purge-helper` 见 §16。
 
 ## 15. 卸载语义（源码修正：`install.ps1:896-901` 无条件删 `$InstallDir`+`$DataDir`）
 
@@ -332,6 +348,8 @@ P0 修正项。HTTP 401 与 WS 4401 共享一个协调器：
 | 无 SQLite，改 `agent-state.json` | 单文件原子提交（§7）；256 条/溢出策略对齐 |
 | 更新为单 exe 形态 | 0.3.37 起支持 `update` 命令与 `update_offer`：下载 Go 包（`/api/v1/public/go-agent/{version}/package`）→ sha256+VERSION 校验 → 解压预检 → detached `--update-helper` 等待旧进程退出 → 停服/整目录 swap/启动/失败回滚；事件名与 Python 一致（`update_*`） |
 | `--uninstall` 无 staged helper | 0.3.37 起远程 `uninstall` 走 staging 副本 + `--purge-helper` + `uninstall-status.json` 确认 + `POST /api/v1/agent/uninstall/ack`；helper 停/删服务、删安装/数据目录并登记重启自删；本地 `--uninstall` 仍为简版 |
+| 生命周期命令（`log_tail`/`reload_config`/`restart_agent`/`reboot`/`poweroff`） | 0.3.38 起 Go 实现；并存期服务端仍把主机命令路由给 Python 行，Go-only 设备（或直发 `-G` 行）由 Go 执行。`log_tail` 只有 `agent` 角色（无 worker 管道）；`restart_agent` 用 SCM recovery + 一次性计划任务双机制，提交结果进回执 |
+| Go 独立安装（无 Python 裸机） | `go-agent/install.ps1` 支持 `-EnrollCode` 参数与 `OBS_ENROLL_KEY` 环境变量（服务端启用部署准入密钥时）；有 Python 配置时仍自动复用其 `enroll_key`（优先级：显式参数/环境变量 > Python 配置） |
 | 回执缓存不持久化 | 与 Python 等价（同为内存 LRU）；重复执行为已接受边界 |
 | sysinfo 字段子集 | gopsutil 提供 §6 列出的全部键；缺省键不发（服务端容忍缺键） |
 

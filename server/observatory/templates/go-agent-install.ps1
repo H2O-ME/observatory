@@ -2,7 +2,10 @@
 #
 # 用途：由操作者在控制台对「已安装 Python 受控端」的灰度设备通过 exec 命令通道手动执行：
 #   powershell -NoProfile -ExecutionPolicy Bypass -Command "irm <控制台>/api/v1/public/go-agent/install.ps1 | iex"
-# 只安装 Go 伴生受控端：
+# 也支持无 Python 的全新机器独立安装（Go-only）：服务端若启用了部署准入密钥，
+# 通过 -EnrollCode 参数或 OBS_ENROLL_KEY 环境变量传入：
+#   powershell -NoProfile -ExecutionPolicy Bypass -Command "$env:OBS_ENROLL_KEY='<key>'; irm <控制台>/api/v1/public/go-agent/install.ps1 | iex"
+# 只安装 Go 伴生受控端（或 Go-only 主受控端）：
 #   - 服务名 ObservatoryAgentGo / 显示名 Observatory 受控端 (Go)
 #   - 安装目录 %ProgramFiles%\ObservatoryGo，数据目录 %ProgramData%\ObservatoryGo
 #   - 设备标识 OBS-<MachineGuid12>-G（host_uid = OBS-<MachineGuid12>）
@@ -18,7 +21,10 @@
 [CmdletBinding()]
 param(
     # 内部参数：由 stage1 通过 WMI 独立进程拉起，真正执行停服/替换/注册。
-    [switch]$Stage2
+    [switch]$Stage2,
+    # 部署准入密钥（可选）：服务端启用 OBS_ENROLL_KEY 时用于裸机/无 Python 安装；
+    # 刻意不由服务端渲染进脚本（公开端点内嵌密钥等于公开密钥）。
+    [string]$EnrollCode = ''
 )
 
 $ErrorActionPreference = 'Stop'
@@ -78,6 +84,11 @@ if (-not $Stage2) {
         exit 1
     }
     $stageCmd = 'powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "{0}" -Stage2' -f $stageFile
+    $effectiveEnroll = $EnrollCode
+    if (-not $effectiveEnroll) { $effectiveEnroll = [string]$env:OBS_ENROLL_KEY }
+    if ($effectiveEnroll) {
+        $stageCmd += " -EnrollCode '{0}'" -f ($effectiveEnroll.Replace("'", "''"))
+    }
     try {
         $created = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{ CommandLine = $stageCmd } -ErrorAction Stop
         if ($created.ReturnValue -ne 0) {
@@ -169,16 +180,20 @@ try {
     Remove-Item -LiteralPath $tmpZip -Force -ErrorAction SilentlyContinue
 }
 
-# 4) 复用现有 Python 受控端配置里的部署准入密钥（只读，不修改原配置）。
-$enrollKey = ''
-foreach ($pyConfig in $PyConfigs) {
-    if (-not (Test-Path -LiteralPath $pyConfig)) { continue }
-    try {
-        $py = Get-Content -LiteralPath $pyConfig -Raw -Encoding UTF8 | ConvertFrom-Json
-        if ($py.enroll_key) { $enrollKey = [string]$py.enroll_key }
-        break
-    } catch {
-        Write-Step "读取 $pyConfig 失败（继续）：$($_.Exception.Message)"
+# 4) 部署准入密钥：显式 -EnrollCode / OBS_ENROLL_KEY 优先；否则复用现有
+#    Python 受控端配置里的准入密钥（只读，不修改原配置）。
+$enrollKey = $EnrollCode
+if (-not $enrollKey -and $env:OBS_ENROLL_KEY) { $enrollKey = [string]$env:OBS_ENROLL_KEY }
+if (-not $enrollKey) {
+    foreach ($pyConfig in $PyConfigs) {
+        if (-not (Test-Path -LiteralPath $pyConfig)) { continue }
+        try {
+            $py = Get-Content -LiteralPath $pyConfig -Raw -Encoding UTF8 | ConvertFrom-Json
+            if ($py.enroll_key) { $enrollKey = [string]$py.enroll_key }
+            break
+        } catch {
+            Write-Step "读取 $pyConfig 失败（继续）：$($_.Exception.Message)"
+        }
     }
 }
 

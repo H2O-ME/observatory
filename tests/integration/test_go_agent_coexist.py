@@ -335,6 +335,10 @@ def test_go_package_kind_is_manual_only(client) -> None:
     assert "param(" in script.text and "[switch]$Stage2" in script.text
     assert "Win32_Process" in script.text
     assert "-Stage2" in script.text
+    # 无 Python 裸机独立安装：显式 -EnrollCode / OBS_ENROLL_KEY 作为准入密钥来源。
+    assert "[string]$EnrollCode" in script.text
+    assert "OBS_ENROLL_KEY" in script.text
+    assert "-EnrollCode" in script.text
     # 部署命令走 irm|iex，响应不能带 BOM（否则 PowerShell 首行报 `?#` 命令不存在）；
     # ?download=1 保存为 .ps1 文件时才需要 BOM 让 5.1 按 UTF-8 解码。
     assert not script.text.startswith("\ufeff")
@@ -404,3 +408,32 @@ def test_go_update_offer_gated_by_ownership_and_version_floor(client) -> None:
         == 200
     )
     assert _offer_for(client, go_only)["version"] == "9.9.30"
+
+    # 灰度名单写主机 uid（OBS-xxxx）时，Go-only 设备（主机行已不存在）仍按
+    # host_uid 放行 offer；名单外的 Go-only 设备继续被拦。
+    other_go = "OBS-OFFER-GO-OTHER"
+    assert (
+        _enroll(
+            client,
+            other_go,
+            version="0.3.37",
+            extra={"agent_impl": "go", "host_uid": "OBS-NO-HOST-OTHER"},
+        ).status_code
+        == 200
+    )
+    rollout = client.patch(
+        "/api/v1/settings",
+        json={"values": {"update_rollout_uids": "OBS-NO-HOST"}},
+        headers=_admin(client),
+    )
+    assert rollout.status_code == 200, rollout.text
+    try:
+        assert _offer_for(client, go_only)["version"] == "9.9.30"
+        assert _offer_for(client, other_go) is None
+    finally:
+        cleared = client.patch(
+            "/api/v1/settings",
+            json={"values": {"update_rollout_uids": ""}},
+            headers=_admin(client),
+        )
+        assert cleared.status_code == 200, cleared.text

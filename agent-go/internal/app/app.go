@@ -24,15 +24,17 @@ import (
 	"github.com/H2O-ME/observatory/agent-go/internal/config"
 	"github.com/H2O-ME/observatory/agent-go/internal/control"
 	"github.com/H2O-ME/observatory/agent-go/internal/frameq"
+	"github.com/H2O-ME/observatory/agent-go/internal/lifecycle"
 	"github.com/H2O-ME/observatory/agent-go/internal/link"
 	"github.com/H2O-ME/observatory/agent-go/internal/logging"
+	"github.com/H2O-ME/observatory/agent-go/internal/service"
 	"github.com/H2O-ME/observatory/agent-go/internal/state"
 	"github.com/H2O-ME/observatory/agent-go/internal/uninstall"
 	"github.com/H2O-ME/observatory/agent-go/internal/update"
 )
 
 // FALLBACK_VERSION 与 Python version.py 保持一致；正常取 exe 旁的 VERSION 文件。
-const FALLBACK_VERSION = "0.3.37"
+const FALLBACK_VERSION = "0.3.38"
 
 var versionRE = regexp.MustCompile(`^\d+\.\d+\.\d+$`)
 
@@ -234,8 +236,37 @@ func Build(console bool) (*App, error) {
 	})
 	a.disp.Register("uninstall", a.uninstallMgr.Handle)
 
+	// 生命周期命令（log_tail/reload_config/restart_agent/reboot/poweroff）：
+	// Go-only 设备（无 Python 主机行）由 Go 自己执行；并存期服务端仍把
+	// restart_agent 等路由给 Python 主机行，只有直发 -G 行或 Go-only 才到这里。
+	lifecycle.Register(a.disp, lifecycle.Options{
+		LogPath:        filepath.Join(paths.LogsDir, "agent.log"),
+		ConfigSnapshot: a.configSnapshot,
+		CommitRestart: func() (lifecycle.RestartOutcome, error) {
+			registered, recovery := service.CommitRestart(
+				filepath.Join(paths.DataDir, "staging"),
+				time.Now(),
+				service.RestartDelayS,
+			)
+			return lifecycle.RestartOutcome{Registered: registered, Recovery: recovery}, nil
+		},
+		Exit: os.Exit,
+		Emit: a.SendEvent,
+	})
+
 	a.worker = command.NewWorker(store, a.disp, lk.Wake, version)
 	return a, nil
+}
+
+// configSnapshot 返回当前生效设置快照（reload_config 回执用；持锁拷贝）。
+func (a *App) configSnapshot() map[string]any {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	out := make(map[string]any, len(a.Config.Settings))
+	for key, value := range a.Config.Settings {
+		out[key] = value
+	}
+	return out
 }
 
 // autoUpdateEnabled 读取 auto_update 开关（受 a.mu 保护）。

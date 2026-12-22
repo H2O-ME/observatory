@@ -39,7 +39,7 @@ from ..core.errors import AppError
 from ..core.models import Device, Package
 from ..core.settings_spec import go_features, rollout_uids, update_rollout_allows
 from . import audit
-from .companions import host_of_go
+from .companions import go_host_uid, host_of_go
 from .deps import client_ip, get_settings, require_admin, store
 from .dto import stamp
 from .envelope import ConsoleRoute
@@ -248,7 +248,13 @@ class PackageService:
                 if not bool(host_values.get("auto_update", True)):
                     return None
             else:
-                if not update_rollout_allows(values, str(device.uid or "")):
+                # Go-only（主机行已删除/从未存在）：灰度名单可能仍写主机 uid
+                # （OBS-xxxx），与 presence._go_rollout_allows 同口径一并放行。
+                host_uid = go_host_uid(device)
+                uid_allowed = update_rollout_allows(values, str(device.uid or "")) or (
+                    bool(host_uid) and update_rollout_allows(values, host_uid)
+                )
+                if not uid_allowed:
                     return None
                 if not bool(values.get("auto_update", True)):
                     return None
