@@ -9,8 +9,11 @@
 
 from __future__ import annotations
 
+import hashlib
+import io
 import sqlite3
 import time
+import zipfile
 from pathlib import Path
 
 import pytest
@@ -305,6 +308,97 @@ def test_go_screenshot_timeline_capability_and_routing_require_0_3_32(client) ->
     )
     assert old_resp.status_code == 200, old_resp.text
     assert _exactly_one_device(client, old_resp.json()["data"]["id"]) == old_host
+
+
+def _upload_package(client, filename: str, *, exe_bytes: bytes, version: str) -> str:
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w") as archive:
+        archive.writestr("observatory-agent.exe", exe_bytes)
+        archive.writestr("VERSION", version)
+    data = buffer.getvalue()
+    response = client.post(
+        "/api/v1/updates/agent",
+        files={"file": (filename, data, "application/zip")},
+        headers=_admin(client),
+    )
+    assert response.status_code == 200, response.text
+    return hashlib.sha256(data).hexdigest()
+
+
+def test_go_update_and_uninstall_capabilities_and_routing_require_0_3_37(client) -> None:
+    """Go 0.3.37 起 update/uninstall 可归属；旧版 Go 0.3.36 能力位仍为 false。"""
+
+    go_sha = _upload_package(
+        client, "observatory-goagent-0.3.38.zip", exe_bytes=b"go-agent-0.3.38", version="0.3.38"
+    )
+    py_sha = _upload_package(
+        client, "observatory-agent-0.3.38.zip", exe_bytes=b"py-agent-0.3.38", version="0.3.38"
+    )
+
+    host = "OBS-ROUTE-UPD37"
+    go = host + "-G"
+    host_token = _enroll(client, host, version="0.3.37")
+    go_token = _enroll(client, go, extra={"agent_impl": "go", "host_uid": host}, version="0.3.37")
+    assert _link_probe(client, host_token).status_code == 200
+    assert _link_probe(client, go_token).status_code == 200
+
+    go_detail = client.get(f"/api/v1/devices/{go}", headers=_admin(client)).json()["data"]["device"]
+    go_caps = go_detail["presence"]["capabilities"]
+    assert go_caps["update"] is True, "Go 0.3.37 + 新 Go 包应声明 update 能力"
+    assert go_caps["uninstall"] is True
+
+    _patch_settings(client, host, {"go_features": "update,uninstall"})
+    host_detail = client.get(f"/api/v1/devices/{host}", headers=_admin(client)).json()["data"]["device"]
+    go_summary = host_detail["go"]
+    assert go_summary["owned"] == ["uninstall", "update"]
+    assert go_summary["features"]["update"] is True
+    assert go_summary["features"]["uninstall"] is True
+    # 主机卡片折叠显示 Go 的 update 能力（执行者是 Go）；Python 行自己的能力
+    # 由 presence 单元用例与 offer 用例锁定为 false。
+    assert host_detail["presence"]["capabilities"]["update"] is True
+
+    # update 命令归属 Go 行，并匹配 Go 包线：用 Python 包的 sha 会被拒绝。
+    update_body = {
+        "type": "update",
+        "payload": {"version": "0.3.38", "sha256": go_sha},
+    }
+    resp = client.post(f"/api/v1/devices/{host}/commands", json=update_body, headers=_admin(client))
+    assert resp.status_code == 200, resp.text
+    assert _exactly_one_device(client, resp.json()["data"]["id"]) == go
+
+    wrong = client.post(
+        f"/api/v1/devices/{host}/commands",
+        json={"type": "update", "payload": {"version": "0.3.38", "sha256": py_sha}},
+        headers=_admin(client),
+    )
+    assert wrong.status_code == 422, wrong.text
+
+    # uninstall 端点同样按归属路由到 Go 伴生行。
+    uninstall = client.post(
+        f"/api/v1/devices/{host}/uninstall",
+        json={"confirm": True},
+        headers=_admin(client),
+    )
+    assert uninstall.status_code == 200, uninstall.text
+    command_id = uninstall.json()["data"]["command_id"]
+    assert _exactly_one_device(client, command_id) == go
+
+    # 旧 Go 0.3.36：能力位 false，归属面板 readiness 为 false，不路由。
+    old_host = "OBS-ROUTE-UPD36"
+    old_go = old_host + "-G"
+    old_host_token = _enroll(client, old_host, version="0.3.36")
+    old_go_token = _enroll(
+        client, old_go, extra={"agent_impl": "go", "host_uid": old_host}, version="0.3.36"
+    )
+    assert _link_probe(client, old_host_token).status_code == 200
+    assert _link_probe(client, old_go_token).status_code == 200
+    old_detail = client.get(f"/api/v1/devices/{old_go}", headers=_admin(client)).json()["data"]["device"]
+    assert old_detail["presence"]["capabilities"]["update"] is False
+    assert old_detail["presence"]["capabilities"]["uninstall"] is False
+    _patch_settings(client, old_host, {"go_features": "update,uninstall"})
+    old_summary = client.get(f"/api/v1/devices/{old_host}", headers=_admin(client)).json()["data"]["device"]["go"]
+    assert old_summary["features"]["update"] is False
+    assert old_summary["features"]["uninstall"] is False
 
 
 def test_capture_ownership_handoff_between_python_and_go(client) -> None:

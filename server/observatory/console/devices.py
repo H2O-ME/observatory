@@ -28,7 +28,7 @@ from .dto import budget_ms, command_out, device_out, device_state, stamp
 from .go_runtime import owns_periodic_capture
 from .envelope import ConsoleRoute
 from .settings import push_config
-from .updates import require_sha256
+from .updates import GO_AGENT_KIND, require_sha256
 
 log = logging.getLogger(__name__)
 
@@ -217,6 +217,12 @@ def _fold_owner_snapshot(
         if "timeline" in features and go_caps.get("timeline") and not caps.get("timeline"):
             caps["timeline"] = True
             changed = True
+        if "update" in features and go_caps.get("update"):
+            caps["update"] = True
+            changed = True
+        if "uninstall" in features and go_caps.get("uninstall") and not caps.get("uninstall"):
+            caps["uninstall"] = True
+            changed = True
         if changed:
             out = {**out, "capabilities": caps}
         if "control" in features and effective.get("control_enabled", True) and companion.get("transport"):
@@ -327,13 +333,15 @@ async def _go_companion_device(
 
 #: Go 端各功能的最低受控端版本：低于底线即使能力位/配置看似可用也不路由
 #: （exec 0.3.30 才消费服务端 exec_enabled；files 0.3.31 才实现；screenshot/
-#: timeline 0.3.32 才实现）。
+#: timeline 0.3.32 才实现；control 0.3.33；update/uninstall 0.3.37）。
 _GO_FEATURE_MIN_VERSION = {
     "exec": "0.3.30",
     "files": "0.3.31",
     "screenshot": "0.3.32",
     "timeline": "0.3.32",
     "control": "0.3.33",
+    "update": "0.3.37",
+    "uninstall": "0.3.37",
 }
 
 
@@ -358,8 +366,7 @@ def _go_supports(
     return bool(capability and (snapshot.get("capabilities") or {}).get(capability))
 
 
-#: 可逐个切到 Go 伴生执行的功能（归属面板的渲染顺序）。update/uninstall 尚未在
-#: Go 端实现：没有版本底线、能力位恒 false，readiness 因此恒 false。
+#: 可逐个切到 Go 伴生执行的功能（归属面板的渲染顺序）。
 GO_HANDOVER_FEATURES = ("exec", "files", "screenshot", "timeline", "control", "update", "uninstall")
 
 
@@ -494,6 +501,7 @@ async def create_command(
     command_type: str,
     payload: dict[str, Any] | None,
     actor: str,
+    target_device: Device | None = None,
 ) -> Any:
     """Create exactly one journal record, then try to dispatch it.
 
@@ -513,7 +521,9 @@ async def create_command(
         # 命令（如 timeout_s=600）的结果不能被判 TIMEOUT 丢回执；envelope 的
         # deadline_ms 对 exec 只约束"何时开始执行"，执行时长由 payload 决定。
         deadline_ms = max(deadline_ms, int(body.get("timeout_s", 60)) * 1000)
-    target = await resolve_command_target(request, session, device, command_type)
+    target = target_device
+    if target is None:
+        target = await resolve_command_target(request, session, device, command_type)
     record = await get_journal(request).create(
         target.id,
         command_type,
@@ -858,10 +868,15 @@ async def create_device_command(
     if command_payload is not None and not isinstance(command_payload, dict):
         raise AppError.bad_request("payload 必须是对象")
     command_payload = validate_command_payload(command_type, command_payload)
+    target_override = None
     if command_type == "update":
+        # 归属判定先于校验：update 由 Go 伴生执行时必须匹配 Go 包线（goagent），
+        # 不能拿 Python 安装包的 sha256 去升级 Go。
+        target_override = await resolve_command_target(request, session, device, "update")
+        package_kind = GO_AGENT_KIND if presence.is_go_agent(target_override) else "agent"
         # F5: never dispatch an update that references a missing/mismatched
         # package or a version below the self-update floor.
-        await _validate_update_target(request, session, command_payload)
+        await _validate_update_target(request, session, command_payload, kind=package_kind)
     record = await create_command(
         request,
         session,
@@ -869,6 +884,7 @@ async def create_device_command(
         command_type=command_type,
         payload=command_payload or {},
         actor="console",
+        target_device=target_override,
     )
     await audit.record(
         session,
@@ -885,7 +901,9 @@ async def create_device_command(
     return {**command_out(record), "deadline_ms": budget_ms(command_type)}
 
 
-async def _validate_update_target(request: Request, session: AsyncSession, body: dict[str, Any]) -> None:
+async def _validate_update_target(
+    request: Request, session: AsyncSession, body: dict[str, Any], *, kind: str = "agent"
+) -> None:
     """F5: a manual update must reference a real, hash-matched, updatable package."""
 
     from ..core.config import MIN_SELF_UPDATE_VERSION, parse_version
@@ -902,11 +920,12 @@ async def _validate_update_target(request: Request, session: AsyncSession, body:
     if parse_version(version) < parse_version(MIN_SELF_UPDATE_VERSION):
         raise AppError.bad_request(f"目标版本低于最低可自更新版本 {MIN_SELF_UPDATE_VERSION}")
     package = next(
-        (item for item in await PackageService(get_settings(request)).list(session, "agent") if item.version == version),
+        (item for item in await PackageService(get_settings(request)).list(session, kind) if item.version == version),
         None,
     )
     if package is None:
-        raise AppError.bad_request(f"没有 {version} 版本的安装包，请先在「更新」页上传")
+        label = "Go 受控端包" if kind == GO_AGENT_KIND else "安装包"
+        raise AppError.bad_request(f"没有 {version} 版本的{label}，请先在「更新」页上传")
     if not package.sha256 or sha256 != str(package.sha256).lower():
         raise AppError.bad_request("sha256 与该安装包不一致")
 

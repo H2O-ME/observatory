@@ -202,6 +202,49 @@ def test_go_agent_capabilities_are_phase1_only() -> None:
     assert "Go" in snapshot["self_update_blocked"]
 
 
+def test_go_update_and_uninstall_capabilities_from_0_3_37() -> None:
+    """Go 0.3.37 起支持自动更新/远程卸载；0.3.36 及以下必须如实为 false。"""
+
+    context = _context({1: FakeSession("ws", NOW - 1_000)})
+    context.latest_go_agent_version = "0.3.38"
+    old = context.snapshot(
+        _device(agent_impl="go", agent_version="0.3.36", capture={"state": "ok", "at_ms": NOW})
+    )
+    assert old["capabilities"]["update"] is False
+    assert old["capabilities"]["uninstall"] is False
+    assert old["self_update_blocked"]
+
+    current = context.snapshot(
+        _device(agent_impl="go", agent_version="0.3.37", capture={"state": "ok", "at_ms": NOW})
+    )
+    assert current["capabilities"]["update"] is True
+    assert current["capabilities"]["uninstall"] is True
+    assert current["self_update_blocked"] is None
+
+    # 灰度名单对 Go 生效：名单外设备看不到 update 能力。
+    gated = context.snapshot(
+        _device(
+            uid="OBS-NOT-LISTED",
+            agent_impl="go",
+            agent_version="0.3.37",
+            settings={"update_rollout_uids": "OBS-CANARY"},
+            capture={"state": "ok", "at_ms": NOW},
+        )
+    )
+    assert gated["capabilities"]["update"] is False
+
+
+def test_python_host_update_suppressed_when_go_owns_update() -> None:
+    """go_features=update：Python 主机不再宣称可自动更新，避免与 Go 双更新。"""
+
+    context = _context({1: FakeSession("ws", NOW - 1_000)})
+    context.latest_agent_version = "0.3.38"
+    owned = context.snapshot(_device(agent_version="0.3.0", settings={"go_features": "update"}))
+    assert owned["capabilities"]["update"] is False
+    assert owned["self_update_blocked"]
+    assert "Go" in owned["self_update_blocked"]
+
+
 def test_update_rollout_canary_gates_update_capability() -> None:
     """灰度发布：update_rollout_uids 非空时只有名单内设备看到可更新能力。"""
 

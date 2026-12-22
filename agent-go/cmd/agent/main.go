@@ -28,13 +28,15 @@ import (
 	"github.com/H2O-ME/observatory/agent-go/internal/config"
 	"github.com/H2O-ME/observatory/agent-go/internal/control"
 	"github.com/H2O-ME/observatory/agent-go/internal/service"
+	"github.com/H2O-ME/observatory/agent-go/internal/uninstall"
+	"github.com/H2O-ME/observatory/agent-go/internal/update"
 )
 
 func main() {
 	version := flag.Bool("version", false, "显示版本号")
 	console := flag.Bool("console", false, "前台运行（调试用）")
 	install := flag.Bool("install", false, "安装/更新服务注册（需要管理员）")
-	uninstall := flag.Bool("uninstall", false, "本地卸载（需要管理员）")
+	uninstallLocal := flag.Bool("uninstall", false, "本地卸载（需要管理员）")
 	purge := flag.Bool("purge", false, "卸载时连数据目录一起删除")
 	start := flag.Bool("start", false, "启动服务")
 	stop := flag.Bool("stop", false, "停止服务")
@@ -49,6 +51,17 @@ func main() {
 	controlMaxWidth := flag.Int("control-max-width", 1024, "（内部）控制帧最长边像素")
 	controlVideo := flag.Bool("control-video", true, "（内部）是否采集控制画面（触控板模式为 false）")
 	controlLeaseMS := flag.Int64("control-lease-ms", 600000, "（内部）控制租约毫秒（兜底自动释放按键）")
+	// 更新/卸载 helper（内部参数；由 agent 自身 detached 拉起）。
+	updateHelper := flag.String("update-helper", "", "（内部）待应用的更新目录")
+	applyUpdate := flag.String("apply-update", "", "（内部）待应用的更新目录（兼容别名）")
+	targetDir := flag.String("target", "", "（内部）安装目录")
+	waitPID := flag.Int("pid", 0, "（内部）等待退出的进程 pid")
+	versionName := flag.String("version-name", "", "（内部）目标版本")
+	purgeHelper := flag.Bool("purge-helper", false, "（内部）卸载助手模式")
+	waitPIDFlag := flag.Int("wait-pid", 0, "（内部）卸载助手等待退出的进程 pid")
+	installDirFlag := flag.String("install-dir", "", "（内部）卸载助手安装目录")
+	dataDirFlag := flag.String("data-dir", "", "（内部）卸载助手数据目录")
+	confirmFileFlag := flag.String("confirm-file", "", "（内部）卸载助手确认文件")
 	baseURLs := urlFlag("base-url", "服务器地址（可多次）")
 	enrollCode := flag.String("enroll-code", "", "部署准入密钥（可选；对应服务端 OBS_ENROLL_KEY）")
 	exePath := flag.String("exe", "", "注册服务时使用的可执行文件路径")
@@ -75,6 +88,16 @@ func main() {
 		}
 		return
 	}
+	payloadRoot := *updateHelper
+	if payloadRoot == "" {
+		payloadRoot = *applyUpdate
+	}
+	if payloadRoot != "" {
+		os.Exit(update.RunHelperFromArgs(payloadRoot, *targetDir, *waitPID, *versionName))
+	}
+	if *purgeHelper {
+		os.Exit(uninstall.RunPurgeHelper(*waitPIDFlag, *installDirFlag, *dataDirFlag, *confirmFileFlag))
+	}
 	if *version {
 		fmt.Println(app.ResolveVersion())
 		return
@@ -85,7 +108,7 @@ func main() {
 	if *install {
 		os.Exit(runInstall(*baseURLs, *enrollCode, *exePath))
 	}
-	if *uninstall {
+	if *uninstallLocal {
 		os.Exit(runUninstall(*purge))
 	}
 	if *start || *stop || *status {

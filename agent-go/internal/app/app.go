@@ -6,14 +6,18 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"log"
+	"net/http"
 	"os"
 	"path/filepath"
 	"reflect"
 	"regexp"
+	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/H2O-ME/observatory/agent-go/internal/capture"
 	"github.com/H2O-ME/observatory/agent-go/internal/command"
@@ -23,10 +27,12 @@ import (
 	"github.com/H2O-ME/observatory/agent-go/internal/link"
 	"github.com/H2O-ME/observatory/agent-go/internal/logging"
 	"github.com/H2O-ME/observatory/agent-go/internal/state"
+	"github.com/H2O-ME/observatory/agent-go/internal/uninstall"
+	"github.com/H2O-ME/observatory/agent-go/internal/update"
 )
 
 // FALLBACK_VERSION 与 Python version.py 保持一致；正常取 exe 旁的 VERSION 文件。
-const FALLBACK_VERSION = "0.3.36"
+const FALLBACK_VERSION = "0.3.37"
 
 var versionRE = regexp.MustCompile(`^\d+\.\d+\.\d+$`)
 
@@ -40,7 +46,7 @@ func ResolveVersion() string {
 	if err != nil {
 		return FALLBACK_VERSION
 	}
-	text := string(blob)
+	text := strings.TrimSpace(string(blob))
 	if len(text) > 64 {
 		return FALLBACK_VERSION
 	}
@@ -75,6 +81,8 @@ type App struct {
 	frames        *frameq.Queue
 	captureWake   chan struct{}
 	controlMgr    *control.Manager
+	updateMgr     *update.Manager
+	uninstallMgr  *uninstall.Manager
 
 	// mu 串行化配置读写/落盘（重注册与 welcome/config 推送可能并发）。
 	mu sync.Mutex
@@ -82,6 +90,11 @@ type App struct {
 	execEnabled atomic.Bool
 	// fileWriteEnabled 服务端下发的 file_write_enabled 门控（files 写操作）。
 	fileWriteEnabled atomic.Bool
+	// updating 更新流程进行中（心跳 state.updating）。
+	updating atomic.Bool
+	// shutdownCh 进程内主动停服信号（update ready / uninstall 确认后）。
+	shutdownCh   chan struct{}
+	shutdownOnce sync.Once
 }
 
 // Build 读取配置、初始化日志与链路。未注册（无 token）也会构建成功：
@@ -116,6 +129,7 @@ func Build(console bool) (*App, error) {
 		BootID:      bootID,
 		client:      client,
 		captureWake: make(chan struct{}, 1),
+		shutdownCh:  make(chan struct{}),
 	}
 	a.execEnabled.Store(cfg.ExecEnabled())
 	a.fileWriteEnabled.Store(cfg.BoolSetting("file_write_enabled", true))
@@ -179,6 +193,7 @@ func Build(console bool) (*App, error) {
 		OnServerConfig:   a.applyServerConfig,
 		HeartbeatPayload: a.heartbeatPayload,
 		OnControl:        a.controlMgr.Submit,
+		OnUpdateOffer:    a.handleUpdateOffer,
 		OnCarrierChange: func(previous, current, reason string) {
 			if current != "ws" {
 				// 二进制控制帧只能走 WS；载体降级时立即结束控制会话。
@@ -194,8 +209,132 @@ func Build(console bool) (*App, error) {
 	command.RegisterFiles(a.disp, func() bool { return a.fileWriteEnabled.Load() })
 	command.RegisterSysinfo(a.disp, version)
 	command.RegisterCapture(a.disp, a.captureEngine)
+
+	a.updateMgr = update.NewManager(update.Options{
+		CurrentVersion: version,
+		InstallDir:     paths.InstallDir,
+		StagingDir:     filepath.Join(paths.DataDir, "staging"),
+		CurrentPID:     os.Getpid(),
+		AutoUpdate:     a.autoUpdateEnabled,
+		Fetch: func(ctx context.Context, targetVersion, destination string) error {
+			return a.client.DownloadGoPackage(ctx, targetVersion, destination)
+		},
+		Emit:     a.updateEvent,
+		Shutdown: a.Shutdown,
+	})
+	a.disp.Register("update", a.updateMgr.Handle)
+
+	a.uninstallMgr = uninstall.NewManager(uninstall.Options{
+		InstallDir: paths.InstallDir,
+		DataDir:    paths.DataDir,
+		CurrentPID: os.Getpid(),
+		Emit:       a.SendEvent,
+		Shutdown:   a.Shutdown,
+		Ack:        a.uninstallAck,
+	})
+	a.disp.Register("uninstall", a.uninstallMgr.Handle)
+
 	a.worker = command.NewWorker(store, a.disp, lk.Wake, version)
 	return a, nil
+}
+
+// autoUpdateEnabled 读取 auto_update 开关（受 a.mu 保护）。
+func (a *App) autoUpdateEnabled() bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.Config.TruthySetting("auto_update", true)
+}
+
+// Shutdown 请求运行时停止（幂等）。update_ready / uninstall 确认后调用；
+// Run 关闭链路、取消上下文并返回，服务宿主据 SCM 状态退出。
+func (a *App) Shutdown(reason string) {
+	a.shutdownOnce.Do(func() {
+		log.Printf("请求停止服务：%s", reason)
+		close(a.shutdownCh)
+	})
+}
+
+// updateEvent 更新流程事件：维护 state.updating 并上报服务端；update_ready
+// 是停服前最后一个关键事件，等 outbox 确认（最多 3s）再交给 Shutdown。
+func (a *App) updateEvent(name string, data map[string]any) {
+	switch name {
+	case "update_started", "update_downloading", "update_extracting", "update_precheck", "update_helper_started":
+		a.updating.Store(true)
+	case "update_failed", "update_ready":
+		a.updating.Store(false)
+	}
+	if a.Link == nil {
+		return
+	}
+	body := map[string]any{"event": name, "data": data}
+	if name == "update_ready" {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		if err := a.Link.SendWait(ctx, "event", body, 3*time.Second); err != nil {
+			log.Printf("事件 %s 上报未确认：%v", name, err)
+		}
+		return
+	}
+	if err := a.Link.Send("event", body); err != nil {
+		log.Printf("更新事件 %s 入队失败: %v", name, err)
+	}
+}
+
+// handleUpdateOffer 协议级 update_offer（含 welcome.update_offer）无回执内部
+// 派发到 update 处理器——与 Python _dispatch_internal 同语义。
+func (a *App) handleUpdateOffer(body map[string]any) {
+	if a.disp == nil || len(body) == 0 {
+		return
+	}
+	cmd := &command.Command{
+		ID:         newOpID(),
+		Type:       "update",
+		Payload:    body,
+		ReceivedAt: time.Now().UnixMilli(),
+	}
+	result := a.disp.Dispatch(cmd)
+	if result == nil {
+		return
+	}
+	if !result.OK {
+		log.Printf("内部派发 update 未开始：%s（code=%s）", result.Error, result.ErrorCode)
+		return
+	}
+	log.Printf("内部派发 update 已开始：%v", result.Result)
+}
+
+func newOpID() string {
+	buf := make([]byte, 16)
+	_, _ = rand.Read(buf)
+	return hex.EncodeToString(buf)
+}
+
+// uninstallAck 远程卸载确认：POST /api/v1/agent/uninstall/ack（同步幂等；
+// 设备数据目录即将被 purge helper 删除，不能依赖 outbox 补发）。
+func (a *App) uninstallAck(ctx context.Context, commandID string, helperPID int) error {
+	body := map[string]any{
+		"stage":      "confirmed",
+		"helper_pid": helperPID,
+	}
+	if commandID != "" {
+		body["command_id"] = commandID
+	}
+	blob, err := json.Marshal(body)
+	if err != nil {
+		return err
+	}
+	resp, err := a.client.Request(
+		ctx,
+		http.MethodPost,
+		"/api/v1/agent/uninstall/ack",
+		blob,
+		10*time.Second,
+		map[string]string{"Content-Type": "application/json"},
+	)
+	if err != nil {
+		return err
+	}
+	return link.RaiseForStatus(resp, nil, "uninstall/ack")
 }
 
 // reEnroll 单飞重注册：enroll → 新令牌/线路原子写盘 → 广播载体重连。
@@ -309,8 +448,12 @@ func (a *App) Run(ctx context.Context) error {
 		go a.controlMgr.Run(runCtx)
 	}
 	go func() {
-		<-ctx.Done()
-		a.Link.Close()
+		select {
+		case <-ctx.Done():
+		case <-a.shutdownCh:
+			a.Link.Close()
+			cancel()
+		}
 	}()
 	a.Link.Run(runCtx)
 	// link 退出（含 410/4410 终态）即取消运行时上下文：否则 worker 仍阻塞在

@@ -37,8 +37,9 @@ from ..core.config import (
 from ..core.db import get_session
 from ..core.errors import AppError
 from ..core.models import Device, Package
-from ..core.settings_spec import rollout_uids, update_rollout_allows
+from ..core.settings_spec import go_features, rollout_uids, update_rollout_allows
 from . import audit
+from .companions import host_of_go
 from .deps import client_ip, get_settings, require_admin, store
 from .dto import stamp
 from .envelope import ConsoleRoute
@@ -221,15 +222,47 @@ class PackageService:
         return True
 
     async def update_offer(self, session: AsyncSession, device: Device) -> dict[str, Any] | None:
-        """The offer an agent may receive, gated by the version floor (A3/A13).
+        """The offer an agent may receive, gated by version floor and ownership.
 
-        Go 阶段 1 受控端不实现更新器，绝不向它发 Python 包 offer；灰度发布期间
-        （``update_rollout_uids`` 非空）只有名单内设备能拿到自动更新 offer。
+        * Python host: never offered when ``go_features`` hands ``update`` to the
+          Go companion (avoids both implementations updating at once).
+        * Go companion: offered the Go package line only when the host (if any)
+          owns ``update`` for Go, the rollout allowlist admits it, its version
+          supports the Go updater (>= GO_UPDATE_SINCE) and a newer Go package
+          exists. Go-only devices self-update without an ownership flag.
         """
 
+        values = await store().effective(session, device.settings or {})
         if presence.is_go_agent(device):
+            if not presence._version_at_least(device.agent_version, presence.GO_UPDATE_SINCE):
+                return None
+            if not can_self_update(device.agent_version):
+                return None
+            host = await host_of_go(session, device)
+            if host is not None:
+                host_values = await store().effective(session, host.settings or {})
+                if "update" not in go_features(host_values.get("go_features", "")):
+                    return None
+                if not update_rollout_allows(host_values, str(host.uid or "")):
+                    return None
+                if not bool(host_values.get("auto_update", True)):
+                    return None
+            else:
+                if not update_rollout_allows(values, str(device.uid or "")):
+                    return None
+                if not bool(values.get("auto_update", True)):
+                    return None
+            package = await self.latest(session, GO_AGENT_KIND)
+            if package is None:
+                return None
+            if not package.sha256:
+                log.error("refusing to offer go package %s without sha256", package.version)
+                return None
+            if not is_newer(package.version, device.agent_version or "0.0.0"):
+                return None
+            return self.update_payload(package)
+        if "update" in go_features(values.get("go_features", "")):
             return None
-        values = await store().load(session)
         if not update_rollout_allows(values, str(device.uid or "")):
             return None
         if not can_self_update(device.agent_version):
@@ -390,6 +423,7 @@ async def upload_package(
     if package.kind == GO_AGENT_KIND:
         # Go 包独立版本线：不更新 presence 的 Python 最新版本，也不触发任何 offer。
         current_latest = await latest_version(session, GO_AGENT_KIND)
+        presence.set_latest_go_agent_version(current_latest)
     else:
         current_latest = await latest_version(session)
         if current_latest is not None:
@@ -446,6 +480,8 @@ async def delete_go_package(
         ip=client_ip(request),
         detail={"kind": GO_AGENT_KIND, "version": version},
     )
+    latest_go = await packages.latest(session, GO_AGENT_KIND)
+    presence.set_latest_go_agent_version(latest_go.version if latest_go else None)
     return stamp({"ok": True, "message": f"已删除 Go 受控端包 {version}"})
 
 

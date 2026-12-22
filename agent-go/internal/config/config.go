@@ -261,6 +261,29 @@ func (c *Config) BoolSetting(key string, def bool) bool {
 	return def
 }
 
+// TruthySetting 容错读取布尔语义设置（bool 或 "1/true/yes/on" 字符串，Python
+// auto_update 判断兼容）；非法/缺失用默认值。
+func (c *Config) TruthySetting(key string, def bool) bool {
+	switch v := c.Settings[key].(type) {
+	case bool:
+		return v
+	case string:
+		switch strings.ToLower(strings.TrimSpace(v)) {
+		case "1", "true", "yes", "on":
+			return true
+		case "0", "false", "no", "off":
+			return false
+		}
+	case float64:
+		return v != 0
+	case int64:
+		return v != 0
+	case int:
+		return v != 0
+	}
+	return def
+}
+
 // HeartbeatIntervalS 心跳间隔，钳 5..300（config.py:288-290）。
 func (c *Config) HeartbeatIntervalS() int64 {
 	v := c.IntSetting("heartbeat_interval_s", 20)

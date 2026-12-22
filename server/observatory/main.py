@@ -434,14 +434,19 @@ async def _update_offer(app: FastAPI, device_id: int, agent_version: str) -> dic
     database = getattr(app.state, "db", None)
     if database is None:
         return None
+    go_agent = False
     async with database.sessionmaker() as session:
         device = await session.get(Device, device_id)
         if device is None:
             return None
+        go_agent = presence.is_go_agent(device)
         offer = await PackageService(app.state.settings).update_offer(session, device)
     if offer and is_newer(str(offer.get("version") or ""), agent_version or "0.0.0"):
         with contextlib.suppress(Exception):
-            presence.set_latest_agent_version(str(offer.get("version") or ""))
+            if go_agent:
+                presence.set_latest_go_agent_version(str(offer.get("version") or ""))
+            else:
+                presence.set_latest_agent_version(str(offer.get("version") or ""))
     return offer
 
 
@@ -624,6 +629,15 @@ async def _latest_agent_version(database: Database) -> str | None:
     return max(versions, key=parse_version) if versions else None
 
 
+async def _latest_go_agent_version(database: Database) -> str | None:
+    """Newest uploaded Go companion package, feeding its update capability."""
+
+    from .console.updates import GO_AGENT_KIND, latest_version
+
+    async with database.sessionmaker() as session:
+        return await latest_version(session, GO_AGENT_KIND)
+
+
 def _ensure_production_credentials(settings: Settings) -> None:
     """F14: refuse to boot with the documented default credentials (fail-closed).
 
@@ -692,14 +706,17 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     app.state.media_retention_interval_s = int(SPECS[MEDIA_RETENTION_KEY].default)
     directory_name = type(app.state.device_directory).__name__
     latest_agent_version = None
+    latest_go_agent_version = None
     try:
         latest_agent_version = await _latest_agent_version(database)
+        latest_go_agent_version = await _latest_go_agent_version(database)
     except Exception as exc:  # noqa: BLE001 - a package read failure must not block serving
         log.warning("could not read latest agent package (%s); update capability disabled", exc)
     presence.configure(
         settings,
         registry,
         latest_agent_version=latest_agent_version,
+        latest_go_agent_version=latest_go_agent_version,
         clock=clock.SYSTEM_CLOCK,
     )
     log_event(

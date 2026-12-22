@@ -328,11 +328,10 @@ P0 修正项。HTTP 401 与 WS 4401 共享一个协调器：
 | 偏离 | 理由 / 等价性 |
 |---|---|
 | 设备身份 `-G` 后缀 + `host_uid`、服务名 `ObservatoryAgentGo`、数据/安装目录 `ObservatoryGo` | 与 Python 受控端**同机并存**的短期隔离：不共设备记录/令牌/会话/服务名；服务端把 Go 行折叠为 Python 主机卡片的 `go` 摘要（无主机记录时独立展示） |
-| 无 worker 会话管道、无截图/控制/时间线 | 会话类命令回 `UNSUPPORTED`（合法协议路径，`runtime.py:1552` 语义）；服务端对 `agent_impl=go` 的设备能力位全 false 且不下发 Python 更新包 offer |
-| 无 files 命令 | 阶段 3 |
+| 无 worker 会话管道 | 会话类命令回 `UNSUPPORTED`（合法协议路径，`runtime.py:1552` 语义）；Go 自有截图/时间线/控制/文件/更新/卸载链路按版本逐个补齐（0.3.31 files / 0.3.32 screenshot+timeline / 0.3.33 control / 0.3.37 update+uninstall） |
 | 无 SQLite，改 `agent-state.json` | 单文件原子提交（§7）；256 条/溢出策略对齐 |
-| 无完整更新器；`update_offer` 消费后忽略 | §4/§7；实验机不会被 PyInstaller 版换掉（阶段 1 agent 不执行 update 命令） |
-| `--uninstall` 无 staged helper | 无 worker/更新机制可清；安装器自会清理 |
+| 更新为单 exe 形态 | 0.3.37 起支持 `update` 命令与 `update_offer`：下载 Go 包（`/api/v1/public/go-agent/{version}/package`）→ sha256+VERSION 校验 → 解压预检 → detached `--update-helper` 等待旧进程退出 → 停服/整目录 swap/启动/失败回滚；事件名与 Python 一致（`update_*`） |
+| `--uninstall` 无 staged helper | 0.3.37 起远程 `uninstall` 走 staging 副本 + `--purge-helper` + `uninstall-status.json` 确认 + `POST /api/v1/agent/uninstall/ack`；helper 停/删服务、删安装/数据目录并登记重启自删；本地 `--uninstall` 仍为简版 |
 | 回执缓存不持久化 | 与 Python 等价（同为内存 LRU）；重复执行为已接受边界 |
 | sysinfo 字段子集 | gopsutil 提供 §6 列出的全部键；缺省键不发（服务端容忍缺键） |
 
@@ -354,7 +353,11 @@ P0 修正项。HTTP 401 与 WS 4401 共享一个协调器：
 ## 18. 版本与自动更新边界
 
 - `VERSION` 文件随 exe 分发（zip 根），启动解析失败→回退编译期常量。
-- 阶段 1 不实现更新：`update` 命令回 UNSUPPORTED、`update_offer` 消费后忽略。
-  实验机设备配置 `auto_update` 无论真假都不会触发下载（无下载代码路径）。
+- 0.3.37 起 Go 受控端实现更新器与远程卸载：`update` 命令 / `update_offer`
+  （welcome 或心跳下行）统一走同一处理器，校验版本号/sha256/auto_update/
+  不降级（forced 可跳过版本比较）；服务端只在 `go_features=update` 归属 Go
+  时向 Go 伴生发 Go 包 offer，Python 主机不再被 Python 包 offer。
+- 服务端能力位：Go `update/uninstall` 要求 `agent_version >= 0.3.37`；旧版 Go
+  仍为 false 且不路由。
 - `agent_version` 上报格式与 Python 一致（`x.y.z`），保证服务端
   `can_self_update`/`is_newer` 逻辑不受影响。

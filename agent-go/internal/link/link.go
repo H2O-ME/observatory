@@ -42,6 +42,9 @@ type Options struct {
 	// OnControl 服务端下行 control 信封（start/input/stop）。
 	// 回调只负责投递到控制事件队列，不得阻塞链路读循环。
 	OnControl func(body map[string]any)
+	// OnUpdateOffer 服务端下行 update_offer（含 welcome.update_offer）：
+	// 交给 App 的 update 处理器（无回执内部派发，与 Python 语义一致）。
+	OnUpdateOffer func(body map[string]any)
 }
 
 // Link 唯一链路。Send/Recv 语义与 Python 版逐字段一致。
@@ -220,6 +223,36 @@ func (l *Link) Send(kind string, body map[string]any) error {
 	}
 	l.signalWake()
 	return nil
+}
+
+// SendWait 入队一条上行并等待服务端 ack 从 outbox 中移除它（或超时）。
+// 用于 update_ready 这类进程即将停服前的关键事件：尽量确保事件已送达。
+func (l *Link) SendWait(ctx context.Context, kind string, body map[string]any, timeout time.Duration) error {
+	env := envelope.NewEnvelope(kind, body, l.clock.DeviceNowMS(), "")
+	if err := l.store.EnqueueOutbox(env); err != nil {
+		return fmt.Errorf("上行入队失败: %w", err)
+	}
+	l.signalWake()
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		snap := l.store.Snapshot()
+		found := false
+		for _, item := range snap.Outbox {
+			if item.ID == env.ID {
+				found = true
+				break
+			}
+		}
+		if !found {
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(100 * time.Millisecond):
+		}
+	}
+	return fmt.Errorf("等待服务端确认超时（%s）", kind)
 }
 
 // SendControlFrame 入队一帧实时控制画面（仅 WS 载体）；返回是否接受。
@@ -430,8 +463,12 @@ func (l *Link) onDownlink(env *envelope.Envelope) error {
 		}
 		return l.advance(env.ID)
 	case "update_offer":
-		// 无回执内部信封（runtime.py:1054）：记日志消化，不阻塞重投。
-		log.Printf("收到 update_offer（Go agent 阶段 1 不支持自动更新），已消化 id=%s", env.ID)
+		// 无回执内部信封（runtime.py:1054）：交给 update 处理器，不阻塞重投。
+		if l.opts.OnUpdateOffer != nil {
+			l.opts.OnUpdateOffer(env.Body)
+		} else {
+			log.Printf("收到 update_offer（未注册处理器），已消化 id=%s", env.ID)
+		}
 		return l.advance(env.ID)
 	}
 	if !envelope.IsKnownType(env.Type) {
@@ -531,6 +568,9 @@ func (l *Link) applyWelcome(body any) {
 	}
 	if cfg, ok := m["config"].(map[string]any); ok {
 		l.deliverConfig(cfg)
+	}
+	if offer, ok := m["update_offer"].(map[string]any); ok && l.opts.OnUpdateOffer != nil {
+		l.opts.OnUpdateOffer(offer)
 	}
 	l.mu.Lock()
 	hb := l.heartbeatS

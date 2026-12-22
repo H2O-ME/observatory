@@ -351,3 +351,56 @@ def test_go_package_kind_is_manual_only(client) -> None:
     after = client.get("/api/v1/updates", headers=_admin(client)).json()["data"]
     assert after["go_agent"]["latest_version"] is None
     assert after["latest_agent_version"] == "9.9.10"
+
+
+def test_go_update_offer_gated_by_ownership_and_version_floor(client) -> None:
+    """Go 0.3.37 自动更新 offer：默认归属 Python；切到 Go 后 Python 停止 offer。"""
+
+    _upload_package(client, "9.9.30")
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w") as archive:
+        archive.writestr("observatory-agent.exe", b"fake-go-agent-30")
+        archive.writestr("VERSION", "9.9.30")
+    uploaded = client.post(
+        "/api/v1/updates/agent",
+        files={"file": ("observatory-goagent-9.9.30.zip", buffer.getvalue(), "application/zip")},
+        headers=_admin(client),
+    )
+    assert uploaded.status_code == 200, uploaded.text
+    assert uploaded.json()["data"]["kind"] == "goagent"
+
+    host_uid = "OBS-OFFER-GO-HOST"
+    go_uid = host_uid + "-G"
+    assert _enroll(client, host_uid, version="0.3.0").status_code == 200
+    assert (
+        _enroll(
+            client, go_uid, version="0.3.37", extra={"agent_impl": "go", "host_uid": host_uid}
+        ).status_code
+        == 200
+    )
+
+    # 默认 go_features 为空：Python 主机拿 Python 包 offer，Go 伴生不拿。
+    assert _offer_for(client, host_uid)["version"] == "9.9.30"
+    assert _offer_for(client, go_uid) is None
+
+    # 切到 Go 后：Python 主机不再被 offer，Go 伴生拿 Go 包 offer。
+    response = client.patch(
+        f"/api/v1/devices/{host_uid}",
+        json={"settings": {"go_features": "update"}},
+        headers=_admin(client),
+    )
+    assert response.status_code == 200, response.text
+    assert _offer_for(client, host_uid) is None, "update 归属 Go 后 Python 不得被 offer"
+    go_offer = _offer_for(client, go_uid)
+    assert go_offer is not None and go_offer["version"] == "9.9.30"
+    assert go_offer["url"] == "/api/v1/public/go-agent/9.9.30/package"
+
+    # Go-only 设备（无 Python 主机行）无需归属开关即可自动更新。
+    go_only = "OBS-OFFER-GO-ONLY"
+    assert (
+        _enroll(
+            client, go_only, version="0.3.37", extra={"agent_impl": "go", "host_uid": "OBS-NO-HOST"}
+        ).status_code
+        == 200
+    )
+    assert _offer_for(client, go_only)["version"] == "9.9.30"

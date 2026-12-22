@@ -22,7 +22,7 @@ from typing import Any, Mapping
 from .core.clock import Clock, SYSTEM_CLOCK
 from .core.config import Settings, can_self_update, is_newer, parse_version
 from .core.log import log_event
-from .core.settings_spec import update_rollout_allows
+from .core.settings_spec import go_features, update_rollout_allows
 from .link.registry import LinkRegistry
 
 log = logging.getLogger(__name__)
@@ -50,6 +50,9 @@ GO_FILES_SINCE = "0.3.31"
 GO_SCREENSHOT_SINCE = "0.3.32"
 #: Go 0.3.33 起实现实时控制（WS 二进制控制帧 + 用户会话 helper 采屏/输入注入）。
 GO_CONTROL_SINCE = "0.3.33"
+#: Go 0.3.37 起实现自动更新（下载/校验/解压/预检/helper swap/回滚）与远程卸载。
+GO_UPDATE_SINCE = "0.3.37"
+GO_UNINSTALL_SINCE = "0.3.37"
 
 
 def _version_at_least(agent_version: str | None, floor: str) -> bool:
@@ -149,6 +152,7 @@ class PresenceContext:
     registry: LinkRegistry
     clock: Clock = SYSTEM_CLOCK
     latest_agent_version: str | None = None
+    latest_go_agent_version: str | None = None
 
     def snapshot(self, device: DeviceState | Any) -> dict[str, Any]:
         state = device if isinstance(device, DeviceState) else DeviceState.from_orm(device)
@@ -219,9 +223,14 @@ class PresenceContext:
 
     def _self_update_blocked(self, state: DeviceState) -> str | None:
         if is_go_agent(state.agent_impl):
-            # Go 阶段 1 不实现更新器：无论版本号如何都不能自动升级；后续由
-            # Go 自己的更新通道接管（短期并存期只做灰度安装）。
-            return "Go 受控端阶段 1 暂不支持自动更新"
+            version = (state.agent_version or "").strip()
+            if can_self_update(version) and _version_at_least(version, GO_UPDATE_SINCE):
+                return None
+            if not version:
+                return "Go 受控端版本未知，无法自动升级，需重新运行安装脚本"
+            return f"Go 受控端 {version} 无法自动升级，需重新运行安装脚本"
+        if "update" in go_features((state.settings or {}).get("go_features", "")):
+            return "自动更新已由 Go 伴生受控端接管"
         version = (state.agent_version or "").strip()
         if can_self_update(version):
             return None
@@ -233,7 +242,12 @@ class PresenceContext:
         """A newer agent package exists and the device is on an upgradeable base."""
 
         if is_go_agent(state.agent_impl):
-            return False
+            latest = (self.latest_go_agent_version or "").strip()
+            if not latest:
+                return False
+            if not update_rollout_allows(dict(state.settings), state.uid):
+                return False
+            return is_newer(latest, state.agent_version or "")
         latest = (self.latest_agent_version or "").strip()
         if not latest:
             return False
@@ -255,7 +269,7 @@ def _capabilities(
 
     if is_go_agent(device.agent_impl):
         # Go 端能力按版本逐个补齐：0.3.31 files；0.3.32 screenshot/timeline；
-        # 0.3.33 control/control_input。自动更新/远程卸载尚未实现，必须为 false。
+        # 0.3.33 control/control_input；0.3.37 update/uninstall。
         active = state == STATE_ONLINE
         capture_state = str((capture or {}).get("state") or "")
         capture_ok = capture_state not in _CAPTURE_BLOCKING_STATES
@@ -274,8 +288,13 @@ def _capabilities(
             "files": active and _version_at_least(device.agent_version, GO_FILES_SINCE),
             "screenshot": screenshot_ready and capture_ok,
             "timeline": screenshot_ready,
-            "update": False,
-            "uninstall": False,
+            "update": (
+                active
+                and _version_at_least(device.agent_version, GO_UPDATE_SINCE)
+                and can_self_update(device.agent_version)
+                and has_newer_package
+            ),
+            "uninstall": active and _version_at_least(device.agent_version, GO_UNINSTALL_SINCE),
         }
     active = state == STATE_ONLINE
     capture_state = str((capture or {}).get("state") or "")
@@ -283,6 +302,7 @@ def _capabilities(
     control_enabled = bool(device.settings.get("control_enabled", True))
     # 仅输入模式不依赖采屏：只要有一个已登录的交互式会话（worker 存在）即可。
     session_ok = active and capture_state != "no_session"
+    update_owned_by_go = "update" in go_features((device.settings or {}).get("go_features", ""))
     return {
         "control": active and transport == TRANSPORT_WS and control_enabled and capture_ok,
         "control_input": (
@@ -295,7 +315,12 @@ def _capabilities(
         "files": active,
         "screenshot": capture_ok,
         "timeline": True,
-        "update": active and has_newer_package and can_self_update(device.agent_version),
+        "update": (
+            active
+            and has_newer_package
+            and can_self_update(device.agent_version)
+            and not update_owned_by_go
+        ),
         "uninstall": active,
     }
 
@@ -308,6 +333,7 @@ def configure(
     registry: LinkRegistry,
     *,
     latest_agent_version: str | None = None,
+    latest_go_agent_version: str | None = None,
     clock: Clock | None = None,
 ) -> PresenceContext:
     """Bind the process-wide evaluator (idempotent; called by ``main.lifespan``)."""
@@ -318,6 +344,7 @@ def configure(
         registry=registry,
         clock=clock or SYSTEM_CLOCK,
         latest_agent_version=latest_agent_version,
+        latest_go_agent_version=latest_go_agent_version,
     )
     log_event(
         log,
@@ -337,6 +364,14 @@ def set_latest_agent_version(version: str | None) -> None:
     context = _require_context()
     context.latest_agent_version = version
     log_event(log, logging.INFO, "presence.latest_agent_version", version=version)
+
+
+def set_latest_go_agent_version(version: str | None) -> None:
+    """Refresh the Go companion update capability (console uploads / startup)."""
+
+    context = _require_context()
+    context.latest_go_agent_version = version
+    log_event(log, logging.INFO, "presence.latest_go_agent_version", version=version)
 
 
 def reset() -> None:
@@ -362,6 +397,11 @@ def snapshot_many(devices: list[DeviceState]) -> list[dict[str, Any]]:
 
 
 __all__ = [
+    "GO_CONTROL_SINCE",
+    "GO_FILES_SINCE",
+    "GO_SCREENSHOT_SINCE",
+    "GO_UNINSTALL_SINCE",
+    "GO_UPDATE_SINCE",
     "STATE_DEGRADED",
     "STATE_OFFLINE",
     "STATE_ONLINE",
@@ -376,6 +416,7 @@ __all__ = [
     "is_go_agent",
     "reset",
     "set_latest_agent_version",
+    "set_latest_go_agent_version",
     "snapshot",
     "snapshot_many",
 ]

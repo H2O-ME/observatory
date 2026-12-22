@@ -16,11 +16,13 @@ func (a *App) heartbeatPayload() map[string]any {
 	payload := map[string]any{
 		"sysinfo": command.QuickPayload(a.Version),
 	}
-	if a.captureEngine != nil {
-		payload["state"] = map[string]any{
-			"capture": a.captureEngine.Health().ToMap(),
-		}
+	statePayload := map[string]any{
+		"updating": a.updating.Load(),
 	}
+	if a.captureEngine != nil {
+		statePayload["capture"] = a.captureEngine.Health().ToMap()
+	}
+	payload["state"] = statePayload
 	return payload
 }
 
