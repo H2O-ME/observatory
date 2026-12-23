@@ -269,7 +269,8 @@ def test_elevation_forwards_package_and_enroll_code() -> None:
     text = _install_script()
     elevation = text.split("function Request-Elevation", 1)[1].split("function Stop-Existing", 1)[0]
     assert "'-Package'" in elevation
-    assert "'-EnrollCode'" in elevation, "准入密钥要跨过提权边界（A4）"
+    assert "'-EnrollCodeB64'" in elevation, "准入密钥要 Base64 化后跨过提权边界（A4）"
+    assert "ToBase64String" in elevation
 
 
 def test_offline_package_skips_online_probe() -> None:
@@ -476,11 +477,18 @@ def test_watchdog_registers_before_service_start() -> None:
 
     text = _install_script()
     main = text.split("# -------------------------------------------------------------------- main --", 1)[1]
-    flow = main.split("Remove-Watchdog\n    Stop-Existing", 1)[1]
+    flow = main.split("$AgentVersion = $targetVersion", 1)[1]
     files = flow.index("Install-Files -PackagePath $packagePath")
     watchdog = flow.index("Install-Watchdog")
     service = flow.index("Install-Service")
     assert files < watchdog < service, "顺序必须是 装文件 → 注册守护 → 启服务"
+    # 停旧服务/移除守护必须在解压校验通过之后，坏包不能先把旧安装删了。
+    install_files = text.split("function Install-Files", 1)[1].split("function Invoke-AgentBounded", 1)[0]
+    assert (
+        install_files.index("Expand-Archive")
+        < install_files.index("Remove-Watchdog")
+        < install_files.index("Stop-Existing")
+    )
 
 
 def test_install_watchdog_registration_is_bounded() -> None:
@@ -512,7 +520,7 @@ def test_remote_elevation_forwards_parameters() -> None:
     elevation = text.split("function Request-Elevation", 1)[1].split("function Stop-Existing", 1)[0]
     remote = elevation.split("# 提权子进程从服务器重新下载脚本", 1)[1]
     assert "[scriptblock]::Create" in remote, "下载后要带参数调用脚本块"
-    assert "-EnrollCode '{0}'" in remote
+    assert "-EnrollCodeB64 '{0}'" in remote
     assert "-BaseUrls '{0}'" in remote
     for flag in ("-Insecure", "-Quiet", "-NoStart", "-Offline", "-Online", "-Uninstall", "-WatchdogOnly"):
         assert f"'{flag}'" in remote, flag

@@ -610,7 +610,7 @@ def _reset_install_acl(path: Path) -> None:
         log.warning("icacls 不可用，跳过安装目录 ACL 重置（%s）：%s", path, exc)
     # /reset 会把保留的 fallback 配置（含设备令牌/准入密钥）重新变成 Users
     # 可读；重置后再单独收紧它。
-    fallback = Path(path) / "observatory-config.json"
+    fallback = path / "observatory-config.json"
     if fallback.is_file():
         try:
             from ..core.config import _harden_acl  # noqa: PLC0415
