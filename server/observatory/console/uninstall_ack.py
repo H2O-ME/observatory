@@ -156,16 +156,20 @@ async def confirm_uninstall(
     # 只有真实卸载证据才推进设备生命周期：
     # - settled：本次把 open 命令结算成 ok；
     # - already_uninstalled：已确认过的幂等重试（如响应丢失后重发）；
+    # - 认证设备显式确认（无 command_id 且服务端没有可结算的卸载命令）：设备本身
+    #   就是卸载完成的证据（旧 helper / 手工卸载场景）；
     # - 崩溃恢复：命令此前已由 ACK 结算为 ok，且本次用**当前**令牌认证。
     # 关键：重装会把 uninstalled_at_ms 清空、旧令牌进入轮转宽限期；旧 ACK 重放
     # 或 uninstall_failed 之后迟到的 ACK（命令为 error）绝不能再次把活跃设备
     # 标成已卸载并踢下线。崩溃恢复分支还必须确认记录本身是一条卸载命令。
+    direct_ack = outcome is None and not resolved_id
     apply_lifecycle = settled or already_uninstalled or (
         not refused
-        and not ambiguous
         and credential_current
-        and record_kind == "uninstall"
-        and record_status == "ok"
+        and (
+            direct_ack
+            or (record_kind == "uninstall" and record_status == "ok")
+        )
     )
     if not apply_lifecycle:
         log_event(
