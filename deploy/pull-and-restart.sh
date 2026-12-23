@@ -45,8 +45,10 @@ print(a[0]['url'] if a else '')
 " <<<"$rel")"
   expected=""
   if [[ -n "$sums_url" ]]; then
-    sums="$(curl -fsSL --max-time 30 -H "Authorization: Bearer $tok" -H "Accept: application/octet-stream" "$sums_url")"
-    expected="$(grep -E "[0-9a-f]{64}  ${name}\$" <<<"$sums" | awk '{print $1}')"
+    # PowerShell Set-Content 生成 CRLF；先去掉 \r 再按文件名精确匹配，
+    # 且用 awk 避免 grep 无匹配时在 set -e/pipefail 下直接静默退出。
+    sums="$(curl -fsSL --max-time 30 -H "Authorization: Bearer $tok" -H "Accept: application/octet-stream" "$sums_url" | tr -d '\r')"
+    expected="$(awk -v name="$name" '$2 == name { print $1; exit }' <<<"$sums")"
   fi
   if [[ -z "$expected" ]]; then
     echo "ERROR: SHA256SUMS 缺失或没有 $name 的条目；拒绝登记未校验的受控端包" >&2
