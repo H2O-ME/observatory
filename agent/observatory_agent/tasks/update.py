@@ -633,6 +633,16 @@ def _preserve_config_into_payload(plan: SwapPlan) -> None:
         source = plan.install_dir / name
         if not source.is_file():
             continue
+        # 0.3.41 真机事故：旧 helper 的 _reset_install_acl 对文件用了带 (OI)(CI)
+        # 的 icacls 授权，DACL 被清空成空表（连 SYSTEM 都读不了 fallback 配置）。
+        # 更新助手以 SYSTEM 运行且是文件 owner，先修复文件 ACL 再复制，否则
+        # 这次更新会把仅存的 token 也弄丢。
+        try:
+            from ..core.config import _harden_acl  # noqa: PLC0415
+
+            _harden_acl(source, force=True)
+        except Exception as exc:  # noqa: BLE001 - 修复失败仍尝试复制
+            log.warning("修复 %s 的 ACL 失败（继续尝试复制）：%s", source, exc)
         try:
             shutil.copy2(source, plan.payload_root / name)
             log.info("已保留 %s 进新安装目录", name)

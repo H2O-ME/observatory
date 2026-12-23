@@ -50,6 +50,18 @@ def test_acl_grants_owner_opt_in_is_explicit() -> None:
         assert any(grants[0] not in grant for grant in grants[2:])
 
 
+def test_acl_grants_for_files_never_use_inheritance_flags() -> None:
+    """0.3.41 真机事故：icacls 对**文件**用 (OI)(CI) 会产出空 DACL（文件不可读）。"""
+
+    from observatory_agent.core.config import acl_grants  # noqa: PLC0415
+
+    grants = acl_grants(directory=False)
+    assert grants == ["SYSTEM:F", "Administrators:F"]
+    assert all("(OI)" not in grant and "(CI)" not in grant for grant in grants)
+    owner_grants = acl_grants(allow_owner=True, directory=False)
+    assert all("(OI)" not in grant and "(CI)" not in grant for grant in owner_grants)
+
+
 def test_acl_hardening_skips_non_production_paths(tmp_dir) -> None:
     """测试/便携目录绝不能被收 DACL（否则跑测试的用户连自己文件都写不了）。"""
 

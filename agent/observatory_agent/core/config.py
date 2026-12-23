@@ -189,19 +189,26 @@ SENSITIVE_ACL_GRANTS: tuple[str, ...] = (
 )
 
 
-def acl_grants(*, allow_owner: bool = False) -> list[str]:
+def acl_grants(*, allow_owner: bool = False, directory: bool = True) -> list[str]:
     """构造 ``icacls`` 授权表（纯函数，便于单测）。
 
     默认**不**把当前用户放进 DACL——这正是 A2 的要求：令牌/outbox 由 SYSTEM
     独占。``allow_owner=True`` 只留给"非提权的调试/诊断需要自写目录"这一种
     情形，生产路径（服务、安装器、更新/卸载助手）一律不提权用户。
+
+    0.3.41 真机事故：``(OI)(CI)`` 继承标志只能用于**目录**。对文件执行
+    ``icacls <file> /inheritance:r /grant:r SYSTEM:(OI)(CI)F`` 时 icacls
+    返回 0 却不写入任何 ACE，文件变成空 DACL——连 SYSTEM 都读不了（配置
+    丢失 → enroll proof_required 死循环）。``directory=False`` 产出不带
+    继承标志的明确授权。
     """
 
-    grants = list(SENSITIVE_ACL_GRANTS)
+    flags = "(OI)(CI)" if directory else ""
+    grants = [f"SYSTEM:{flags}F", f"Administrators:{flags}F"]
     if allow_owner:
         user = os.environ.get("USERNAME", "").strip()
         if user and user.lower() != "system":
-            grants.append(f"{user}:(OI)(CI)F")
+            grants.append(f"{user}:{flags}F")
     return grants
 
 
@@ -230,7 +237,11 @@ def _harden_acl(path: Path, *, allow_owner: bool = False, force: bool = False) -
         return
     if not force and not is_production_path(path):
         return
-    grants = acl_grants(allow_owner=allow_owner)
+    try:
+        is_dir = path.is_dir()
+    except OSError:
+        is_dir = False
+    grants = acl_grants(allow_owner=allow_owner, directory=is_dir)
     try:
         result = subprocess.run(
             ["icacls", str(path), "/inheritance:r", "/grant:r", *grants],
