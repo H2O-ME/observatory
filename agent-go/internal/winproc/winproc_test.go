@@ -4,6 +4,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"golang.org/x/sys/windows"
 )
 
 func TestRunEcho(t *testing.T) {
@@ -48,6 +50,37 @@ func TestRunGrandchildPipeNotStuck(t *testing.T) {
 	elapsed := time.Since(start)
 	if elapsed > 15*time.Second {
 		t.Fatalf("孙进程握管道导致挂死（%.0fs）: %+v", elapsed.Seconds(), out)
+	}
+}
+
+// CancelIoEx 必须能解除阻塞中的同步 ReadFile，drain goroutine 才能收尾。
+func TestCancelableHandleUnblocksRead(t *testing.T) {
+	var r, w windows.Handle
+	if err := windows.CreatePipe(&r, &w, nil, 0); err != nil {
+		t.Fatalf("CreatePipe: %v", err)
+	}
+	defer windows.CloseHandle(w)
+	h := &cancelableHandle{h: r}
+	done := make(chan error, 1)
+	go func() {
+		buf := make([]byte, 64)
+		var n uint32
+		err := windows.ReadFile(h.raw(), buf, &n, nil)
+		h.close()
+		done <- err
+	}()
+	time.Sleep(100 * time.Millisecond)
+	h.cancel()
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("取消后的 ReadFile 应返回错误或 EOF")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("CancelIoEx 未能解除 ReadFile 阻塞")
+	}
+	if h.raw() != 0 {
+		t.Fatal("drain 退出后句柄应已关闭")
 	}
 }
 

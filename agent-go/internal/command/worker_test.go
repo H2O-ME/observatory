@@ -1,6 +1,7 @@
 package command
 
 import (
+	"context"
 	"encoding/json"
 	"path/filepath"
 	"strings"
@@ -82,5 +83,52 @@ func TestWorkerWatchdogAbandonsHungHandlerAndContinues(t *testing.T) {
 	echoBody := byCommand["c-echo"]
 	if echoBody == nil || echoBody["ok"] != true {
 		t.Fatalf("后续命令必须继续被执行: %#v", echoBody)
+	}
+	// 看门狗放弃后同一 command_id 重投：应拿到缓存的 TIMEOUT，而不是 IN_FLIGHT，
+	// 也不能再启动第二个处理器并发执行同一命令。
+	redelivered := d.Dispatch(&Command{ID: "c-hang", Type: "hang", Payload: map[string]any{}})
+	if redelivered.ErrorCode != ERROR_TIMEOUT {
+		t.Fatalf("重投应命中超时回执而非 IN_FLIGHT: %+v", redelivered)
+	}
+}
+
+func TestWorkerStopsOnContextCancelKeepingPending(t *testing.T) {
+	unblock := make(chan struct{})
+	t.Cleanup(func() { close(unblock) })
+
+	store, err := state.Open(filepath.Join(t.TempDir(), "agent-state.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.ReceiveCommand(pendingFor(t, "c-long", "long", map[string]any{}), "env-1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.ReceiveCommand(pendingFor(t, "c-echo", "echo", map[string]any{}), "env-2"); err != nil {
+		t.Fatal(err)
+	}
+	d := NewDispatcher(16)
+	started := make(chan struct{}, 1)
+	d.Register("long", func(_ *Command) *Result {
+		started <- struct{}{}
+		<-unblock
+		return &Result{OK: true}
+	})
+	d.Register("echo", func(_ *Command) *Result { return &Result{OK: true} })
+
+	worker := NewWorker(store, d, nil, "test")
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan bool, 1)
+	go func() { done <- worker.executePendingCtx(ctx) }()
+	<-started
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("ctx 取消后 worker 未及时停止")
+	}
+	snap := store.Snapshot()
+	if len(snap.PendingCommands) != 2 || len(snap.Outbox) != 0 {
+		t.Fatalf("停服取消不应提交回执，pending 应保留待下次启动重放: pending=%d outbox=%d",
+			len(snap.PendingCommands), len(snap.Outbox))
 	}
 }

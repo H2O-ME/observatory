@@ -16,7 +16,7 @@ import (
 	"golang.org/x/sys/windows/registry"
 )
 
-// SysInfo 主机快照（sysinfo.py collect 的字段集合）。
+// SysInfo 主机快照（字段名/单位与 Python core/sysinfo.py 对齐；前端读 mem_total 等）。
 type SysInfo struct {
 	CollectedAtMS int64          `json:"collected_at_ms"`
 	AgentVersion  string         `json:"agent_version"`
@@ -31,10 +31,15 @@ type SysInfo struct {
 	CPUPercent    float64        `json:"cpu_percent,omitempty"`
 	CPUCount      int            `json:"cpu_count,omitempty"`
 	CPUPhysical   int            `json:"cpu_physical,omitempty"`
-	MemTotalMB    int64          `json:"mem_total_mb,omitempty"`
-	MemUsedMB     int64          `json:"mem_used_mb,omitempty"`
+	CPUMHz        int64          `json:"cpu_mhz,omitempty"`
+	CPUModel      string         `json:"cpu_model,omitempty"`
+	MemTotal      int64          `json:"mem_total,omitempty"`
+	MemAvailable  int64          `json:"mem_available,omitempty"`
 	MemPercent    float64        `json:"mem_percent,omitempty"`
+	SwapTotal     int64          `json:"swap_total,omitempty"`
+	SwapPercent   float64        `json:"swap_percent,omitempty"`
 	Disks         []diskInfo     `json:"disks,omitempty"`
+	Sessions      []any          `json:"sessions"`
 	IPs           []string       `json:"ips,omitempty"`
 	BootTimeMS    int64          `json:"boot_time_ms"`
 	UptimeS       int64          `json:"uptime_s"`
@@ -42,17 +47,20 @@ type SysInfo struct {
 }
 
 type diskInfo struct {
-	Device      string  `json:"device"`
-	TotalGB     float64 `json:"total_gb"`
-	UsedGB      float64 `json:"used_gb"`
-	FreeGB      float64 `json:"free_gb"`
-	PercentUsed float64 `json:"percent_used"`
+	Device  string  `json:"device"`
+	Mount   string  `json:"mount"`
+	FSType  string  `json:"fstype"`
+	Total   int64   `json:"total"`
+	Used    int64   `json:"used"`
+	Free    int64   `json:"free"`
+	Percent float64 `json:"percent"`
 }
 
 // RegisterSysinfo 注册 sysinfo 处理器。
 func RegisterSysinfo(d *Dispatcher, agentVersion string) {
 	d.Register("sysinfo", func(_ *Command) *Result {
-		return &Result{OK: true, Result: CollectSysinfo(agentVersion).ToMap()}
+		// 与 Python runtime.py 一致：结果包一层 {"sysinfo": {...}}。
+		return &Result{OK: true, Result: map[string]any{"sysinfo": CollectSysinfo(agentVersion).ToMap()}}
 	})
 }
 
@@ -69,8 +77,13 @@ func CollectSysinfo(agentVersion string) *SysInfo {
 		OSVersion:     windowsVersion(),
 		Arch:          runtime.GOARCH,
 		Username:      currentUser(),
+		Sessions:      []any{},
 	}
 	info.CPUCount = runtime.NumCPU()
+	info.CPUPhysical = runtime.NumCPU()
+	info.CPUPercent = cpuSample.sample()
+	info.CPUMHz = cpuMHz()
+	info.CPUModel = cpuModel()
 	info.collectMemory()
 	info.collectDisks()
 	info.IPs = localIPs()
@@ -81,7 +94,7 @@ func CollectSysinfo(agentVersion string) *SysInfo {
 	return info
 }
 
-// QuickPayload 心跳用的廉价子集（sysinfo.py quick：cpu/mem/uptime）。
+// QuickPayload 心跳用的廉价子集（sysinfo.py quick：cpu/mem/uptime；字节单位）。
 func QuickPayload(agentVersion string) map[string]any {
 	payload := map[string]any{
 		"collected_at_ms": time.Now().UnixMilli(),
@@ -91,11 +104,15 @@ func QuickPayload(agentVersion string) map[string]any {
 	if boot := bootTimeMS(); boot > 0 {
 		payload["uptime_s"] = (time.Now().UnixMilli() - boot) / 1000
 	}
-	cpuPercent, memPercent, memUsed, memTotal := quickCPUMem()
+	cpuPercent, memPercent, _, memTotal, memAvail, swapTotal, swapPercent, ok := quickCPUMem()
 	payload["cpu_percent"] = cpuPercent
-	payload["mem_percent"] = memPercent
-	payload["mem_used_mb"] = memUsed
-	payload["mem_total_mb"] = memTotal
+	if ok {
+		payload["mem_total"] = memTotal
+		payload["mem_available"] = memAvail
+		payload["mem_percent"] = memPercent
+		payload["swap_total"] = swapTotal
+		payload["swap_percent"] = swapPercent
+	}
 	return payload
 }
 
@@ -145,62 +162,101 @@ func currentUser() string {
 }
 
 var (
-	memOnce    sync.Once
-	memTotalMB int64
-	memAvailMB int64
-	memErr     error
-	cpuSample  = newCPUSampler()
+	cpuSample = newCPUSampler()
+	// readMemoryStatus 每次采样都重新调用 GlobalMemoryStatusEx（内存热插拔/
+	// 虚拟机调整后不能沿用启动快照）；变量可被单测替换（单位：MiB）。
+	readMemoryStatus = globalMemoryStatus
 )
 
+func globalMemoryStatus() (totalMB, availMB int64, err error) {
+	type memoryStatusEx struct {
+		Length               uint32
+		DWMemoryLoad         uint32
+		TotalPhys            uint64
+		AvailPhys            uint64
+		TotalPageFile        uint64
+		AvailPageFile        uint64
+		TotalVirtual         uint64
+		AvailVirtual         uint64
+		AvailExtendedVirtual uint64
+	}
+	var ms memoryStatusEx
+	ms.Length = uint32(unsafe.Sizeof(ms))
+	r1, _, callErr := procGlobalMemorySt.Call(uintptr(unsafe.Pointer(&ms)))
+	if r1 == 0 {
+		return 0, 0, callErr
+	}
+	return int64(ms.TotalPhys / 1024 / 1024), int64(ms.AvailPhys / 1024 / 1024), nil
+}
+
+func memoryUsage() (totalMB, availMB, usedMB int64, percent float64, ok bool) {
+	total, avail, err := readMemoryStatus()
+	if err != nil {
+		log.Printf("内存采样失败: %v", err)
+		return 0, 0, 0, 0, false
+	}
+	if total <= 0 {
+		return 0, 0, 0, 0, false
+	}
+	if avail < 0 {
+		avail = 0
+	}
+	if avail > total {
+		avail = total
+	}
+	used := total - avail
+	return total, avail, used, float64(used) / float64(total) * 100, true
+}
+
 func (s *SysInfo) collectMemory() {
-	ensureMemory()
-	if memErr != nil {
-		log.Printf("内存采样失败: %v", memErr)
+	totalMB, availMB, _, percent, ok := memoryUsage()
+	if !ok {
 		return
 	}
-	s.MemTotalMB = memTotalMB
-	s.MemUsedMB = memTotalMB - memAvailMB
-	if memTotalMB > 0 {
-		s.MemPercent = float64(s.MemUsedMB) / float64(memTotalMB) * 100
-	}
+	const mib = 1024 * 1024
+	s.MemTotal = totalMB * mib
+	s.MemAvailable = availMB * mib
+	s.MemPercent = percent
 }
 
-func ensureMemory() {
-	memOnce.Do(func() {
-		type memoryStatusEx struct {
-			Length               uint32
-			DWMemoryLoad         uint32
-			TotalPhys            uint64
-			AvailPhys            uint64
-			TotalPageFile        uint64
-			AvailPageFile        uint64
-			TotalVirtual         uint64
-			AvailVirtual         uint64
-			AvailExtendedVirtual uint64
-		}
-		var ms memoryStatusEx
-		ms.Length = uint32(unsafe.Sizeof(ms))
-		r1, _, err := procGlobalMemorySt.Call(uintptr(unsafe.Pointer(&ms)))
-		if r1 == 0 {
-			memErr = err
-			return
-		}
-		memTotalMB = int64(ms.TotalPhys / 1024 / 1024)
-		memAvailMB = int64(ms.AvailPhys / 1024 / 1024)
-	})
-}
-
-// quickCPUMem 心跳用：CPU% 用窗口采样，内存直接读。
-func quickCPUMem() (cpuPercent, memPercent float64, memUsedMB, memTotalMBv int64) {
-	ensureMemory()
+// quickCPUMem 心跳用：CPU% 用窗口采样，内存实时读取（返回字节/百分比）。
+func quickCPUMem() (cpuPercent, memPercent float64, memUsed, memTotal, memAvail, swapTotal int64, swapPercent float64, ok bool) {
 	cpuPercent = cpuSample.sample()
-	if memTotalMB > 0 {
-		used := memTotalMB - memAvailMB
-		memUsedMB = used
-		memTotalMBv = memTotalMB
-		memPercent = float64(used) / float64(memTotalMB) * 100
+	totalMB, availMB, usedMB, percent, memOK := memoryUsage()
+	if !memOK {
+		return cpuPercent, 0, 0, 0, 0, 0, 0, false
 	}
-	return
+	const mib = 1024 * 1024
+	return cpuPercent, percent, usedMB * mib, totalMB * mib, availMB * mib, 0, 0, true
+}
+
+// cpuModel 读注册表 ProcessorNameString（与 Python _cpu_model 对齐）。
+func cpuModel() string {
+	k, err := registry.OpenKey(registry.LOCAL_MACHINE,
+		`HARDWARE\DESCRIPTION\System\CentralProcessor\0`, registry.QUERY_VALUE)
+	if err != nil {
+		return ""
+	}
+	defer k.Close()
+	name, _, err := k.GetStringValue("ProcessorNameString")
+	if err != nil {
+		return ""
+	}
+	return name
+}
+
+func cpuMHz() int64 {
+	k, err := registry.OpenKey(registry.LOCAL_MACHINE,
+		`HARDWARE\DESCRIPTION\System\CentralProcessor\0`, registry.QUERY_VALUE)
+	if err != nil {
+		return 0
+	}
+	defer k.Close()
+	mhz, _, err := k.GetIntegerValue("~MHz")
+	if err != nil {
+		return 0
+	}
+	return int64(mhz)
 }
 
 // cpuSampler 用 GetSystemTimes 的空闲/总计差值估 CPU%。
@@ -268,18 +324,19 @@ func (s *SysInfo) collectDisks() {
 			log.Printf("磁盘 %s 采样失败: %v", letter, err)
 			continue
 		}
-		const gb = 1024 * 1024 * 1024
 		used := total - free
 		pct := 0.0
 		if total > 0 {
 			pct = float64(used) / float64(total) * 100
 		}
 		s.Disks = append(s.Disks, diskInfo{
-			Device:      letter + ":",
-			TotalGB:     float64(total) / gb,
-			UsedGB:      float64(used) / gb,
-			FreeGB:      float64(free) / gb,
-			PercentUsed: pct,
+			Device:  letter + ":",
+			Mount:   path,
+			FSType:  "NTFS",
+			Total:   int64(total),
+			Used:    int64(used),
+			Free:    int64(free),
+			Percent: pct,
 		})
 	}
 }

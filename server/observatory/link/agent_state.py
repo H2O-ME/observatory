@@ -58,10 +58,15 @@ def apply_agent_report(
 
     if "agent_version" in body:
         update("agent_version", _clean(body.get("agent_version"), _AGENT_VERSION_LEN))
-    if "agent_impl" in body:
-        update("agent_impl", _clean(body.get("agent_impl"), 16).lower())
-    if "host_uid" in body:
-        update("host_uid", _clean(body.get("host_uid"), 64).upper())
+    if "agent_impl" in body or "host_uid" in body:
+        impl_raw = body.get("agent_impl", getattr(device, "agent_impl", "") or "")
+        host_raw = body.get("host_uid", getattr(device, "host_uid", "") or "")
+        impl = _clean(impl_raw, 16).lower()
+        host_uid = _clean(host_raw, 64).upper() if impl == "go" else ""
+        if "agent_impl" in body:
+            update("agent_impl", impl)
+        if "host_uid" in body:
+            update("host_uid", host_uid)
     if "boot_id" in body:
         previous = getattr(device, "boot_id", "") or ""
         boot_id = _clean(body.get("boot_id"), _BOOT_ID_LEN)
@@ -97,13 +102,19 @@ def _merge_sysinfo_report(device: Device, body: AgentReport) -> None:
     state = body.get("state")
     capture = state.get("capture") if isinstance(state, dict) else None
     if isinstance(capture, dict):
+        try:
+            sessions = int(capture.get("sessions") or 0)
+        except (TypeError, ValueError):
+            sessions = 0
+        workers_raw = capture.get("workers")
+        workers = [str(item)[:120] for item in workers_raw[:32]] if isinstance(workers_raw, list) else []
         device.sysinfo = {
             **(device.sysinfo or {}),
             "capture": {
                 "state": str(capture.get("state") or "")[:30],
                 "reason": str(capture.get("reason") or "")[:200],
-                "workers": capture.get("workers") if isinstance(capture.get("workers"), list) else [],
-                "sessions": int(capture.get("sessions") or 0),
+                "workers": workers,
+                "sessions": sessions,
                 "at_ms": now_ms(),
             },
         }

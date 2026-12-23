@@ -491,6 +491,15 @@ def write_chunk(path: Path, offset: int, data: bytes, truncate: bool, allow_writ
     if len(data) > MAX_WRITE_BYTES:
         raise FileOpError(f"单个分片超过 {MAX_WRITE_BYTES // (1024 * 1024)}MiB")
     offset = int(offset)
+    if offset < 0:
+        raise FileOpError("写入 offset 非法")
+    if truncate and offset > MAX_WRITE_SPAN_BYTES:
+        # truncate 后仍按 offset 定位写入：限制绝对跨度，避免凭超大 offset
+        # 在磁盘上制造巨型零填充/稀疏文件（与 Go 受控端同防护）。
+        raise FileOpError(
+            f"truncate 写入 offset {offset} 超过 "
+            f"{MAX_WRITE_SPAN_BYTES // (1024 * 1024)}MiB 上限"
+        )
     with _write_lock(path):
         try:
             current_size = path.stat().st_size if path.exists() else 0
@@ -549,6 +558,8 @@ def perform(
     started = now_ms()
     if op not in SUPPORTED_OPS:
         raise FileOpError(f"不支持的操作: {op}")
+    if not allow_write and op in {"mkdir", "delete", "rename", "copy", "move", "write"}:
+        raise FileOpError("服务器已禁用文件写入")
 
     if op == "drives":
         data = drives()

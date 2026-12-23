@@ -34,7 +34,7 @@ import (
 )
 
 // FALLBACK_VERSION 与 Python version.py 保持一致；正常取 exe 旁的 VERSION 文件。
-const FALLBACK_VERSION = "0.3.40"
+const FALLBACK_VERSION = "0.3.41"
 
 var versionRE = regexp.MustCompile(`^\d+\.\d+\.\d+$`)
 
@@ -144,7 +144,7 @@ func Build(console bool) (*App, error) {
 		shutdownCh:  make(chan struct{}),
 	}
 	a.execEnabled.Store(cfg.ExecEnabled())
-	a.fileWriteEnabled.Store(cfg.BoolSetting("file_write_enabled", true))
+	a.fileWriteEnabled.Store(cfg.FileWriteEnabled())
 
 	// 采屏 helper：console 模式在当前会话直接起子进程；服务模式跨会话拉进
 	// 交互式桌面（SYSTEM/Session 0 看不到用户桌面）。
@@ -201,7 +201,8 @@ func Build(console bool) (*App, error) {
 		AgentVersion:     version,
 		BootID:           bootID,
 		HeartbeatS:       cfg.HeartbeatIntervalS(),
-		PollIntervalS:    cfg.IntSetting("poll_interval_s", 5),
+		PollIntervalS:    cfg.PollIntervalS(),
+		ProbeBaseS:       time.Duration(cfg.TransportReprobeS()) * time.Second,
 		OnServerConfig:   a.applyServerConfig,
 		HeartbeatPayload: a.heartbeatPayload,
 		OnControl:        a.controlMgr.Submit,
@@ -270,7 +271,16 @@ func Build(console bool) (*App, error) {
 		},
 		CommitRestart: func() (lifecycle.RestartOutcome, error) {
 			if !a.tryMaintenance("restart") {
-				return lifecycle.RestartOutcome{}, fmt.Errorf("更新或卸载进行中，拒绝重启")
+				reason := "维护操作进行中，拒绝重启"
+				switch busy := a.maintenanceBusy(); busy {
+				case "update":
+					reason = "更新进行中，拒绝重启"
+				case "uninstall":
+					reason = "卸载进行中，拒绝重启"
+				case "restart":
+					reason = "已有重启正在进行中"
+				}
+				return lifecycle.RestartOutcome{}, fmt.Errorf("%s", reason)
 			}
 			registered, recovery := service.CommitRestart(
 				filepath.Join(paths.DataDir, "staging"),
@@ -282,7 +292,12 @@ func Build(console bool) (*App, error) {
 			}
 			return lifecycle.RestartOutcome{Registered: registered, Recovery: recovery}, nil
 		},
-		Exit: os.Exit,
+		Exit: func(code int) {
+			if a.Logger != nil {
+				a.Logger.Close()
+			}
+			os.Exit(code)
+		},
 		Emit: a.SendEvent,
 	})
 
@@ -414,18 +429,42 @@ func (a *App) uninstallAck(ctx context.Context, commandID string, helperPID int)
 	if err != nil {
 		return err
 	}
-	resp, err := a.client.Request(
-		ctx,
-		http.MethodPost,
-		"/api/v1/agent/uninstall/ack",
-		blob,
-		10*time.Second,
-		map[string]string{"Content-Type": "application/json"},
-	)
+	post := func() (*link.Response, error) {
+		return a.client.Request(
+			ctx,
+			http.MethodPost,
+			"/api/v1/agent/uninstall/ack",
+			blob,
+			10*time.Second,
+			map[string]string{"Content-Type": "application/json"},
+		)
+	}
+	resp, err := post()
 	if err != nil {
 		return err
 	}
-	return link.RaiseForStatus(resp, nil, "uninstall/ack")
+	if err := link.RaiseForStatus(resp, nil, "uninstall/ack"); err != nil {
+		return err
+	}
+	var parsed struct {
+		Settled     bool `json:"settled"`
+		Uninstalled bool `json:"uninstalled"`
+	}
+	if len(resp.Body) > 0 && json.Unmarshal(resp.Body, &parsed) == nil && !parsed.Settled && !parsed.Uninstalled {
+		// 服务端判定本次认证是旧令牌（轮转宽限期）：未结算也未标卸载。
+		// 重新注册取得当前令牌后再确认一次，避免本地删了数据服务端却仍挂
+		// running/unconfirmed 幽灵记录。
+		log.Printf("uninstall ack 未被服务端接受（旧令牌？），重新注册后重试")
+		if rerr := a.reEnroll(ctx); rerr != nil {
+			return fmt.Errorf("卸载回执重认证失败: %w", rerr)
+		}
+		resp, err = post()
+		if err != nil {
+			return err
+		}
+		return link.RaiseForStatus(resp, nil, "uninstall/ack")
+	}
+	return nil
 }
 
 // reEnroll 单飞重注册：enroll → 新令牌/线路原子写盘 → 广播载体重连。
@@ -462,9 +501,10 @@ func (a *App) reEnroll(ctx context.Context) error {
 	}
 	if err := a.Config.Save(a.Paths); err != nil {
 		a.mu.Unlock()
-		// 令牌写盘失败是 0.3.10 级别事故：宁可让本轮重注册标记失败重试，
-		// 也不能让内存 token 当作已持久化继续跑。
-		a.client.SetToken("")
+		// 令牌写盘失败不能把 client 的新令牌清空：服务端已经轮换，旧令牌即将
+		// 过期；清空会让设备既无当前令牌又无 proof 而永久失联。保留内存态
+		// 新令牌继续工作，返回错误让上层重试落盘/重注册。
+		log.Printf("新令牌写盘失败（保留内存令牌继续工作）: %v", err)
 		return fmt.Errorf("新令牌写盘失败: %w", err)
 	}
 	a.mu.Unlock()
@@ -490,7 +530,7 @@ func (a *App) applyServerConfigLocked(raw map[string]any) bool {
 	if len(raw) == 0 {
 		return false
 	}
-	wasControlEnabled := a.Config.BoolSetting("control_enabled", true)
+	wasControlEnabled := a.Config.ControlEnabled()
 	changed := false
 	for key := range config.DefaultSettings() {
 		value, ok := raw[key]
@@ -504,8 +544,8 @@ func (a *App) applyServerConfigLocked(raw map[string]any) bool {
 	}
 	if changed {
 		a.execEnabled.Store(a.Config.ExecEnabled())
-		a.fileWriteEnabled.Store(a.Config.BoolSetting("file_write_enabled", true))
-		if wasControlEnabled && !a.Config.BoolSetting("control_enabled", true) && a.controlMgr != nil {
+		a.fileWriteEnabled.Store(a.Config.FileWriteEnabled())
+		if wasControlEnabled && !a.Config.ControlEnabled() && a.controlMgr != nil {
 			// 管理员关闭实时控制：进行中的会话必须立刻结束（服务端同时撤销
 			// grant 并关闭观看端；这里是受控端自己的纵深防御）。
 			a.controlMgr.SubmitStop("", "control_disabled")

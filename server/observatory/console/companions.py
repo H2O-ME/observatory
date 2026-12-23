@@ -38,7 +38,13 @@ def is_companion_of(candidate: Any, host: Any) -> bool:
     if getattr(candidate, "uninstalled_at_ms", None):
         return False
     host_uid = str(getattr(host, "uid", "") or "").strip().upper()
-    return bool(host_uid) and go_host_uid(candidate) == host_uid
+    if not host_uid:
+        return False
+    # UID 必须是 <host_uid>-G：仅凭自报 host_uid 不能挂到任意主机上。
+    cand_uid = str(getattr(candidate, "uid", "") or "").strip().upper()
+    if cand_uid != host_uid + GO_UID_SUFFIX:
+        return False
+    return go_host_uid(candidate) == host_uid
 
 
 async def companions_of(session: AsyncSession, host_device: Any) -> list[Device]:
@@ -70,6 +76,9 @@ async def host_of_go(session: AsyncSession, go_device: Any) -> Device | None:
 
     host_uid = go_host_uid(go_device)
     if not host_uid:
+        return None
+    go_uid = str(getattr(go_device, "uid", "") or "").strip().upper()
+    if go_uid != host_uid + GO_UID_SUFFIX:
         return None
     rows = list(
         (await session.execute(select(Device).where(Device.agent_impl != "go"))).scalars().all()

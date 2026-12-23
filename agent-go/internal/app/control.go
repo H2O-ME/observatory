@@ -42,5 +42,5 @@ func (a *App) controlMaxWidth() int {
 func (a *App) controlEnabled() bool {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	return a.Config.BoolSetting("control_enabled", true)
+	return a.Config.ControlEnabled()
 }

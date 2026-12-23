@@ -131,6 +131,54 @@ func TestOutboxOverflowDropsOldestByBytes(t *testing.T) {
 	}
 }
 
+func TestOutboxEvictionClearsAnchor(t *testing.T) {
+	s, _ := openTemp(t)
+	// 手工构造"锚点指向仍留在队列里的条目"（服务端确认点未命中队列时可能出现）。
+	s.mu.Lock()
+	s.st.Outbox = []*envelope.Envelope{mkEnv("anchor", "event")}
+	s.st.LastAckID = "anchor"
+	s.mu.Unlock()
+	original := maxOutboxBytes
+	maxOutboxBytes = 300
+	t.Cleanup(func() { maxOutboxBytes = original })
+	for i := 0; i < 5; i++ {
+		entry := envelope.NewEnvelope("event", map[string]any{"pad": strings.Repeat("x", 120)}, 1000, fmt.Sprintf("big-%d", i))
+		if err := s.EnqueueOutbox(entry); err != nil {
+			t.Fatal(err)
+		}
+	}
+	snap := s.Snapshot()
+	if snap.LastAckID != "" {
+		t.Fatalf("锚点条目被溢出淘汰后锚点应清空，实际 %q", snap.LastAckID)
+	}
+	found := false
+	for _, e := range snap.Outbox {
+		if e.ID == "anchor" {
+			found = true
+		}
+	}
+	if found {
+		t.Fatal("锚点条目应已被淘汰")
+	}
+}
+
+func TestDiscardClearsAnchor(t *testing.T) {
+	s, _ := openTemp(t)
+	if err := s.EnqueueOutbox(mkEnv("anchor", "result")); err != nil {
+		t.Fatal(err)
+	}
+	s.mu.Lock()
+	s.st.LastAckID = "anchor"
+	s.mu.Unlock()
+	if err := s.Discard("anchor"); err != nil {
+		t.Fatal(err)
+	}
+	snap := s.Snapshot()
+	if snap.LastAckID != "" || len(snap.Outbox) != 0 {
+		t.Fatalf("Discard 锚点条目后应清空锚点: %+v", snap)
+	}
+}
+
 func TestCorruptStateQuarantined(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "agent-state.json")

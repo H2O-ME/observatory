@@ -97,6 +97,7 @@ async def load_device(
     *,
     settings: Any,
     allow_uninstalled: bool = False,
+    allow_history: bool = True,
 ) -> Device | None:
     """Resolve *token* to the live ORM row, or ``None`` when it is unknown.
 
@@ -118,6 +119,8 @@ async def load_device(
         )
     ).scalars().first()
     if device is None:
+        if not allow_history:
+            return None
         device = await _history_device(session, digest, settings=settings)
     if device is None:
         return None
@@ -126,12 +129,16 @@ async def load_device(
     return device
 
 
-async def resolve_device(session: AsyncSession, token: str, *, settings: Any) -> ResolvedDevice | None:
+async def resolve_device(
+    session: AsyncSession, token: str, *, settings: Any, allow_history: bool = True
+) -> ResolvedDevice | None:
     """:func:`load_device` projected into a detached snapshot (carrier use)."""
 
-    device = await load_device(session, token, settings=settings)
+    device = await load_device(session, token, settings=settings, allow_history=allow_history)
     if device is None:
         return None
+    digest = _digest((token or "").strip(), settings.secret_key)
+    matched = MATCH_CURRENT if digest == str(device.token_hash or "") else MATCH_HISTORY
     return ResolvedDevice(
         device_id=int(device.id),
         uid=str(device.uid or ""),
@@ -140,6 +147,7 @@ async def resolve_device(session: AsyncSession, token: str, *, settings: Any) ->
         agent_version=str(device.agent_version or ""),
         boot_id=str(device.boot_id or ""),
         settings=dict(device.settings or {}),
+        matched=matched,
     )
 
 

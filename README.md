@@ -3,7 +3,7 @@
 </p>
 
 <p align="center">
-  <a href="VERSION"><img src="https://img.shields.io/badge/version-0.3.40-111111?style=flat-square" alt="version"></a>
+  <a href="VERSION"><img src="https://img.shields.io/badge/version-0.3.41-111111?style=flat-square" alt="version"></a>
   <img src="https://img.shields.io/badge/Python-3.12-3776AB?style=flat-square&amp;logo=python&amp;logoColor=white" alt="Python 3.12">
   <img src="https://img.shields.io/badge/React-18-61DAFB?style=flat-square&amp;logo=react&amp;logoColor=06181f" alt="React 18">
   <img src="https://img.shields.io/badge/Docker-GHCR-2496ED?style=flat-square&amp;logo=docker&amp;logoColor=white" alt="Docker / GHCR">
@@ -22,11 +22,11 @@
 
 Observatory 是一套自托管的设备观测与远程管理系统。控制服务器负责设备入网、在线判定、画面与文件、控制命令；Windows 受控端在已登录的桌面会话中采集屏幕；控制台把设备墙、实时画面、时间线、文件和命令收在同一处。
 
-它面向的是**自己拥有或明确获授权的 Windows 设备**：办公室工作站、测试机、展厅演示机。安装需要一次性令牌；实时控制是显式、带 TTL、可撤销的会话。
+它面向的是**自己拥有或明确获授权的 Windows 设备**：办公室工作站、测试机、展厅演示机。安装无需一次性令牌（默认开放注册，可选部署准入密钥 `OBS_ENROLL_KEY`）；实时控制是显式、带 TTL、可撤销的会话。
 
 ## 先看真实状态
 
-- 当前版本：**0.3.40**，根目录 [`VERSION`](VERSION) 是唯一来源。
+- 当前版本：**0.3.41**，根目录 [`VERSION`](VERSION) 是唯一来源。
 - 只读健康检查（部署后自检用，域名换成你自己的控制台域名）：
 
 ```bash
@@ -46,7 +46,7 @@ curl -s https://<console-host>/api/v1/health
 | 文件管理 | 驱动器、列目录、新建、改名、复制、移动、删除、搜索、按 1 MiB 分片读写（支持任意大小文件） |
 | 自动更新 | 安装一次后上传新包即自动替换；sha256 + 预检 + 失败回滚，无 UAC |
 | 远程卸载 | SYSTEM 自我清理，不弹 UAC；失败可观测并保持在线 |
-| 一次性安装令牌 | 单次使用、TTL（控制台设置，默认 24 小时）、绑定首台设备、可撤销 |
+| 开放注册与部署准入 | 安装无需任何令牌；服务端可配置部署准入密钥 `OBS_ENROLL_KEY` 限制新设备接入 |
 
 ## 为什么不是又一个远程桌面
 

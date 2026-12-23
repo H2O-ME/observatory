@@ -116,6 +116,7 @@ async def link_ws(websocket: WebSocket) -> None:
         device_reporter=make_agent_report_reporter(websocket.app),
         update_offer_provider=getattr(websocket.app.state, "update_offer_provider", None),
         event_sink=getattr(websocket.app.state, "agent_event_sink", None),
+        credential_current=identity.matched == "current",
     )
     await registry.register(identity.device_id, session)
     session.note_carrier("ws", PROTOCOL_VERSION)

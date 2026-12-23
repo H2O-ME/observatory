@@ -52,6 +52,8 @@ tmp_analysis
 .win-smoke
 .w0probe
 .tmp_pip
+.tmp-scan
+.tmp-agent-data
 .zcode
 pytest-cache-files-*
 await_deploy.sh

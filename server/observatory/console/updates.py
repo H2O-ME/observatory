@@ -267,7 +267,7 @@ class PackageService:
             if not is_newer(package.version, device.agent_version or "0.0.0"):
                 return None
             return self.update_payload(package)
-        if "update" in go_features(values.get("go_features", "")):
+        if await _go_update_owns(session, device, values):
             return None
         if not update_rollout_allows(values, str(device.uid or "")):
             return None
@@ -282,6 +282,28 @@ class PackageService:
         if not is_newer(package.version, device.agent_version or "0.0.0"):
             return None
         return self.update_payload(package)
+
+
+async def _go_update_owns(session: AsyncSession, device: Device, effective: dict[str, Any]) -> bool:
+    """True only when go_features=update is backed by a ready Go companion.
+
+    The flag alone is not ownership: if the companion is offline/old/missing we
+    must keep the Python host updateable (same pre-dispatch fallback rule as
+    command routing), otherwise such hosts silently stop receiving updates.
+    """
+
+    if "update" not in go_features(effective.get("go_features", "")):
+        return False
+    from . import devices as devices_module  # noqa: PLC0415
+
+    found = await devices_module._go_companion_device(session, device)
+    if found is None:
+        return False
+    companion = found[0]
+    floor = devices_module._GO_FEATURE_MIN_VERSION.get("update", "0.3.37")
+    # 只要同机 Go 伴生存在且版本支持 update 就属于 Go（离线期间等它回来，
+    # 不会双端同时更新）；伴生被卸载/删除或版本过旧则回退 Python 自动更新。
+    return devices_module._go_version_at_least(str(companion.agent_version or ""), floor)
 
 
 def service(request: Request) -> PackageService:
@@ -358,7 +380,14 @@ async def update_status(
         latest_tuple = parse_version(latest)
         for device in devices:
             # Go 受控端不走上游安装包更新；灰度期间未入名单的设备也不在推送范围。
-            if presence.is_go_agent(device) or not update_rollout_allows(values, str(device.uid or "")):
+            if presence.is_go_agent(device):
+                continue
+            effective = await store().effective(session, device.settings or {})
+            if not update_rollout_allows(effective, str(device.uid or "")):
+                continue
+            if await _go_update_owns(session, device, effective):
+                # update 当前确实由就绪的同机 Go 伴生执行：Python 主机不再收
+                # offer，也不能继续拿 Python 最新包把它标成 outdated。
                 continue
             try:
                 if parse_version(device.agent_version or "0.0.0") < latest_tuple:

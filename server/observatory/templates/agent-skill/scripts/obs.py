@@ -348,9 +348,14 @@ def cmd_files(args: argparse.Namespace) -> None:
     body: dict = {"op": args.op}
     if args.path:
         body["path"] = args.path
-    if args.arg:
-        body["to"] = args.arg  # rename/copy/move 的目标；其余 op 忽略
-    if args.query:
+    if args.op == "search":
+        # agent 的 search 读 payload["pattern"]；命令行第二个参数/--query 都作为 pattern。
+        pattern = args.query or args.arg or ""
+        if pattern:
+            body["pattern"] = pattern
+    elif args.arg:
+        body["target"] = args.arg  # rename/copy/move 的目标；其余 op 忽略
+    if args.query and args.op != "search":
         body["query"] = args.query
     payload = call("POST", f"/api/v1/devices/{_uid(args.device)}/files/op", body)
     data = payload.get("data") or payload  # 双层 data：envelope.data.data
@@ -392,16 +397,18 @@ def cmd_put(args: argparse.Namespace) -> None:
 
     device = _uid(args.device)
     size = os.path.getsize(args.local)
+    # 空本地文件也要发一次请求（创建/清空远端文件）：首片强制 truncate=true。
+    want_truncate = bool(args.truncate) or size == 0
     with open(args.local, "rb") as handle:
         offset = 0
         first = True
         while True:
             chunk = handle.read(CHUNK)
-            if not chunk and not (first and args.truncate):
+            if not chunk and not (first and want_truncate):
                 break
             url = (
                 f"{BASE}/api/v1/devices/{device}/files/raw?path={urllib.parse.quote(args.remote)}"
-                f"&offset={offset}&truncate={'true' if (args.truncate and first) else 'false'}"
+                f"&offset={offset}&truncate={'true' if (first and want_truncate) else 'false'}"
             )
             status, _, payload = http_raw("PUT", url, chunk, headers={"Content-Type": "application/octet-stream"})
             if status >= 400:
@@ -494,7 +501,7 @@ def cmd_audit(args: argparse.Namespace) -> None:
 def _dangerous(kind: str, args: argparse.Namespace) -> None:
     if not args.yes:
         raise CliError(2, f"{kind} 是破坏性操作——确认请加 --yes")
-    created, row = _submit(args.uid, {"type": kind, "payload": {}})
+    created, row = _submit(args.uid, {"type": kind, "payload": {}, "confirm": True})
     row = _wait_terminal(args.uid, str(row["id"]), 90)
     raise CliError(0 if row.get("status") == "ok" else 4, f"{kind} status={row.get('status')} error={row.get('error')}")
 
@@ -539,10 +546,14 @@ def cmd_raw(args: argparse.Namespace) -> None:
 
 # --------------------------------------------------------------- 装配 ---
 def build_parser() -> argparse.ArgumentParser:
+    # 子命令上的副本用 SUPPRESS：否则子 parser 的默认 False 会覆盖主 parser
+    # 在前面解析到的 --json/--allow-private。
     common = argparse.ArgumentParser(add_help=False)
-    common.add_argument("--allow-private", action="store_true", help="放行私网/环回地址（也可用环境变量 OBS_ALLOW_PRIVATE=1）")
-    common.add_argument("--json", action="store_true", help="机器可读 JSON 输出")
-    parser = argparse.ArgumentParser(description="Observatory 控制台 CLI（退出码：0 成功/3 认证/4 远端失败/5 网络服务端）", parents=[common])
+    common.add_argument("--allow-private", action="store_true", default=argparse.SUPPRESS, help="放行私网/环回地址（也可用环境变量 OBS_ALLOW_PRIVATE=1）")
+    common.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="机器可读 JSON 输出")
+    parser = argparse.ArgumentParser(description="Observatory 控制台 CLI（退出码：0 成功/3 认证/4 远端失败/5 网络服务端）")
+    parser.add_argument("--allow-private", action="store_true", default=False, help="放行私网/环回地址（也可用环境变量 OBS_ALLOW_PRIVATE=1）")
+    parser.add_argument("--json", action="store_true", default=False, help="机器可读 JSON 输出")
     sub = parser.add_subparsers(dest="cmd", required=True)
 
     def add(name: str, **kwargs: object) -> argparse.ArgumentParser:
@@ -605,8 +616,8 @@ def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
     global ALLOW_PRIVATE, JSON_MODE
-    ALLOW_PRIVATE = ALLOW_PRIVATE or bool(args.allow_private)
-    JSON_MODE = bool(args.json)
+    ALLOW_PRIVATE = ALLOW_PRIVATE or bool(getattr(args, "allow_private", False))
+    JSON_MODE = JSON_MODE or bool(getattr(args, "json", False))
     if ALLOW_PRIVATE:
         print("[warn] 已放行私网/保留地址（仅限本机代理 fake-ip 或内网控制台场景）", file=sys.stderr)
     try:

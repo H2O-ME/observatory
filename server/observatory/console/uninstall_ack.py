@@ -59,6 +59,7 @@ async def confirm_uninstall(
     stage: str = "confirmed",
     helper_pid: int | None = None,
     ip: str = "",
+    credential_current: bool = True,
 ) -> dict[str, Any]:
     """Settle the uninstall command and record the lifecycle fact.
 
@@ -76,8 +77,22 @@ async def confirm_uninstall(
     ambiguous = False
     settled = False
     refused = False
+    outcome: Any = None
 
-    if journal is not None:
+    if journal is not None and not credential_current:
+        # 旧令牌仅在轮转宽限期内可认证；重装/轮转后旧令牌的 ACK 不能结算任何
+        # 命令（尤其不能用无 command_id 的 legacy 路径命中新卸载任务）。
+        log_event(
+            log,
+            logging.WARNING,
+            "uninstall.ack_stale_credential",
+            device_id=int(device.id),
+            uid=str(device.uid or ""),
+            command_id=resolved_id or "",
+            source=source,
+            ip=ip,
+        )
+    elif journal is not None:
         if resolved_id:
             # S1：结算绑定认证设备。command_id 来自设备自报的载荷，只有 commands
             # 行的 device_id 同时等于这台设备时才算数；``refused`` 说明该命令属于
@@ -134,6 +149,47 @@ async def confirm_uninstall(
         )
 
     previous_uninstalled = device.uninstalled_at_ms
+    already_uninstalled = bool(previous_uninstalled)
+    record = getattr(outcome, "record", None)
+    record_status = str(getattr(record, "status", "") or "")
+    record_kind = str(getattr(record, "kind", "") or "")
+    # 只有真实卸载证据才推进设备生命周期：
+    # - settled：本次把 open 命令结算成 ok；
+    # - already_uninstalled：已确认过的幂等重试（如响应丢失后重发）；
+    # - 崩溃恢复：命令此前已由 ACK 结算为 ok，且本次用**当前**令牌认证。
+    # 关键：重装会把 uninstalled_at_ms 清空、旧令牌进入轮转宽限期；旧 ACK 重放
+    # 或 uninstall_failed 之后迟到的 ACK（命令为 error）绝不能再次把活跃设备
+    # 标成已卸载并踢下线。崩溃恢复分支还必须确认记录本身是一条卸载命令。
+    apply_lifecycle = settled or already_uninstalled or (
+        not refused
+        and not ambiguous
+        and credential_current
+        and record_kind == "uninstall"
+        and record_status == "ok"
+    )
+    if not apply_lifecycle:
+        log_event(
+            log,
+            logging.WARNING,
+            "uninstall.ack_ignored",
+            device_id=int(device.id),
+            uid=str(device.uid or ""),
+            command_id=resolved_id or "",
+            command_status=record_status,
+            credential_current=bool(credential_current),
+            source=source,
+            ip=ip,
+        )
+        return {
+            "command_id": resolved_id or "",
+            "settled": False,
+            "uninstalled": False,
+            "ambiguous": ambiguous,
+            "refused": False,
+            "record_removed": False,
+            "purge_pending": bool(device.purge_pending_at_ms),
+        }
+
     if not previous_uninstalled:
         device.uninstalled_at_ms = now_ms()
         await session.commit()
@@ -217,7 +273,7 @@ async def confirm_uninstall(
     return {
         "command_id": resolved_id or "",
         "settled": settled,
-        "uninstalled": True,
+        "uninstalled": bool(device.uninstalled_at_ms),
         "ambiguous": ambiguous,
         "refused": False,
         # The record is removed by the cleanup pass, not by this call.
@@ -263,6 +319,9 @@ async def uninstall_ack(
     stage = str(payload.get("stage") or "confirmed")[:32]
     raw_pid = payload.get("helper_pid")
     helper_pid = int(raw_pid) if isinstance(raw_pid, int) and raw_pid > 0 else None
+    matched_credential = await device_auth.match_credential(
+        session, device, token, settings=request.app.state.settings
+    )
 
     result = await confirm_uninstall(
         request.app,
@@ -273,6 +332,7 @@ async def uninstall_ack(
         stage=stage,
         helper_pid=helper_pid,
         ip=client_ip(request),
+        credential_current=matched_credential == device_auth.MATCH_CURRENT,
     )
     if result.get("refused"):
         # 认证通过但命令不属于本机：这是跨设备伪造（S1），必须明确拒绝且零副作用。

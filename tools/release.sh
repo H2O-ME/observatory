@@ -11,15 +11,16 @@
 set -Eeuo pipefail
 cd "$(git rev-parse --show-toplevel 2>/dev/null || echo .)"
 
-git diff --quiet || { echo "工作树有未提交改动，先 commit/stash" >&2; exit 1; }
+# 检查全部未提交内容（staged、unstaged 与未跟踪文件），避免发布提交混入杂物。
+[[ -z "$(git status --porcelain)" ]] || { echo "工作树有未提交改动（含已暂存/未跟踪），先 commit/stash" >&2; exit 1; }
 [[ "$(git rev-parse --abbrev-ref HEAD)" == "main" ]] || { echo "只允许从 main 发布" >&2; exit 1; }
 git fetch --quiet origin 2>/dev/null || true
 [[ "$(git rev-list --count HEAD..origin/main)" == "0" ]] || { echo "本地落后 origin/main，先 pull --rebase" >&2; exit 1; }
 
 if [[ "${2:-}" != "--force" ]]; then
   last_tag="$(git describe --tags --abbrev=0 2>/dev/null || true)"
-  if [[ -n "$last_tag" ]] && ! git diff --name-only "$last_tag"..HEAD -- agent | grep -q .; then
-    echo "自 $last_tag 以来 agent/ 无改动：按约定不发新版本号。" >&2
+  if [[ -n "$last_tag" ]] && ! git diff --name-only "$last_tag"..HEAD -- agent agent-go | grep -q .; then
+    echo "自 $last_tag 以来 agent/ 与 agent-go/ 均无改动：按约定不发新版本号。" >&2
     echo "直接 push main 即可部署服务端/webui（镜像按 latest+sha）。确需发版：tools/release.sh <bump> --force" >&2
     exit 1
   fi
@@ -44,6 +45,11 @@ python tools/set_version.py "$v" >/dev/null
 python tools/set_version.py --check >/dev/null
 VER="$(tr -d '[:space:]' < VERSION)"
 TAG="v$VER"
+
+# 发布令牌必须在修改版本/提交/打 tag 之前校验：缺令牌时不留半成品 release 状态。
+TOKEN="${SHENMI_GITHUB_TOKEN:-}"
+[[ -z "$TOKEN" && -f .localdata/github-token ]] && TOKEN="$(tr -d '[:space:]' < .localdata/github-token)"
+[[ -n "$TOKEN" ]] || { echo "缺发布令牌：设置 SHENMI_GITHUB_TOKEN 或写入 .localdata/github-token" >&2; exit 1; }
 
 git add -u
 git commit -q -m "chore(release): $TAG"

@@ -82,6 +82,9 @@ type Config struct {
 	Protocol           int            `json:"protocol"`
 	EnrollKey          string         `json:"enroll_key,omitempty"`
 	LastAckID          string         `json:"last_ack_id,omitempty"`
+	// SavedAtMS 最近一次 Save 的毫秒时间戳：主配置/回退文件比较新旧，
+	// 主文件轮换失败时重启仍能选中较新的回退令牌。
+	SavedAtMS int64 `json:"saved_at_ms,omitempty"`
 }
 
 // Paths 数据根与各文件路径（env OBS_PROGRAM_DATA 整体替换 ProgramData 根）。
@@ -144,8 +147,9 @@ func NewDeviceUID() (string, error) {
 func Load(p Paths) (*Config, error) {
 	// BaseUrls 留空交给 normalize：env OBS_BASE_URLS 覆盖优先于内置默认。
 	cfg := &Config{Settings: DefaultSettings(), Protocol: Protocol}
-	if raw := readPrimaryConfig(p.ConfigPath); raw != nil {
-		if blob, err := json.Marshal(raw); err == nil {
+	primaryRaw := readPrimaryConfig(p.ConfigPath)
+	if primaryRaw != nil {
+		if blob, err := json.Marshal(primaryRaw); err == nil {
 			loaded := &Config{Settings: DefaultSettings(), Protocol: Protocol}
 			if json.Unmarshal(blob, loaded) == nil {
 				cfg = loaded
@@ -154,20 +158,30 @@ func Load(p Paths) (*Config, error) {
 	}
 	// 主配置缺 token / 准入码（含主路径缺失、损坏、暂时读不了）时从安装目录
 	// fallback 回补：否则一次失败的更新重启会让设备永久失忆（Python 0.3.11）。
-	if cfg.Token == "" || cfg.EnrollKey == "" {
-		if fb := readConfigObject(p.FallbackPath); fb != nil {
-			if cfg.Token == "" && strValue(fb, "token") != "" {
+	// 另外主配置可能比 fallback 旧（主文件 .bak 轮换失败后新令牌只写进了
+	// fallback）：按 saved_at_ms 选择较新者，避免重启读回旧令牌。
+	if fb := readConfigObject(p.FallbackPath); fb != nil {
+		primarySaved := int64Value(primaryRaw, "saved_at_ms")
+		fallbackSaved := int64Value(fb, "saved_at_ms")
+		fallbackNewer := fallbackSaved > primarySaved
+		if cfg.Token == "" || cfg.EnrollKey == "" || fallbackNewer {
+			if (cfg.Token == "" || fallbackNewer) && strValue(fb, "token") != "" {
 				cfg.Token = strValue(fb, "token")
 			}
-			if cfg.EnrollKey == "" && strValue(fb, "enroll_key") != "" {
+			if (cfg.EnrollKey == "" || fallbackNewer) && strValue(fb, "enroll_key") != "" {
 				cfg.EnrollKey = strValue(fb, "enroll_key")
 			}
-			if cfg.DeviceUID == "" && strValue(fb, "device_uid") != "" {
+			if (cfg.DeviceUID == "" || fallbackNewer) && strValue(fb, "device_uid") != "" {
 				cfg.DeviceUID = strValue(fb, "device_uid")
 			}
-			if len(cfg.BaseUrls) == 0 && fb["base_urls"] != nil {
+			if (len(cfg.BaseUrls) == 0 || fallbackNewer) && fb["base_urls"] != nil {
 				if err := json.Unmarshal(mustMarshal(fb["base_urls"]), &cfg.BaseUrls); err != nil {
 					cfg.BaseUrls = nil
+				}
+			}
+			if fallbackNewer {
+				if saved := int64Value(fb, "saved_at_ms"); saved > cfg.SavedAtMS {
+					cfg.SavedAtMS = saved
 				}
 			}
 		}
@@ -182,6 +196,9 @@ func mustMarshal(value any) []byte {
 }
 
 func strValue(obj map[string]any, key string) string {
+	if obj == nil {
+		return ""
+	}
 	value, ok := obj[key]
 	if !ok || value == nil {
 		return ""
@@ -190,6 +207,28 @@ func strValue(obj map[string]any, key string) string {
 		return text
 	}
 	return fmt.Sprintf("%v", value)
+}
+
+func int64Value(obj map[string]any, key string) int64 {
+	if obj == nil {
+		return 0
+	}
+	switch value := obj[key].(type) {
+	case float64:
+		return int64(value)
+	case int64:
+		return value
+	case json.Number:
+		if i, err := value.Int64(); err == nil {
+			return i
+		}
+	case string:
+		var out int64
+		if _, err := fmt.Sscanf(value, "%d", &out); err == nil {
+			return out
+		}
+	}
+	return 0
 }
 
 func parseConfigObject(raw []byte) (map[string]any, bool) {
@@ -365,7 +404,38 @@ func (c *Config) HeartbeatIntervalS() int64 {
 }
 
 // ExecEnabled 远程执行门控（阶段 1 的 exec 开关）。
-func (c *Config) ExecEnabled() bool { return c.BoolSetting("exec_enabled", false) }
+func (c *Config) ExecEnabled() bool { return c.TruthySetting("exec_enabled", false) }
+
+// FileWriteEnabled 文件写入门控（字符串/数字布尔同样识别，避免 "false" 被当默认 true）。
+func (c *Config) FileWriteEnabled() bool { return c.TruthySetting("file_write_enabled", true) }
+
+// ControlEnabled 实时控制总开关（同上）。
+func (c *Config) ControlEnabled() bool { return c.TruthySetting("control_enabled", true) }
+
+// PollIntervalS HTTP 长轮询间隔，钳 1..300（Python MIN_HTTP_ROUND_S 语义）。
+func (c *Config) PollIntervalS() int64 {
+	v := c.IntSetting("poll_interval_s", 5)
+	if v < 1 {
+		v = 1
+	}
+	if v > 300 {
+		v = 300
+	}
+	return v
+}
+
+// TransportReprobeS HTTP 载体稳定后向上探测 WS 的起始间隔（秒），钳 30..3600
+// （服务端 settings_spec transport_reprobe_s 范围）。
+func (c *Config) TransportReprobeS() int64 {
+	v := c.IntSetting("transport_reprobe_s", 120)
+	if v < 30 {
+		v = 30
+	}
+	if v > 3600 {
+		v = 3600
+	}
+	return v
+}
 
 // Save 原子写：tmp + Flush → 旧文件 rename 成 .bak → tmp rename 回正名；
 // 随后 icacls 限 SYSTEM+Administrators（Python config.py:186-249 同语义）。
@@ -373,6 +443,7 @@ func (c *Config) ExecEnabled() bool { return c.BoolSetting("exec_enabled", false
 func (c *Config) Save(p Paths) error {
 	// 敏感键不落盘（Python SECRET_KEYS 语义）；内存态保留，仅持久化视图过滤。
 	sanitized := *c
+	sanitized.SavedAtMS = time.Now().UnixMilli()
 	sanitized.Settings = make(map[string]any, len(c.Settings))
 	for key, value := range c.Settings {
 		lower := strings.ToLower(key)

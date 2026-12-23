@@ -130,16 +130,26 @@ def _transport_of(carrier: str | None) -> str:
 def _effective_capture(capture: Mapping[str, Any] | None, settings: Settings, now: int) -> dict[str, Any] | None:
     if not isinstance(capture, Mapping):
         return None
-    reported = int(capture.get("at_ms") or 0)
+    try:
+        reported = int(capture.get("at_ms") or 0)
+    except (TypeError, ValueError):
+        return None
     # Missing/zero at_ms is stale by definition: an untimestamped health report
     # must never keep capabilities alive forever.
     if not reported or now - reported > settings.capture_stale_ms:
         return None
+    workers_raw = capture.get("workers")
+    workers = [str(item)[:120] for item in workers_raw[:32]] if isinstance(workers_raw, list) else []
+    sessions_raw = capture.get("sessions")
+    try:
+        sessions = int(sessions_raw) if sessions_raw is not None else None
+    except (TypeError, ValueError):
+        sessions = None
     return {
-        "state": str(capture.get("state") or ""),
-        "reason": str(capture.get("reason") or ""),
-        "sessions": capture.get("sessions"),
-        "workers": list(capture.get("workers") or []),
+        "state": str(capture.get("state") or "")[:30],
+        "reason": str(capture.get("reason") or "")[:200],
+        "sessions": sessions,
+        "workers": workers,
         "at_ms": reported,
     }
 

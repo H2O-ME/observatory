@@ -39,6 +39,8 @@ class DeviceIdentity:
     agent_version: str = ""
     boot_id: str = ""
     settings: Mapping[str, Any] = field(default_factory=dict)
+    #: "current" or "history" (token-rotation grace window); see device_auth.
+    matched: str = "current"
 
 
 @runtime_checkable
@@ -104,6 +106,7 @@ class DatabaseDeviceDirectory:
             agent_version=resolved.agent_version,
             boot_id=resolved.boot_id,
             settings=resolved.settings,
+            matched=resolved.matched,
         )
 
 
@@ -195,16 +198,32 @@ class LinkRegistry:
             self._sessions[key] = session
             return session, current
 
-    async def unregister(self, device_id: int, session: Any | None = None) -> bool:
+    async def unregister(
+        self, device_id: int, session: Any | None = None, *, close: bool = True
+    ) -> bool:
         key = int(device_id)
+        removed: Any | None = None
         with self._lock:
             current = self._sessions.get(key)
             if current is None:
                 return False
             if session is not None and current is not session:
                 return False
-            self._sessions.pop(key, None)
+            removed = self._sessions.pop(key, None)
         log_event(log, logging.DEBUG, "registry.unregistered", device_id=key)
+        if close and removed is not None:
+            closer = getattr(removed, "close", None)
+            if callable(closer):
+                try:
+                    await closer(code=4000, reason="unregistered")
+                except Exception as exc:  # noqa: BLE001 - unregister must still succeed
+                    log_event(
+                        log,
+                        logging.WARNING,
+                        "registry.close_failed",
+                        device_id=key,
+                        error=str(exc),
+                    )
         return True
 
     def touch(self, device_id: int) -> None:

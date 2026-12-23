@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 )
@@ -102,6 +103,35 @@ func TestClientRotatesOnTransportError(t *testing.T) {
 	if resp.Status != 200 {
 		t.Fatalf("status: %d", resp.Status)
 	}
+}
+
+// rotateBase 必须在锁内访问线路列表：并发 SetBaseURLs（welcome/重认证）与
+// 多处连接失败轮换同时发生时不能越界或竞争。
+func TestClientRotateBaseConcurrentWithSetBaseURLs(t *testing.T) {
+	client := NewClient([]string{"https://a.example", "https://b.example", "https://c.example"}, "tok", "test")
+	done := make(chan struct{})
+	var wg sync.WaitGroup
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for {
+				select {
+				case <-done:
+					return
+				default:
+					client.rotateBase()
+					_ = client.currentBase()
+				}
+			}
+		}()
+	}
+	for i := 0; i < 500; i++ {
+		client.SetBaseURLs([]string{"https://only.example"})
+		client.SetBaseURLs([]string{"https://a.example", "https://b.example"})
+	}
+	close(done)
+	wg.Wait()
 }
 
 // 注册成功流：token/base_urls 落入客户端，code 空则绝不发送。

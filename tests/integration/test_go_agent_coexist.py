@@ -339,6 +339,8 @@ def test_go_package_kind_is_manual_only(client) -> None:
     assert "[string]$EnrollCode" in script.text
     assert "OBS_ENROLL_KEY" in script.text
     assert "-EnrollCode" in script.text
+    # stage1 用 Base64 把密钥传给 WMI 拉起的 stage2，避免特殊字符破坏命令行引号。
+    assert "EnrollCodeB64" in script.text
     # 部署命令走 irm|iex，响应不能带 BOM（否则 PowerShell 首行报 `?#` 命令不存在）；
     # ?download=1 保存为 .ps1 文件时才需要 BOM 让 5.1 按 UTF-8 解码。
     assert not script.text.startswith("\ufeff")

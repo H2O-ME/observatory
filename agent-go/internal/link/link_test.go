@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -133,10 +134,19 @@ func TestLinkHTTPPhaseEndToEnd(t *testing.T) {
 	defer cancel()
 	go link.Run(ctx)
 
-	waitFor(t, time.Second*10, func() bool {
+	// WS 握手失败先按 1s/3s/5s 快速重试（约 9s）才降级 HTTP。
+	waitFor(t, time.Second*20, func() bool {
 		snap := store.Snapshot()
-		return snap.DownCursor == "d-cmd" && len(snap.PendingCommands) == 1
-	}, "命令 pending+游标未同提交")
+		if snap.DownCursor != "d-cmd" || len(snap.PendingCommands) != 1 {
+			return false
+		}
+		// 内存游标必须随命令信封同步推进：否则心跳/pong/hello 回带的
+		// last_ack_id 会落后，服务端无法确认该命令下行并反复重投。
+		link.mu.Lock()
+		memCursor := link.downCursor
+		link.mu.Unlock()
+		return memCursor == "d-cmd"
+	}, "命令 pending+游标（磁盘与内存）未同提交")
 
 	snap := store.Snapshot()
 	if snap.PendingCommands[0].CommandID != "c-1" || snap.PendingCommands[0].Type != "command" {
@@ -204,6 +214,150 @@ func TestLinkGoneStopsRun(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatalf("410 后 Run 未停止")
+	}
+}
+
+// WS 握手非 410（如 500）、随后 HTTP 长轮询收到 410：也必须进入终态停止，
+// 不能卡在 WS 失败 ↔ HTTP 410 的循环里。
+func TestLinkHTTPGoneTerminatesWhenWSHandshakeFails(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet && strings.EqualFold(r.Header.Get("Upgrade"), "websocket") {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		w.WriteHeader(410)
+	}))
+	defer srv.Close()
+	dir := t.TempDir()
+	store, _ := state.Open(filepath.Join(dir, "agent-state.json"))
+	client := NewClient([]string{srv.URL}, "tok-0", "test")
+	link := New(Options{
+		Client: client, Store: store, AgentVersion: "test",
+		HeartbeatS: 300, PollIntervalS: 1, ProbeBaseS: time.Hour, ProbeMaxS: time.Hour,
+	})
+	done := make(chan struct{})
+	go func() { link.Run(context.Background()); close(done) }()
+	select {
+	case <-done:
+		if !link.Terminated() {
+			t.Fatalf("HTTP 410 应进入终态")
+		}
+	// WS 握手 500 先按 1s/3s/5s 快速重试（约 9s）才进入 HTTP 并收到 410。
+	case <-time.After(15 * time.Second):
+		t.Fatalf("HTTP 410 后 Run 未停止")
+	}
+}
+
+// flushWS 与 HTTP 载体同规则：单轮最多 BatchMaxItems 条、超 1MiB 信封丢弃，
+// 余量由下一轮发送。
+func TestFlushWSCapsBatchAndDropsOversize(t *testing.T) {
+	upgrader := websocket.Upgrader{}
+	msgs := make(chan string, BatchMaxItems*2)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ws, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer ws.Close()
+		for {
+			_, raw, err := ws.ReadMessage()
+			if err != nil {
+				return
+			}
+			msgs <- string(raw)
+		}
+	}))
+	defer srv.Close()
+	dir := t.TempDir()
+	store, _ := state.Open(filepath.Join(dir, "agent-state.json"))
+	client := NewClient([]string{srv.URL}, "tok-0", "test")
+	link := New(Options{
+		Client: client, Store: store, AgentVersion: "test",
+		HeartbeatS: 300, PollIntervalS: 1, ProbeBaseS: time.Hour, ProbeMaxS: time.Hour,
+	})
+	big := envelope.NewEnvelope("event", map[string]any{
+		"event": "big", "pad": strings.Repeat("x", envelope.MaxEnvelopeBytes+100),
+	}, 1, "u-big")
+	if err := store.EnqueueOutbox(big); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < BatchMaxItems+1; i++ {
+		if err := link.Send("event", map[string]any{"event": "e", "i": i}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ws, _, err := websocket.DefaultDialer.Dial(wsURL(srv.URL), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ws.Close()
+	sent := map[string]bool{}
+	if err := link.flushWS(ws, sent); err != nil {
+		t.Fatalf("首轮 flush 失败: %v", err)
+	}
+	if len(sent) != BatchMaxItems {
+		t.Fatalf("首轮应最多写 %d 条，实际 %d", BatchMaxItems, len(sent))
+	}
+	snap := store.Snapshot()
+	// outbox 条目只有服务端 ack 才删除；首轮后应仍有 65 条小信封，其中 64 条
+	// 已标记 sent、恰好 1 条留给下一轮；超限条目已被丢弃。
+	if len(snap.Outbox) != BatchMaxItems+1 {
+		t.Fatalf("首轮后 outbox 应为 %d 条小信封，实际 %d", BatchMaxItems+1, len(snap.Outbox))
+	}
+	unsent := 0
+	for _, env := range snap.Outbox {
+		if env.ID == "u-big" {
+			t.Fatalf("超限信封应被丢弃")
+		}
+		if !sent[env.ID] {
+			unsent++
+		}
+	}
+	if unsent != 1 {
+		t.Fatalf("首轮后未发送条目应为 1，实际 %d", unsent)
+	}
+	for i := 0; i < BatchMaxItems; i++ {
+		select {
+		case <-msgs:
+		case <-time.After(3 * time.Second):
+			t.Fatalf("服务端只收到 %d 条", i)
+		}
+	}
+	if err := link.flushWS(ws, sent); err != nil {
+		t.Fatalf("次轮 flush 失败: %v", err)
+	}
+	select {
+	case <-msgs:
+	case <-time.After(3 * time.Second):
+		t.Fatal("次轮剩余 1 条未发送")
+	}
+}
+
+// ctx 取消（停机）时载体循环必须退出：否则 HTTP 阶段会把 "context canceled"
+// 当普通错误立即重试，变成无退出条件的忙循环。
+func TestLinkRunStopsOnContextCancel(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"v":3,"items":[]}`))
+	}))
+	defer srv.Close()
+	dir := t.TempDir()
+	store, _ := state.Open(filepath.Join(dir, "agent-state.json"))
+	client := NewClient([]string{srv.URL}, "tok-0", "test")
+	link := New(Options{
+		Client: client, Store: store, AgentVersion: "test",
+		HeartbeatS: 300, PollIntervalS: 1, ProbeBaseS: time.Hour, ProbeMaxS: time.Hour,
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { link.Run(ctx); close(done) }()
+	// WS 握手失败先按 1s/3s/5s 快速重试（约 9s）才降级 HTTP。
+	waitFor(t, 15*time.Second, func() bool { return link.Carrier() == "http" }, "未进入 HTTP 载体")
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("ctx 取消后 Link.Run 未退出")
 	}
 }
 

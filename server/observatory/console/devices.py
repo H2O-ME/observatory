@@ -8,6 +8,7 @@ the resulting record through the session that currently owns the device.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from typing import Any
 
@@ -22,7 +23,7 @@ from ..core.db import get_session
 from ..core.errors import AppError, ErrorCode
 from ..core.models import Command, Device, Frame
 from . import audit
-from .companions import companions_of, host_family_ids
+from .companions import companions_of, host_family_ids, host_of_go
 from .deps import client_ip, get_journal, get_links, get_settings, require_admin, store
 from .dto import budget_ms, command_out, device_out, device_state, stamp
 from .go_runtime import owns_periodic_capture
@@ -64,6 +65,22 @@ _FILE_OPS = frozenset(
 #: presence flipped back to "online" the moment the handler returned
 #: ``{started: true}``, i.e. while the purge helper was still at work.
 _PENDING_STATUSES = ("pending", "dispatched", "running")
+
+
+def _uninstall_create_lock(request: Request) -> asyncio.Lock:
+    """Serialize uninstall creation across host family rows (check-then-act).
+
+    The DB partial unique index only covers one ``device_id`` row; the host
+    family invariant spans the Python host row and its Go companion row. The
+    server runs a single uvicorn process, so an app-scoped asyncio lock is the
+    shortest correct serialization for the rare uninstall-creation path.
+    """
+
+    lock = getattr(request.app.state, "uninstall_create_lock", None)
+    if lock is None:
+        lock = asyncio.Lock()
+        request.app.state.uninstall_create_lock = lock
+    return lock
 
 
 async def load_device(session: AsyncSession, uid: str) -> Device:
@@ -145,6 +162,13 @@ async def device_state_for(session: AsyncSession, device: Device) -> tuple[dict[
     """Return ``(effective_settings, presence_state)`` for one device."""
 
     effective = await store().effective(session, device.settings or {})
+    if presence.is_go_agent(device):
+        # Go 伴生继承同机主机的 per-device 覆盖（exec/control/file 开关等），
+        # 与 runtime_agent_config 推送的配置同源；否则主机关闭 exec_enabled
+        # 后归属面板仍显示就绪且路由仍发往 Go。
+        host = await host_of_go(session, device)
+        if host is not None:
+            effective = await store().effective(session, host.settings or {})
     pending = await uninstall_pending(session, device.id)
     state = device_state(device, effective_settings=effective, uninstall_pending=pending)
     return effective, presence.snapshot(state)
@@ -225,11 +249,18 @@ def _fold_owner_snapshot(
             changed = True
         if changed:
             out = {**out, "capabilities": caps}
-        if "control" in features and effective.get("control_enabled", True) and companion.get("transport"):
+        if (
+            "control" in features
+            and effective.get("control_enabled", True)
+            and (go_caps.get("control") or go_caps.get("control_input"))
+            and companion.get("transport")
+        ):
             # 控制实际由 Go 伴生执行：观看端"仅轮询不可控制"的判定应看**执行者**
             # 的载体，而不是主机 Python 链路的载体（两者可以不同——Python 链路
             # 降级为轮询时 Go 的 WS 仍可控制）。transport 本身保持是主机链路的
             # 真实载体，设备墙"仅轮询"/状态徽标不能因此失真。
+            # 仅当 Go 的 control 能力位确实就绪（版本/载体/采屏均满足）才折叠；
+            # 否则请求会回退到 Python 执行者，载体也必须看主机自己。
             out = {**out, "control_transport": companion["transport"]}
     return out
 
@@ -252,6 +283,8 @@ async def _go_companion_for(session: AsyncSession, host_uid: str) -> dict[str, A
     best: dict[str, Any] | None = None
     for row in rows:
         if row.uninstalled_at_ms or _go_host_uid(row) != wanted:
+            continue
+        if str(row.uid or "").strip().upper() != wanted + GO_UID_SUFFIX:
             continue
         effective, snapshot = await device_state_for(session, row)
         summary = _go_companion_out(
@@ -316,6 +349,8 @@ async def _go_companion_device(
     best: tuple[tuple[int, int], Device, dict[str, Any], dict[str, Any]] | None = None
     for row in rows:
         if row.uninstalled_at_ms or _go_host_uid(row) != wanted:
+            continue
+        if str(row.uid or "").strip().upper() != wanted + GO_UID_SUFFIX:
             continue
         effective, snapshot = await device_state_for(session, row)
         state = str(snapshot.get("state") or "")
@@ -467,6 +502,17 @@ def validate_command_payload(command_type: str, payload: dict[str, Any] | None) 
             raise AppError.bad_request(f"不允许的文件操作: {op}")
         if op != "drives" and not body.get("path") and not body.get("handle"):
             raise AppError.bad_request("缺少路径")
+        if op == "write":
+            raw_offset = body.get("offset", 0)
+            try:
+                parsed_offset = int(raw_offset if raw_offset is not None else 0)
+            except (TypeError, ValueError) as exc:
+                raise AppError.bad_request("offset 必须是整数") from exc
+            if parsed_offset < 0:
+                raise AppError.bad_request("offset 不能为负数")
+            if bool(body.get("truncate")) and parsed_offset > 64 * 1024 * 1024:
+                raise AppError.bad_request("truncate 写入 offset 超过 64MiB 上限")
+            body["offset"] = parsed_offset
     elif command_type == "update":
         require_sha256(body)
         version = body.get("version")
@@ -797,6 +843,38 @@ async def delete_device(
     )
 
 
+async def _prepare_uninstall(request: Request, session: AsyncSession, device: Device) -> Device:
+    """Shared uninstall preflight for ``/uninstall`` and generic ``/commands``.
+
+    Validates the lifecycle invariants (not already uninstalled, at most one open
+    uninstall per machine = host family) against the actual executor resolved for
+    ``uninstall``, revokes live control grants (F23) and returns that executor so
+    the caller can pass it as ``target_device`` (no second routing decision).
+    """
+
+    if device.uninstalled_at_ms:
+        raise AppError.bad_request("该设备已经卸载过")
+    family = await host_family_ids(session, device)
+    if await uninstall_pending_many(session, sorted(family)):
+        raise AppError(
+            ErrorCode.BAD_REQUEST,
+            "该设备已有进行中的卸载任务（uninstall.in_progress）",
+            http_status=409,
+            retryable=True,
+        )
+    target = await resolve_command_target(request, session, device, "uninstall")
+    _effective, target_snapshot = await device_state_for(session, target)
+    if not target_snapshot.get("capabilities", {}).get("uninstall"):
+        raise AppError.bad_request(target_snapshot.get("reason") or "设备当前不在线，无法下发卸载指令")
+
+    # F23: uninstall and an open control session must not coexist — the agent is
+    # about to tear itself down while the viewer keeps injecting.
+    from .control import revoke_device_grants
+
+    await revoke_device_grants(request.app, device.id, reason="device uninstalling")
+    return target
+
+
 @router.post("/{uid}/uninstall")
 async def uninstall_device(
     uid: str,
@@ -804,45 +882,37 @@ async def uninstall_device(
     request: Request,
     session: AsyncSession = Depends(get_session),
 ) -> dict[str, Any]:
-    device = await load_device(session, uid)
     if not payload.get("confirm"):
         raise AppError.bad_request("需要确认才能真正卸载")
-    if device.uninstalled_at_ms:
-        raise AppError.bad_request("该设备已经卸载过")
-    # P2 invariant: at most one open uninstall per device. Two concurrent
-    # requests would otherwise produce two commands and an ambiguous legacy ACK.
-    if await uninstall_pending(session, device.id):
-        raise AppError(
-            ErrorCode.BAD_REQUEST,
-            "该设备已有进行中的卸载任务（uninstall.in_progress）",
-            http_status=409,
-            retryable=True,
+    lock = _uninstall_create_lock(request)
+    # 先拿锁再开读事务：等待锁期间不能让 SQLite 读快照挡住前一个请求提交，
+    # 拿到锁后也必须重新加载设备行才能看到前一个请求刚创建的 open 卸载任务。
+    await lock.acquire()
+    try:
+        device = await load_device(session, uid)
+        target = await _prepare_uninstall(request, session, device)
+
+        await audit.record(
+            session,
+            action=audit.ACTION_DEVICE_UNINSTALL,
+            device=device,
+            ip=client_ip(request),
+            detail={"reason": "console request"},
         )
-    _effective, snapshot = await device_state_for(session, device)
-    if not snapshot.get("capabilities", {}).get("uninstall"):
-        raise AppError.bad_request(snapshot.get("reason") or "设备当前不在线，无法下发卸载指令")
+        record = await create_command(
+            request,
+            session,
+            device,
+            command_type="uninstall",
+            payload={},
+            actor="console",
+            target_device=target,
+        )
+    finally:
+        lock.release()
+    from .events import EVENT_COMMAND_CREATED, emit
 
-    # F23: uninstall and an open control session must not coexist — the agent is
-    # about to tear itself down while the viewer keeps injecting.
-    from .control import revoke_device_grants
-
-    await revoke_device_grants(request.app, device.id, reason="device uninstalling")
-
-    await audit.record(
-        session,
-        action=audit.ACTION_DEVICE_UNINSTALL,
-        device=device,
-        ip=client_ip(request),
-        detail={"reason": "console request"},
-    )
-    record = await create_command(
-        request,
-        session,
-        device,
-        command_type="uninstall",
-        payload={},
-        actor="console",
-    )
+    await emit(EVENT_COMMAND_CREATED, device_uid=device.uid, data={"command_id": record.id, "type": "uninstall"})
     return stamp(
         {
             "command_id": record.id,
@@ -860,7 +930,6 @@ async def create_device_command(
     request: Request,
     session: AsyncSession = Depends(get_session),
 ) -> dict[str, Any]:
-    device = await load_device(session, uid)
     command_type = str(payload.get("type") or "")
     if command_type in CONFIRM_REQUIRED and not payload.get("confirm"):
         raise AppError.bad_request(f"{command_type} 需要显式确认")
@@ -868,24 +937,50 @@ async def create_device_command(
     if command_payload is not None and not isinstance(command_payload, dict):
         raise AppError.bad_request("payload 必须是对象")
     command_payload = validate_command_payload(command_type, command_payload)
-    target_override = None
-    if command_type == "update":
-        # 归属判定先于校验：update 由 Go 伴生执行时必须匹配 Go 包线（goagent），
-        # 不能拿 Python 安装包的 sha256 去升级 Go。
-        target_override = await resolve_command_target(request, session, device, "update")
-        package_kind = GO_AGENT_KIND if presence.is_go_agent(target_override) else "agent"
-        # F5: never dispatch an update that references a missing/mismatched
-        # package or a version below the self-update floor.
-        await _validate_update_target(request, session, command_payload, kind=package_kind)
-    record = await create_command(
-        request,
-        session,
-        device,
-        command_type=command_type,
-        payload=command_payload or {},
-        actor="console",
-        target_device=target_override,
-    )
+    lock = _uninstall_create_lock(request) if command_type == "uninstall" else None
+    if lock is not None:
+        # 同上：锁内再读设备，确保看到前一个卸载请求提交后的 family 状态。
+        await lock.acquire()
+    try:
+        device = await load_device(session, uid)
+        target_override = None
+        if command_type == "files" and command_payload.get("op") in {
+            "mkdir",
+            "delete",
+            "rename",
+            "copy",
+            "move",
+            "write",
+        }:
+            # 通用 /commands 入口同样必须执行 file_write_enabled 门控，不能
+            # 绕过 /files/op 与 /files/raw 的服务端检查。
+            file_effective = await store().effective(session, device.settings or {})
+            if not file_effective.get("file_write_enabled", True):
+                raise AppError.bad_request("该设备已关闭「允许写入文件」（file_write_enabled=false）")
+        if command_type == "uninstall":
+            # 通用命令入口同样必须走卸载前置校验（状态/单任务/执行者能力/撤销控制授权），
+            # 不能绕过 /uninstall 端点的不变量。
+            target_override = await _prepare_uninstall(request, session, device)
+        elif command_type == "update":
+            # 归属判定先于校验：update 由 Go 伴生执行时必须匹配 Go 包线（goagent），
+            # 不能拿 Python 安装包的 sha256 去升级 Go。
+            target_override = await resolve_command_target(request, session, device, "update")
+            package_kind = GO_AGENT_KIND if presence.is_go_agent(target_override) else "agent"
+            # F5: never dispatch an update that references a missing/mismatched
+            # package or a version below the self-update floor.
+            await _validate_update_target(request, session, command_payload, kind=package_kind)
+        record = await create_command(
+            request,
+            session,
+            device,
+            command_type=command_type,
+            payload=command_payload or {},
+            actor="console",
+            target_device=target_override,
+        )
+    finally:
+        if lock is not None:
+            lock.release()
     await audit.record(
         session,
         action=audit.ACTION_COMMAND_CREATE,
@@ -893,12 +988,20 @@ async def create_device_command(
         ip=client_ip(request),
         detail={"type": command_type, "command_id": record.id},
     )
+    if command_type == "uninstall":
+        await audit.record(
+            session,
+            action=audit.ACTION_DEVICE_UNINSTALL,
+            device=device,
+            ip=client_ip(request),
+            detail={"reason": "console commands api", "command_id": record.id},
+        )
     from .events import EVENT_COMMAND_CREATED, emit
 
     await emit(EVENT_COMMAND_CREATED, device_uid=device.uid, data={"command_id": record.id, "type": command_type})
-    # F7: the envelope must carry the command budget so the browser never
-    # times out earlier than the server when the global ceiling is raised.
-    return {**command_out(record), "deadline_ms": budget_ms(command_type)}
+    # F7: return the row's actual budget (exec can be derived from timeout_s up to
+    # 600s); budget_ms(command_type) would under-report long exec as 25s.
+    return {**command_out(record), "deadline_ms": int(record.deadline_ms or budget_ms(command_type))}
 
 
 async def _validate_update_target(

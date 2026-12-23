@@ -86,6 +86,12 @@ if (compatCssName) {
   const css = read(path.join("assets", compatCssName));
 
   if (count(css, "@layer") > 0) errors.push("compat 样式表仍含 @layer（旧引擎会整块丢弃）");
+  if (count(css, ":where(") > 0) {
+    errors.push(`compat 样式表仍含 ${count(css, ":where(")} 处 :where()（Chromium 81 丢弃整条规则）`);
+  }
+  if (/:is\(/.test(css)) {
+    errors.push("compat 样式表仍含 :is()（Chromium 81 丢弃整条规则）");
+  }
   for (const property of [
     "padding-inline:",
     "padding-block:",

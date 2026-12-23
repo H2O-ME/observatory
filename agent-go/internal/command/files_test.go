@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -106,6 +107,49 @@ func TestFilesChunkAppendAndTruncateAndSparseGuard(t *testing.T) {
 	}, false)
 	if res.OK || res.ErrorCode != ERROR_BAD_REQUEST {
 		t.Fatalf("写禁用时应 BAD_REQUEST: %+v", res)
+	}
+	// truncate=true 同样不能靠超大 offset 制造稀疏洞。
+	sparse := filepath.Join(dir, "trunc-sparse.bin")
+	res = callFiles(t, "write", map[string]any{
+		"path": sparse, "offset": MaxWriteSpanBytes + 1,
+		"data": base64.StdEncoding.EncodeToString([]byte("x")), "truncate": true,
+	}, true)
+	if res.OK || !strings.Contains(res.Error, "truncate") {
+		t.Fatalf("truncate 超大 offset 应被拒: %+v", res)
+	}
+	if _, err := os.Stat(sparse); !os.IsNotExist(err) {
+		t.Fatalf("被拒的写入不应创建文件: %v", err)
+	}
+}
+
+func TestFilesJunctionDeleteOnlyRemovesLinkAndSearchSkipsIt(t *testing.T) {
+	root := t.TempDir()
+	targetDir := t.TempDir()
+	outside := filepath.Join(targetDir, "inside.txt")
+	if err := os.WriteFile(outside, []byte("keep"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(root, "link")
+	if out, err := exec.Command("cmd", "/c", "mklink", "/J", link, targetDir).CombinedOutput(); err != nil {
+		t.Skipf("当前环境无法创建 junction: %v (%s)", err, out)
+	}
+	defer func() { _ = os.Remove(link) }()
+
+	// search 递归不得穿过 junction（否则环形链接会无限递归，且越界列出目标）。
+	found := filesData(t, callFiles(t, "search", map[string]any{
+		"path": root, "pattern": "inside", "recursive": true,
+	}, true))
+	if entries, _ := found["entries"].([]map[string]any); len(entries) != 0 {
+		t.Fatalf("search 不应进入 junction 目标: %+v", entries)
+	}
+
+	// delete recursive=true 只删 junction 链接本身，目标目录内容必须原样保留。
+	filesData(t, callFiles(t, "delete", map[string]any{"path": link, "recursive": true}, true))
+	if _, err := os.Stat(outside); err != nil {
+		t.Fatalf("junction 目标内容被误删: %v", err)
+	}
+	if _, err := os.Lstat(link); err == nil {
+		t.Fatal("junction 链接应已删除")
 	}
 }
 

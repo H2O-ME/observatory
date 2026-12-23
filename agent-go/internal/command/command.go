@@ -203,15 +203,38 @@ func (d *Dispatcher) Dispatch(cmd *Command) *Result {
 
 	d.mu.Lock()
 	// 失败回执同样入缓存：服务端重投拿到同一份失败，不重复执行。
-	d.receipts[cmd.ID] = result
-	d.order = append(d.order, cmd.ID)
+	// 若超时看门狗已用 Abandon 记下回执，迟到的处理器结果不覆盖它。
+	if _, exists := d.receipts[cmd.ID]; !exists {
+		d.rememberLocked(cmd.ID, result)
+	}
+	d.mu.Unlock()
+	return result
+}
+
+// Abandon 放弃等待一个挂死的命令处理器（worker 看门狗超时用）：清掉
+// inflight 并把 fallback 记为正式回执，之后同一 command_id 重投直接返回该
+// 回执（不会再执行一次，也不会得到 IN_FLIGHT 占位而被结算成失败）。
+// 若处理器恰好在同一瞬间完成并已写入正式回执，以正式回执为准。
+func (d *Dispatcher) Abandon(cmdID string, fallback *Result) *Result {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	delete(d.inflight, cmdID)
+	if cached, ok := d.receipts[cmdID]; ok {
+		return cached
+	}
+	d.rememberLocked(cmdID, fallback)
+	return fallback
+}
+
+// rememberLocked 调用方持 d.mu：写入回执并按 FIFO 淘汰最旧。
+func (d *Dispatcher) rememberLocked(cmdID string, result *Result) {
+	d.receipts[cmdID] = result
+	d.order = append(d.order, cmdID)
 	for len(d.order) > d.max {
 		evicted := d.order[0]
 		d.order = d.order[1:]
 		delete(d.receipts, evicted)
 	}
-	d.mu.Unlock()
-	return result
 }
 
 // invoke 处理器 panic 变可观测回执（C6：绝不静默）。

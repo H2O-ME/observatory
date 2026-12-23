@@ -78,21 +78,26 @@ class SettingsStore:
         self.invalidate()
         return normalized
 
-    async def effective(self, session: AsyncSession, device_settings: dict[str, Any] | None) -> dict[str, Any]:
-        """Server defaults + stored values + per-device overrides (server truth)."""
+    def merge_overrides(
+        self, base: dict[str, Any], device_settings: dict[str, Any] | None
+    ) -> dict[str, Any]:
+        """Pure helper: base values + per-device overrides (no DB access)."""
 
-        values = await self.load(session)
+        values = dict(base)
         for key, raw in (device_settings or {}).items():
             if key not in PER_DEVICE_KEYS:
                 continue
             try:
                 values[key] = normalize(key, raw)
             except SettingsError as exc:
-                # Writes go through ``normalize`` before they reach the database,
-                # so this can only be a hand-edited row: log and fall back to the
-                # server default instead of failing every device read.
                 log.warning("ignoring invalid device override %s=%r: %s", key, raw, exc)
         return values
+
+    async def effective(self, session: AsyncSession, device_settings: dict[str, Any] | None) -> dict[str, Any]:
+        """Server defaults + stored values + per-device overrides (server truth)."""
+
+        values = await self.load(session)
+        return self.merge_overrides(values, device_settings)
 
     def invalidate(self) -> None:
         self._cache = None

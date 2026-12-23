@@ -37,6 +37,8 @@ SECRET_VALUE_PATTERN: Final = re.compile(
     r"(?i)\b(install_token|device_token|access_token|token|authorization|secret|password|enroll_code)"
     r"(\s*['\"]?\s*[:=]\s*['\"]?)([^\s'\",;)\]}]+)"
 )
+#: Authorization: Bearer <token> 的实际令牌（键值正则只会截到 "Bearer"）。
+BEARER_PATTERN: Final = re.compile(r"(?i)\b(bearer\s+)([A-Za-z0-9._~+/=-]{6,})")
 
 
 def redact(value: Any) -> str:
@@ -74,6 +76,7 @@ class SecretScrubber(logging.Filter):
         if not any(hint in lowered for hint in SECRET_FIELD_HINTS):
             return True
         scrubbed = SECRET_VALUE_PATTERN.sub(_scrub_secret_match, message)
+        scrubbed = BEARER_PATTERN.sub(r"\1***", scrubbed)
         if scrubbed != message:
             record.msg = scrubbed
             record.args = None

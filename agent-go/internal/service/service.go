@@ -10,6 +10,8 @@ package service
 import (
 	"errors"
 	"fmt"
+	"log"
+	"syscall"
 	"time"
 	"unsafe"
 
@@ -46,6 +48,16 @@ const StopTimeoutS = 60 * time.Second
 // errNotExist 统一的服务不存在错误（调用方按"成功"处理）。
 var errNotExist = errors.New("服务不存在")
 
+// isServiceMissing 只把 SCM 的"服务不存在"归一成 errNotExist；权限不足等
+// 其它错误必须原样上报，否则非提权调用方会把 Stop/Remove 失败误当成功。
+func isServiceMissing(err error) bool {
+	return errors.Is(err, windows.ERROR_SERVICE_DOES_NOT_EXIST)
+}
+
+func isServiceAlreadyRunning(err error) bool {
+	return errors.Is(err, windows.ERROR_SERVICE_ALREADY_RUNNING)
+}
+
 func openService(access uint32) (*mgr.Service, func(), error) {
 	m, err := mgr.Connect()
 	if err != nil {
@@ -54,7 +66,10 @@ func openService(access uint32) (*mgr.Service, func(), error) {
 	s, err := m.OpenService(Name)
 	if err != nil {
 		m.Disconnect()
-		return nil, nil, errNotExist
+		if isServiceMissing(err) {
+			return nil, nil, errNotExist
+		}
+		return nil, nil, fmt.Errorf("打开服务失败: %w", err)
 	}
 	return s, func() {
 		s.Close()
@@ -86,13 +101,20 @@ func Install(exePath string) error {
 			return fmt.Errorf("创建服务失败: %w", err)
 		}
 	} else {
-		// 已存在 → 更新配置（安装器重装路径）。
-		cfg := mgr.Config{
-			StartType:        mgr.StartAutomatic,
-			DisplayName:      DisplayName,
-			Description:      Description,
-			DelayedAutoStart: true,
+		// 已存在 → 更新配置（安装器重装路径）；BinaryPathName 必须显式写入，
+		// 否则 --install --exe <新位置> 不会更新服务指向的 exe。UpdateConfig
+		// 不会替我们给含空格路径加引号（CreateService 才会），且必须保留原
+		// ServiceType/ErrorControl 等字段，否则可能被 ChangeServiceConfig 拒绝。
+		cfg, cfgErr := s.Config()
+		if cfgErr != nil {
+			s.Close()
+			return fmt.Errorf("读取已有服务配置失败: %w", cfgErr)
 		}
+		cfg.BinaryPathName = syscall.EscapeArg(exePath)
+		cfg.StartType = mgr.StartAutomatic
+		cfg.DisplayName = DisplayName
+		cfg.Description = Description
+		cfg.DelayedAutoStart = true
 		if err := s.UpdateConfig(cfg); err != nil {
 			s.Close()
 			return fmt.Errorf("更新已有服务失败: %w", err)
@@ -126,7 +148,10 @@ func Status() (svc.Status, bool, error) {
 	namePtr, _ := windows.UTF16PtrFromString(Name)
 	h, err := windows.OpenService(scm, namePtr, windows.SERVICE_QUERY_STATUS)
 	if err != nil {
-		return svc.Status{}, false, nil // 不存在按未安装处理
+		if isServiceMissing(err) {
+			return svc.Status{}, false, nil // 不存在按未安装处理
+		}
+		return svc.Status{}, false, fmt.Errorf("打开服务失败: %w", err)
 	}
 	defer windows.CloseServiceHandle(h)
 	var info windows.SERVICE_STATUS_PROCESS
@@ -161,8 +186,8 @@ func Start() error {
 		}
 		if err != nil || st.State == svc.Stopped {
 			if err := s.Start(); err != nil {
-				// 已在跑则不算失败。
-				if !errors.Is(err, errAlreadyRunning) {
+				// 已在跑（含 SCM 竞态刚被拉起）则转到 settle 确认，不算失败。
+				if !isServiceAlreadyRunning(err) {
 					time.Sleep(StartBackoffS * time.Duration(attempt))
 					continue
 				}
@@ -194,8 +219,6 @@ func Start() error {
 	return errors.New("服务多次尝试后仍未进入 RUNNING")
 }
 
-var errAlreadyRunning = errors.New("服务已在运行")
-
 // Stop 停止服务；已停止/不存在视为成功。返回是否最终 STOPPED。
 func Stop() (bool, error) {
 	s, cleanup, err := openService(windows.SERVICE_ALL_ACCESS)
@@ -214,7 +237,16 @@ func Stop() (bool, error) {
 		return true, nil
 	}
 	if _, err := s.Control(svc.Stop); err != nil {
-		return false, fmt.Errorf("停止服务失败: %w", err)
+		switch {
+		case errors.Is(err, windows.ERROR_SERVICE_NOT_ACTIVE):
+			// 竞态：Query 之后服务自己停了。与 Python ServiceController.stop 同语义。
+			return true, nil
+		case errors.Is(err, windows.ERROR_SERVICE_CANNOT_ACCEPT_CTRL):
+			// 服务正处于 pending 状态：不直接判失败，进入下面的等待循环等它收敛。
+			log.Printf("停止服务控制暂不可接受（状态切换中），等待服务收敛: %v", err)
+		default:
+			return false, fmt.Errorf("停止服务失败: %w", err)
+		}
 	}
 	deadline := time.Now().Add(StopTimeoutS)
 	for time.Now().Before(deadline) {

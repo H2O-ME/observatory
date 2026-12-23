@@ -30,6 +30,7 @@ import (
 	"github.com/H2O-ME/observatory/agent-go/internal/service"
 	"github.com/H2O-ME/observatory/agent-go/internal/uninstall"
 	"github.com/H2O-ME/observatory/agent-go/internal/update"
+	"github.com/H2O-ME/observatory/agent-go/internal/winproc"
 )
 
 func main() {
@@ -160,7 +161,14 @@ func runAsService() int {
 		fmt.Fprintf(os.Stderr, "服务宿主失败：%v\n", err)
 		return 1
 	}
-	return <-done
+	// Host 也可能因 30s 停止超时而返回（SCM 已收到 Stopped，但 runAgent 还在
+	// 收尾）；此时不能无条件阻塞在 done 上，否则进程残留且服务无法重启。
+	select {
+	case code := <-done:
+		return code
+	case <-time.After(5 * time.Second):
+		return 0
+	}
 }
 
 func runInstall(baseURLs []string, enrollCode, exePath string) int {
@@ -217,6 +225,26 @@ func runInstall(baseURLs []string, enrollCode, exePath string) int {
 // runUninstall 阶段 1 简版（COMPATIBILITY.md 偏离项）：stop → remove → 删安装文件。
 // --purge 连数据目录一起删（对齐 install.ps1 卸载行为：无条件删 $DataDir）。
 func runUninstall(purge bool) int {
+	paths := config.ResolvePaths("")
+	installDir := paths.InstallDir
+	if installDir == "" {
+		if exe, exeErr := os.Executable(); exeErr == nil {
+			installDir, _ = filepath.Abs(filepath.Dir(exe))
+		}
+	}
+	cleanDir := filepath.Clean(installDir)
+	if cleanDir == "." {
+		fmt.Fprintln(os.Stderr, "卸载失败：无法确定安装目录")
+		return 1
+	}
+	if info, err := os.Stat(filepath.Join(cleanDir, uninstall.ExeName)); err != nil || info.IsDir() {
+		fmt.Fprintf(os.Stderr, "卸载失败：%s 不像 Go 受控端安装目录（缺少 %s），拒绝删除\n", cleanDir, uninstall.ExeName)
+		return 1
+	}
+	if filepath.Dir(cleanDir) == cleanDir || strings.EqualFold(cleanDir, filepath.Clean(os.TempDir())) {
+		fmt.Fprintf(os.Stderr, "卸载失败：拒绝删除卷根或临时目录 %s\n", cleanDir)
+		return 1
+	}
 	if ok, err := service.Stop(); err != nil {
 		fmt.Fprintf(os.Stderr, "停止服务失败：%v\n", err)
 	} else if !ok {
@@ -229,16 +257,22 @@ func runUninstall(purge bool) int {
 	}
 	_ = removed
 
-	paths := config.ResolvePaths("")
-	installDir := paths.InstallDir
-	exe, exeErr := os.Executable()
-	if exeErr == nil {
-		installDir, _ = filepath.Abs(filepath.Dir(exe))
+	// 本 CLI 进程自身就在安装目录里运行（exe 无法删除正在使用的自己）：
+	// 删不掉的残留登记为重启时删除，并如实告知结果。
+	installRemoved := removeTree(cleanDir)
+	if !installRemoved {
+		winproc.ScheduleDeleteTree(installDir)
 	}
-	// 删安装目录内容（不删正在运行的 exe 本身——进程已停，可删）。
-	removeTree(installDir)
+	dataRemoved := true
 	if purge {
-		removeTree(paths.DataDir)
+		dataRemoved = removeTree(paths.DataDir)
+		if !dataRemoved {
+			winproc.ScheduleDeleteTree(paths.DataDir)
+		}
+	}
+	if !installRemoved || !dataRemoved {
+		fmt.Printf("服务已卸载；部分文件被占用，已登记重启后删除（安装目录 %s）\n", installDir)
+		return 0
 	}
 	fmt.Printf("已卸载（安装目录 %s%s）\n", installDir, boolText(purge, "，数据目录已一并删除", ""))
 	return 0
@@ -316,17 +350,18 @@ func runDoctor() int {
 
 // ---- 小工具 -------------------------------------------------------------
 
-func removeTree(root string) {
+func removeTree(root string) bool {
 	if root == "" {
-		return
+		return true
 	}
 	// 给刚退出的服务进程留一点释放句柄的时间。
 	for i := 0; i < 10; i++ {
 		if err := os.RemoveAll(root); err == nil {
-			return
+			return true
 		}
 		time.Sleep(time.Second)
 	}
+	return false
 }
 
 func stateName(s svc.State) string {

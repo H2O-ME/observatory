@@ -63,6 +63,8 @@ await_deploy.status
 # ---- 本机工具缓存 ----
 .tmp_pip/
 .w0probe/
+.tmp-scan/
+.tmp-agent-data/
 pytest-cache-files-*/
 .ruff_cache/
 .pytest_cache/

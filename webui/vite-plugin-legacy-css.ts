@@ -127,6 +127,168 @@ function logicalToPhysical(css: string): string {
 }
 
 
+/**
+ * Chromium 81 has neither :where() nor :is() (added in 88). Tailwind v4 emits
+ * both for every `space-y-*` / `divide-*` / `group-data-*` / `dark:` utility;
+ * an unknown functional pseudo invalidates the whole selector list, so those
+ * rules would disappear on the watch. Rewrite them in the compat sheet by
+ * splicing alternatives into the surrounding selector list (specificity from
+ * :where() rises, which is acceptable for the fallback sheet).
+ */
+function splitTopLevel(text: string, separator: string): string[] {
+  const parts: string[] = [];
+  let paren = 0;
+  let bracket = 0;
+  let quote = "";
+  let start = 0;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (quote) {
+      if (ch === "\\") i++;
+      else if (ch === quote) quote = "";
+      continue;
+    }
+    if (ch === "\\") {
+      i++;
+      continue;
+    }
+    if (ch === '"' || ch === "'") quote = ch;
+    else if (ch === "(") paren++;
+    else if (ch === ")") paren--;
+    else if (ch === "[") bracket++;
+    else if (ch === "]") bracket--;
+    else if (ch === separator && paren === 0 && bracket === 0) {
+      parts.push(text.slice(start, i));
+      start = i + 1;
+    }
+  }
+  parts.push(text.slice(start));
+  return parts;
+}
+
+function expandFunctionalPseudo(selector: string): string[] {
+  for (let i = 0; i < selector.length; i++) {
+    if (selector[i] === "\\") {
+      i++;
+      continue;
+    }
+    let name = "";
+    if (selector.startsWith(":where(", i)) name = ":where(";
+    else if (selector.startsWith(":is(", i)) name = ":is(";
+    if (!name) continue;
+    const open = i + name.length;
+    let paren = 1;
+    let bracket = 0;
+    let quote = "";
+    let close = -1;
+    for (let j = open; j < selector.length; j++) {
+      const ch = selector[j];
+      if (quote) {
+        if (ch === "\\") j++;
+        else if (ch === quote) quote = "";
+        continue;
+      }
+      if (ch === "\\") {
+        j++;
+        continue;
+      }
+      if (ch === '"' || ch === "'") quote = ch;
+      else if (ch === "[") bracket++;
+      else if (ch === "]") bracket--;
+      else if (ch === "(") paren++;
+      else if (ch === ")") {
+        paren--;
+        if (paren === 0) {
+          close = j;
+          break;
+        }
+      }
+    }
+    if (close === -1) return [selector];
+    const prefix = selector.slice(0, i);
+    const inner = selector.slice(open, close);
+    const rest = selector.slice(close + 1);
+    const out: string[] = [];
+    for (const alt of splitTopLevel(inner, ",")) {
+      for (const expanded of expandFunctionalPseudo(prefix + alt.trim() + rest)) {
+        out.push(expanded);
+      }
+    }
+    return out;
+  }
+  return [selector];
+}
+
+function rewriteSelectors(selectorText: string): string {
+  const expanded = splitTopLevel(selectorText, ",")
+    .map((part) => part.trim())
+    .filter(Boolean)
+    .flatMap((part) => expandFunctionalPseudo(part));
+  return expanded.join(",");
+}
+
+/** Walks CSS blocks and rewrites selector preludes (leaves at-rule preludes). */
+function rewriteFunctionalPseudo(css: string): string {
+  const transformBlock = (text: string): string => {
+    let out = "";
+    let i = 0;
+    while (i < text.length) {
+      const ch = text[i];
+      if (ch === "/" && text[i + 1] === "*") {
+        const end = text.indexOf("*/", i + 2);
+        const stop = end === -1 ? text.length : end + 2;
+        out += text.slice(i, stop);
+        i = stop;
+        continue;
+      }
+      if (ch === ";") {
+        out += ch;
+        i++;
+        continue;
+      }
+      if (ch !== "{") {
+        out += ch;
+        i++;
+        continue;
+      }
+      // Split `out` into everything before the current prelude + prelude.
+      let cut = out.length;
+      while (cut > 0 && !";}".includes(out[cut - 1])) cut--;
+      const prelude = out.slice(cut).trim();
+      out = out.slice(0, cut);
+      // Find matching closing brace.
+      let depth = 1;
+      let j = i + 1;
+      while (j < text.length && depth > 0) {
+        if (text[j] === "{") depth++;
+        else if (text[j] === "}") depth--;
+        j++;
+      }
+      if (depth !== 0) {
+        out += prelude + text.slice(i);
+        return out;
+      }
+      const body = text.slice(i + 1, j - 1);
+      if (prelude.startsWith("@")) {
+        const lower = prelude.toLowerCase();
+        const isKeyframes = /@(?:-webkit-)?keyframes\b/.test(lower);
+        out += prelude + "{" + (isKeyframes ? body : transformBlock(body)) + "}";
+      } else {
+        const selector = rewriteSelectors(prelude);
+        if (selector.toLowerCase().includes(":is(") || selector.toLowerCase().includes(":where(")) {
+          // Could not expand (malformed): keep as-is so the check script flags it.
+          out += prelude + "{" + body + "}";
+        } else {
+          out += selector + "{" + body + "}";
+        }
+      }
+      i = j;
+    }
+    return out;
+  };
+  return transformBlock(css);
+}
+
 /** Replaces every `@layer name { ... }` with just its body, preserving order. */
 function flattenLayers(css: string): string {
   let out = css.replace(LAYER_STATEMENT, "");
@@ -256,7 +418,9 @@ export function legacyCss(): Plugin {
       const flattened = flattenLayers(source);
       if (flattened === source) return;
 
-      const compat = logicalToPhysical(flattened + flexGapFallback(source));
+      const compat = logicalToPhysical(
+        rewriteFunctionalPseudo(flattened + flexGapFallback(source)),
+      );
 
       const hash = createHash("sha256").update(compat).digest("hex").slice(0, 8);
       const fileName = `assets/compat-${hash}.css`;

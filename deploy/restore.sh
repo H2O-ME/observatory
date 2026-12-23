@@ -19,6 +19,9 @@ set -Eeuo pipefail
 umask 077
 
 APP_DIR="${APP_DIR:-/opt/observatory}"
+if [[ -z "${OBS_UID:-}" && -f "$APP_DIR/server/.env" ]]; then
+  OBS_UID="$(grep -E '^OBS_UID=' "$APP_DIR/server/.env" | tail -1 | cut -d= -f2- | tr -d '\r" ' || true)"
+fi
 OBS_UID="${OBS_UID:-10001}"
 ARCHIVE=""
 DB_SNAPSHOT=""
@@ -117,6 +120,8 @@ else
 fi
 
 # 3) 停容器 → 清空卷 → 写入归档 → 修正属主
+# 保留当前运行镜像，恢复后用同一个镜像启动（避免静默切到 :latest 造成版本漂移）。
+OLD_IMAGE="$(docker inspect --format '{{.Config.Image}}' observatory-api 2>/dev/null || true)"
 log "停止容器"
 compose down || die "容器停止失败"
 
@@ -137,38 +142,21 @@ docker run --rm -v observatory-data:/data alpine:3 \
 warn "提醒：备份之后注册/轮换过令牌的设备，其凭据不在这份备份里——恢复后这些设备会 401 且一次性令牌已过期，需要在目标机重装受控端。"
 
 # 4) 启动并等待健康
-log "启动容器"
-compose up -d --no-build || die "容器启动失败"
+log "启动容器${OLD_IMAGE:+（沿用镜像 $OLD_IMAGE）}"
+if [[ -n "$OLD_IMAGE" ]]; then
+  OBS_IMAGE_TAG="$OLD_IMAGE" compose up -d --no-build || die "容器启动失败"
+else
+  compose up -d --no-build || die "容器启动失败"
+fi
 if ! wait_health 60; then
   compose logs --tail=80 || true
   die "恢复后 120 秒内未通过健康检查；恢复前备份在 $APP_DIR/backups/pre-restore-$STAMP"
 fi
 log "恢复完成，服务健康"
 
-# 0.3.1（F13）：作废全部未使用的一次性安装令牌——旧备份恢复后它们会"复活"，
-# 而明文令牌还留在此前下载的 install.ps1/.cmd 与浏览器历史里。
-if docker exec observatory-api python -c "
-import asyncio, os, sys
-sys.path.insert(0, '/srv')
-os.environ.setdefault('OBS_DATA_DIR', '/data')
-async def main():
-    from sqlalchemy import update
-    from observatory.core.db import Database
-    from observatory.core.config import Settings
-    from observatory.core.clock import now_ms
-    from observatory.core.models import InstallToken
-    settings = Settings(data_dir='/data', secret_key=os.environ['OBS_SECRET_KEY'], admin_password=os.environ.get('OBS_ADMIN_PASSWORD', 'x') or 'x')
-    database = Database(settings)
-    async with database.sessionmaker() as session:
-        await session.execute(update(InstallToken).where(InstallToken.used_at_ms.is_(None)).values(expires_at_ms=now_ms() - 1))
-        await session.commit()
-    await database.close()
-asyncio.run(main())
-" >/dev/null 2>&1; then
-  log "未使用的一次性安装令牌已全部作废（F13）"
-else
-  warn "安装令牌作废失败；请登录控制台手动撤销全部安装令牌"
-fi
+# 0.3.1 的一次性安装令牌机制已随开放注册移除（schema 无 InstallToken 表），
+# 旧备份里也不存在该表，因此无需也无法再作废安装令牌；保留提示行让运维知晓。
+warn "提示：一次性安装令牌已移除；恢复后设备使用备份中的设备令牌，若与现网不同需重新注册。"
 
 rm -rf "$RESTORE_DIR"
 log "如需恢复证书：tar xzf <certs.tar.gz> -C /etc && sudo bash deploy/setup.sh"

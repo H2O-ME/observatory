@@ -65,7 +65,7 @@ export function DevicePage() {
     navigate(`/device/${encodeURIComponent(uid)}/${next}`);
   };
 
-  if (query.isError) {
+  if (query.isError && !device) {
     return (
       <div className="min-w-0 space-y-3">
         <Link

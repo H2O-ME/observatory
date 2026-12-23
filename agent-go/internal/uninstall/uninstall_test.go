@@ -71,6 +71,37 @@ func TestAwaitConfirmationFailureReport(t *testing.T) {
 	}
 }
 
+func TestAwaitConfirmationRetriesTransientReadError(t *testing.T) {
+	original := readStatusForConfirm
+	t.Cleanup(func() { readStatusForConfirm = original })
+	pid := os.Getpid()
+	calls := 0
+	readStatusForConfirm = func(path string, expected int) (*StatusDocument, error) {
+		calls++
+		if calls <= 2 {
+			return nil, &os.PathError{Op: "open", Path: path, Err: os.ErrPermission}
+		}
+		return &StatusDocument{OK: true, PID: pid, TSMS: time.Now().UnixMilli()}, nil
+	}
+	if err := awaitConfirmation(t.Context(), "ignored", pid, "ignored.log", 2*time.Second); err != nil {
+		t.Fatalf("瞬时读错误应重试直到成功: %v", err)
+	}
+	if calls != 3 {
+		t.Fatalf("应重试 2 次后成功，实际读取 %d 次", calls)
+	}
+}
+
+func TestAwaitConfirmationMalformedStatusFailsFast(t *testing.T) {
+	path := filepath.Join(t.TempDir(), StatusFile)
+	if err := os.WriteFile(path, []byte("{broken"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	err := awaitConfirmation(t.Context(), path, os.Getpid(), path+".log", 2*time.Second)
+	if err == nil || !strings.Contains(err.Error(), "JSON") {
+		t.Fatalf("损坏状态文件应立即失败: %v", err)
+	}
+}
+
 func TestManagerRejectsConcurrent(t *testing.T) {
 	manager := NewManager(Options{})
 	if !manager.running.CompareAndSwap(false, true) {

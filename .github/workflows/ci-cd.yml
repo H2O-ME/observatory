@@ -150,6 +150,23 @@ jobs:
           printf 'Python: %s\nWebUI: %s\n' "$PYTHON_RESULT" "$WEBUI_RESULT"
           test "$PYTHON_RESULT" = success && test "$WEBUI_RESULT" = success
 
+  gate-go:
+    name: Go 受控端单测（Windows 环境）
+    # agent-go 依赖 windows 包，必须在 Windows runner 上跑；仅 agent-go/agent 变更时触发。
+    needs: [changes]
+    if: needs.changes.outputs.agent_go == 'true' || needs.changes.outputs.agent == 'true'
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: agent-go/go.mod
+          cache-dependency-path: agent-go/go.sum
+      - name: Go 受控端单测
+        working-directory: agent-go
+        run: go test ./...
+
   build-agent:
     name: 受控端 exe（仅 agent 变更时）
     # 门禁是硬依赖：gate 失败时未经测试的 exe 绝不能替换 latest-agent Release
@@ -208,19 +225,26 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          gh release delete latest-agent --repo "$GITHUB_REPOSITORY" --yes --cleanup-tag || true
-          gh release create latest-agent agent/dist/*.zip agent/dist/SHA256SUMS \
-            --repo "$GITHUB_REPOSITORY" \
-            --title "Latest Agent Package" \
-            --notes "Auto-built from ${GITHUB_SHA}"
+          if ! gh release view latest-agent --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release create latest-agent --repo "$GITHUB_REPOSITORY" \
+              --title "Latest Agent Package" --notes "Auto-built from ${GITHUB_SHA}"
+          fi
+          gh release upload latest-agent agent/dist/*.zip agent/dist/SHA256SUMS \
+            --repo "$GITHUB_REPOSITORY" --clobber
+          # 清理旧版本 zip，避免 /latest-agent 同时挂多个 zip 让部署脚本取错包。
+          current_zip="$(basename "$(ls agent/dist/*.zip | head -1)")"
+          while read -r old_asset; do
+            [[ -n "$old_asset" && "$old_asset" != "$current_zip" ]] || continue
+            gh release delete-asset latest-agent "$old_asset" --repo "$GITHUB_REPOSITORY" --yes || true
+          done < <(gh release view latest-agent --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name' | grep -E '\.zip$' || true)
 
   build-agent-go:
     name: Go 受控端并存包（仅 agent-go 变更时）
     # 独立 Release latest-go-agent：绝不与 latest-agent 混放——服务器上线脚本
     # 会把 latest-agent 的第一个 zip 当作 Python 受控端包登记，混放会登记错包。
     # 严格灰度：Go 包只供控制台「Go 受控端」面板手动部署，不参与自动更新 offer。
-    needs: [changes, gate]
-    if: needs.changes.outputs.agent_go == 'true' && needs.gate.result == 'success'
+    needs: [changes, gate, gate-go]
+    if: needs.changes.outputs.agent_go == 'true' && needs.gate.result == 'success' && needs.gate-go.result == 'success'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -263,11 +287,18 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          gh release delete latest-go-agent --repo "$GITHUB_REPOSITORY" --yes --cleanup-tag || true
-          gh release create latest-go-agent agent-go/dist/observatory-goagent-*.zip agent-go/dist/SHA256SUMS \
-            --repo "$GITHUB_REPOSITORY" \
-            --title "Latest Go Companion Agent Package" \
-            --notes "Auto-built from ${GITHUB_SHA}; coexist/manual deploy only (never auto-offered)"
+          if ! gh release view latest-go-agent --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release create latest-go-agent --repo "$GITHUB_REPOSITORY" \
+              --title "Latest Go Companion Agent Package" \
+              --notes "Auto-built from ${GITHUB_SHA}; coexist/manual deploy only (never auto-offered)"
+          fi
+          gh release upload latest-go-agent agent-go/dist/observatory-goagent-*.zip agent-go/dist/SHA256SUMS \
+            --repo "$GITHUB_REPOSITORY" --clobber
+          current_zip="$(basename "$(ls agent-go/dist/observatory-goagent-*.zip | head -1)")"
+          while read -r old_asset; do
+            [[ -n "$old_asset" && "$old_asset" != "$current_zip" ]] || continue
+            gh release delete-asset latest-go-agent "$old_asset" --repo "$GITHUB_REPOSITORY" --yes || true
+          done < <(gh release view latest-go-agent --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name' | grep -E '\.zip$' || true)
 
   build-server:
     name: 服务端镜像 → ghcr
@@ -302,14 +333,15 @@ jobs:
 
   deploy-hk:
     name: 香港服务器拉取上线
-    needs: [changes, gate, build-server, build-agent, build-agent-go]
+    needs: [changes, gate, build-server, build-agent, build-agent-go, gate-go]
     if: >-
       always() &&
       needs.changes.result == 'success' &&
       needs.gate.result == 'success' &&
       needs.build-server.result == 'success' &&
       (needs.build-agent.result == 'success' || needs.build-agent.result == 'skipped') &&
-      (needs.build-agent-go.result == 'success' || needs.build-agent-go.result == 'skipped' || needs.build-agent-go.result == 'failure')
+      (needs.build-agent-go.result == 'success' || needs.build-agent-go.result == 'skipped') &&
+      (needs.gate-go.result == 'success' || needs.gate-go.result == 'skipped')
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -322,6 +354,31 @@ jobs:
           [ -n "$OBS_DEPLOY_KEY" ] || { echo "缺少 secret OBS_DEPLOY_KEY" >&2; exit 1; }
           install -m 600 /dev/null "$HOME/obs_deploy_key"
           printf '%s\n' "$OBS_DEPLOY_KEY" > "$HOME/obs_deploy_key"
+      - name: 同步服务器部署脚本
+        # 生产 /opt/observatory 是旧 checkout，不会自动跟随仓库 deploy/；先同步
+        # 本仓库的 pull-and-restart.sh（SHA 校验/健康通过后再登记受控端包）。
+        env:
+          OBS_DEPLOY_HOST: ${{ secrets.OBS_DEPLOY_HOST }}
+          OBS_DEPLOY_PORT: ${{ secrets.OBS_DEPLOY_PORT }}
+          OBS_DEPLOY_USER: ${{ secrets.OBS_DEPLOY_USER }}
+        run: |
+          set -euo pipefail
+          scp_base=(-i "$HOME/obs_deploy_key" -P "$OBS_DEPLOY_PORT" \
+            -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=15)
+          ssh_base=(-i "$HOME/obs_deploy_key" -p "$OBS_DEPLOY_PORT" \
+            -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new \
+            -o ConnectTimeout=15 -o ServerAliveInterval=15)
+          for attempt in 1 2 3; do
+            if scp "${scp_base[@]}" deploy/pull-and-restart.sh \
+              "$OBS_DEPLOY_USER@$OBS_DEPLOY_HOST:/opt/observatory/deploy/pull-and-restart.sh.new" \
+              && ssh "${ssh_base[@]}" "$OBS_DEPLOY_USER@$OBS_DEPLOY_HOST" \
+                "set -e; bash -n /opt/observatory/deploy/pull-and-restart.sh.new; chmod 755 /opt/observatory/deploy/pull-and-restart.sh.new; mv /opt/observatory/deploy/pull-and-restart.sh.new /opt/observatory/deploy/pull-and-restart.sh"; then
+              exit 0
+            fi
+            echo "部署脚本同步失败（第 $attempt/3 次）" >&2
+            sleep 10
+          done
+          exit 1
       - name: 触发 pull-and-restart
         env:
           OBS_DEPLOY_HOST: ${{ secrets.OBS_DEPLOY_HOST }}
@@ -365,7 +422,8 @@ jobs:
             -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new \
             -o ConnectTimeout=15 -o ServerAliveInterval=15)
           for attempt in 1 2 3; do
-            if scp "${scp_base[@]}" "go-release/$name" \
+            if ssh "${ssh_base[@]}" "$OBS_DEPLOY_USER@$OBS_DEPLOY_HOST" "mkdir -p /opt/observatory/agent/dist" \
+              && scp "${scp_base[@]}" "go-release/$name" \
               "$OBS_DEPLOY_USER@$OBS_DEPLOY_HOST:/opt/observatory/agent/dist/$name" \
               && ssh "${ssh_base[@]}" "$OBS_DEPLOY_USER@$OBS_DEPLOY_HOST" \
                 "set -e; docker cp /opt/observatory/agent/dist/$name observatory-api:/data/tmp/$name; docker exec observatory-api rm -f /data/packages/$name >/dev/null 2>&1 || true; docker exec -w /srv observatory-api python -m observatory.cli package-add /data/tmp/$name; docker exec observatory-api rm -f /data/tmp/$name"; then

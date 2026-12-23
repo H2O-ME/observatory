@@ -88,10 +88,12 @@ def _bucket(request: Request, name: str) -> Any | None:
 
 
 def _enforce_buckets(request: Request, *, uid: str, ip: str) -> None:
-    """Three sliding-window buckets; expired hits simply fall out (no bans)."""
+    """UID/global sliding-window buckets; expired hits simply fall out (no bans).
+
+    IP 桶已在入口按"先形状后计数"的顺序单独消费一次，这里不再重复扣减。
+    """
 
     for name, key in (
-        ("enroll_ip_limiter", f"enroll:ip:{ip}"),
         ("enroll_uid_limiter", f"enroll:uid:{uid}"),
         ("enroll_global_limiter", "enroll:global"),
     ):
@@ -179,6 +181,55 @@ def _clean(value: Any, limit: int) -> str:
     return str(value if value is not None else "").strip()[:limit]
 
 
+def _clean_capture(raw: Any) -> dict[str, Any] | None:
+    """Normalize a reported capture health block (untrusted register/heartbeat)."""
+
+    if not isinstance(raw, dict):
+        return None
+    try:
+        sessions = int(raw.get("sessions") or 0)
+    except (TypeError, ValueError):
+        sessions = 0
+    try:
+        at_ms = int(raw.get("at_ms") or 0)
+    except (TypeError, ValueError):
+        at_ms = 0
+    workers_raw = raw.get("workers")
+    workers = [str(item)[:120] for item in workers_raw[:32]] if isinstance(workers_raw, list) else []
+    return {
+        "state": str(raw.get("state") or "")[:30],
+        "reason": str(raw.get("reason") or "")[:200],
+        "workers": workers,
+        "sessions": sessions,
+        "at_ms": at_ms,
+    }
+
+
+def _clean_sysinfo(raw: Any) -> dict[str, Any]:
+    if not isinstance(raw, dict):
+        return {}
+    out = dict(raw)
+    if "capture" in out:
+        capture = _clean_capture(out.get("capture"))
+        if capture is None:
+            out.pop("capture", None)
+        else:
+            out["capture"] = capture
+    return out
+
+
+def _agent_identity(uid: Any, payload: dict[str, Any]) -> tuple[str, str]:
+    """正常化自报的 Go 伴生身份（非 go 实现不保留 host_uid）。
+
+    归属匹配（companions.py）还要求 UID 严格等于 ``<host_uid>-G``，因此自报
+    任意 host_uid 不能把行挂到别人的主机卡片/路由上。
+    """
+
+    impl = _clean(payload.get("agent_impl"), 16).lower()
+    host_uid = _clean(payload.get("host_uid"), 64).upper() if impl == "go" else ""
+    return impl, host_uid
+
+
 def _apply_metadata(device: Device, payload: dict[str, Any]) -> None:
     """Copy the reported facts onto the row (never trusts lengths or types)."""
 
@@ -189,10 +240,10 @@ def _apply_metadata(device: Device, payload: dict[str, Any]) -> None:
     device.agent_version = _clean(payload.get("agent_version"), 30)
     # v12 并存字段：Go 受控端上报 agent_impl="go" 与主机 uid；旧 Python 版
     # 不带这两个键，保持默认空值。
-    device.agent_impl = _clean(payload.get("agent_impl"), 16).lower()
-    device.host_uid = _clean(payload.get("host_uid"), 64).upper()
-    sysinfo = payload.get("sysinfo")
-    device.sysinfo = sysinfo if isinstance(sysinfo, dict) else {}
+    impl, host_uid = _agent_identity(device.uid, payload)
+    device.agent_impl = impl
+    device.host_uid = host_uid
+    device.sysinfo = _clean_sysinfo(payload.get("sysinfo"))
     boot_id = str(payload.get("boot_id") or "")
     if boot_id:
         device.boot_id = boot_id[:64]
@@ -200,7 +251,7 @@ def _apply_metadata(device: Device, payload: dict[str, Any]) -> None:
         device.name = _clean(payload.get("hostname") or device.uid, 120)
 
 
-def _metadata_values(payload: dict[str, Any]) -> dict[str, Any]:
+def _metadata_values(payload: dict[str, Any], uid: Any) -> dict[str, Any]:
     """The same facts as a plain dict, for the conditional ``UPDATE``."""
 
     values: dict[str, Any] = {
@@ -210,16 +261,16 @@ def _metadata_values(payload: dict[str, Any]) -> dict[str, Any]:
         "arch": _clean(payload.get("arch"), 30),
         "agent_version": _clean(payload.get("agent_version"), 30),
     }
-    sysinfo = payload.get("sysinfo")
-    values["sysinfo"] = sysinfo if isinstance(sysinfo, dict) else {}
+    values["sysinfo"] = _clean_sysinfo(payload.get("sysinfo"))
     boot_id = str(payload.get("boot_id") or "")
     if boot_id:
         values["boot_id"] = boot_id[:64]
     # 只在请求显式携带时覆写（旧版 Python 重注册不带这两键，不能清掉已有标记）。
+    impl, host_uid = _agent_identity(uid, payload)
     if "agent_impl" in payload:
-        values["agent_impl"] = _clean(payload.get("agent_impl"), 16).lower()
+        values["agent_impl"] = impl
     if "host_uid" in payload:
-        values["host_uid"] = _clean(payload.get("host_uid"), 64).upper()
+        values["host_uid"] = host_uid
     return values
 
 
@@ -293,7 +344,7 @@ async def _rotate_and_activate(
     previous = str(device.token_hash or "")
     token = new_device_token()
 
-    values = _metadata_values(payload)
+    values = _metadata_values(payload, device.uid)
     values.update(
         {
             "token_hash": device_token_hash(token, settings.secret_key),

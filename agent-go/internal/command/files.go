@@ -489,6 +489,14 @@ func writeChunk(path string, offset int64, data []byte, truncate, allowWrite boo
 	if offset < 0 {
 		return nil, &fileOpError{"写入 offset 非法"}
 	}
+	if truncate && offset > MaxWriteSpanBytes {
+		// truncate 后仍按 offset 定位写入；允许任意大 offset 可在磁盘上凭空造出
+		// 巨大稀疏洞，绕过下面的稀疏防护，因此同样限制绝对跨度。
+		return nil, &fileOpError{fmt.Sprintf(
+			"truncate 写入 offset %d 超过 %dMiB 上限",
+			offset, MaxWriteSpanBytes/(1024*1024),
+		)}
+	}
 	fileWriteMu.Lock()
 	defer fileWriteMu.Unlock()
 	var currentSize int64
@@ -527,9 +535,12 @@ func writeChunk(path string, offset int64, data []byte, truncate, allowWrite boo
 			return nil, errors.New(describeFileError(err))
 		}
 	}
-	if _, err := handle.Write(data); err != nil {
+	if n, err := handle.Write(data); err != nil {
 		_ = handle.Close()
 		return nil, errors.New(describeFileError(err))
+	} else if n != len(data) {
+		_ = handle.Close()
+		return nil, fmt.Errorf("写入不完整：仅写入 %d/%d 字节", n, len(data))
 	}
 	if err := handle.Close(); err != nil {
 		return nil, errors.New(describeFileError(err))
@@ -664,6 +675,12 @@ func performFileOp(op string, payload map[string]any, allowWrite bool) (map[stri
 	case "drives", "list", "stat", "mkdir", "delete", "rename", "copy", "move", "search", "read", "write", "hash":
 	default:
 		return nil, &fileOpError{fmt.Sprintf("不支持的操作: %s", op)}
+	}
+	if !allowWrite {
+		switch op {
+		case "mkdir", "delete", "rename", "copy", "move", "write":
+			return nil, &fileOpError{"服务器已禁用文件写入"}
+		}
 	}
 	pathValue := payload["path"]
 	switch op {

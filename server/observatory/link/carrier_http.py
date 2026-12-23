@@ -105,6 +105,7 @@ async def link_http(
             device_reporter=make_agent_report_reporter(request.app),
             update_offer_provider=getattr(request.app.state, "update_offer_provider", None),
             event_sink=getattr(request.app.state, "agent_event_sink", None),
+            credential_current=identity.matched == "current",
         )
         # F21: atomic compare-and-set — a concurrent POST may have registered its
         # own session between our get() and here; only the winner proceeds.

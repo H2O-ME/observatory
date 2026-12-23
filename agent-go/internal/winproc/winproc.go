@@ -155,15 +155,17 @@ func Run(command string, timeout time.Duration) Outcome {
 	// 读句柄所有权交给 drain：自己读完自己关。绝不能在 drain 仍阻塞在
 	// ReadFile 时从别的线程 CloseHandle——Windows 不支持关闭正在被同步
 	// 系统调用使用的句柄，会污染句柄表（实测触发 runtime setevent/netpoll
-	// errno=6/735 fatal）。就算 EOF 兜底超时放弃等输出，drain 也会在杀树
-	// 之后管道破裂、自然解除阻塞并自行关句柄。
+	// errno=6/735 fatal）。EOF 兜底超时后先 CancelIoEx 解除阻塞，再由 drain
+	// 自行关句柄（避免逃出 Job 的进程握管道时永久泄漏 goroutine/句柄）。
 	var stdoutBuf, stderrBuf truncBuffer
+	stdoutH := &cancelableHandle{h: stdoutP.takeRead()}
+	stderrH := &cancelableHandle{h: stderrP.takeRead()}
 	doneReading := make(chan struct{})
 	go func() {
 		var wg sync.WaitGroup
 		wg.Add(2)
-		go func() { defer wg.Done(); stdoutBuf.drain(stdoutP.takeRead(), StdoutLimit) }()
-		go func() { defer wg.Done(); stderrBuf.drain(stderrP.takeRead(), StderrLimit) }()
+		go func() { defer wg.Done(); stdoutBuf.drain(stdoutH, StdoutLimit) }()
+		go func() { defer wg.Done(); stderrBuf.drain(stderrH, StderrLimit) }()
 		wg.Wait()
 		close(doneReading)
 	}()
@@ -180,6 +182,12 @@ func Run(command string, timeout time.Duration) Outcome {
 	case <-time.After(timeout):
 		timedOut = true
 		_ = windows.TerminateJobObject(job, 1)
+		// 等进程真正退出再走收尾/关闭句柄，避免与后台 WaitForSingleObject
+		// 跨线程使用同一句柄。
+		select {
+		case <-waitDone:
+		case <-time.After(5 * time.Second):
+		}
 	}
 
 	// 收尾：进程退出但孙进程还握管道 → EOF 不来 → 杀树兜底（0.3.20 语义）。
@@ -189,15 +197,27 @@ func Run(command string, timeout time.Duration) Outcome {
 		_ = windows.TerminateJobObject(job, 1)
 		select {
 		case <-doneReading:
-		case <-time.After(2 * time.Second): // 仍不通就带部分输出走，drain 自行收尾
+		case <-time.After(2 * time.Second): // 仍不通：CancelIoEx 解除读阻塞，带部分输出走
+			stdoutH.cancel()
+			stderrH.cancel()
+			select {
+			case <-doneReading:
+			case <-time.After(200 * time.Millisecond):
+				stdoutH.cancel()
+				stderrH.cancel()
+				select {
+				case <-doneReading:
+				case <-time.After(800 * time.Millisecond):
+				}
+			}
 		}
 	}
 
 	out := Outcome{
 		Stdout:          stdoutBuf.result(),
 		Stderr:          stderrBuf.result(),
-		StdoutTruncated: stdoutBuf.truncated,
-		StderrTruncated: stderrBuf.truncated,
+		StdoutTruncated: stdoutBuf.Truncated(),
+		StderrTruncated: stderrBuf.Truncated(),
 		DurationMS:      time.Since(started).Milliseconds(),
 		TimedOut:        timedOut,
 	}
@@ -273,6 +293,36 @@ func newKillOnCloseJob() (windows.Handle, error) {
 	return job, nil
 }
 
+// cancelableHandle 串行化后台 drain 持有的读句柄与 CancelIoEx，避免跨线程
+// CloseHandle；取消后由 drain 自己 ReadFile 返回并关闭句柄。
+type cancelableHandle struct {
+	mu sync.Mutex
+	h  windows.Handle
+}
+
+func (c *cancelableHandle) raw() windows.Handle {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.h
+}
+
+func (c *cancelableHandle) cancel() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.h != 0 {
+		_ = windows.CancelIoEx(c.h, nil)
+	}
+}
+
+func (c *cancelableHandle) close() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.h != 0 {
+		_ = windows.CloseHandle(c.h)
+		c.h = 0
+	}
+}
+
 type truncBuffer struct {
 	mu        sync.Mutex
 	buf       []byte
@@ -284,12 +334,12 @@ type truncBuffer struct {
 // goroutine 关自己的句柄，消除跨线程关句柄竞态）。
 // 用 windows.ReadFile 直接读：os.NewFile 会把管道句柄挂进 Go netpoller（IOCP），
 // 句柄关闭/复用后会污染轮询器（netpoll fatal），这里绝不能走 os.File。
-func (b *truncBuffer) drain(h windows.Handle, limit int) {
-	defer windows.CloseHandle(h)
+func (b *truncBuffer) drain(h *cancelableHandle, limit int) {
+	defer h.close()
 	chunk := make([]byte, 32*1024)
 	for {
 		var read uint32
-		err := windows.ReadFile(h, chunk, &read, nil)
+		err := windows.ReadFile(h.raw(), chunk, &read, nil)
 		if read > 0 {
 			b.mu.Lock()
 			if len(b.buf) < limit {
@@ -306,7 +356,7 @@ func (b *truncBuffer) drain(h windows.Handle, limit int) {
 			b.mu.Unlock()
 		}
 		if err != nil {
-			return // EOF（ERROR_BROKEN_PIPE）或其他错误：带已有数据收尾
+			return // EOF（ERROR_BROKEN_PIPE）/取消/其他错误：带已有数据收尾
 		}
 	}
 }
@@ -327,6 +377,14 @@ func (b *truncBuffer) result() string {
 		}
 	}
 	return s
+}
+
+// Truncated 是否发生过截断（持锁读取：drain goroutine 可能在 EOF 宽限超时
+// 后仍在写 truncated 标志）。
+func (b *truncBuffer) Truncated() bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.truncated
 }
 
 // decodeOutput utf-8 失败转 GBK（中文 Windows cmd 输出是 cp936，exec.py:64-72）。

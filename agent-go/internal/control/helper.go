@@ -66,7 +66,7 @@ func RunHelper(opts HelperOptions, stdin io.Reader, stdout io.Writer, stderr io.
 	readerDone := make(chan struct{})
 	go func() {
 		defer close(readerDone)
-		defer state.ReleaseAll()
+		defer releaseAllWithRetry(state, 3)
 		defer stop()
 		scanner := bufio.NewScanner(stdin)
 		scanner.Buffer(make([]byte, 64*1024), 1<<20)
@@ -101,7 +101,7 @@ func RunHelper(opts HelperOptions, stdin io.Reader, stdout io.Writer, stderr io.
 	// 读取协程那时通常正阻塞在等 stdin 上，不会自己醒来）。
 	go func() {
 		<-stopCh
-		state.ReleaseAll()
+		releaseAllWithRetry(state, 3)
 	}()
 
 	// 本地租约兜底：服务进程消失/计时器失灵时也能按时释放按键。
@@ -131,9 +131,26 @@ func RunHelper(opts HelperOptions, stdin io.Reader, stdout io.Writer, stderr io.
 	select {
 	case <-readerDone:
 	case <-time.After(readerExitWait):
-		state.ReleaseAll()
+		releaseAllWithRetry(state, 5)
 	}
 	return err
+}
+
+// releaseAllWithRetry 抬起所有按住的键/按钮；SendInput 偶发失败（UIPI/桌面
+// 切换竞态）时有限次退避重试，尽量不留下卡键。
+func releaseAllWithRetry(state *InputState, attempts int) {
+	if attempts < 1 {
+		attempts = 1
+	}
+	for i := 0; i < attempts; i++ {
+		state.ReleaseAll()
+		if state.PendingCount() == 0 {
+			return
+		}
+		if i+1 < attempts {
+			time.Sleep(20 * time.Millisecond)
+		}
+	}
 }
 
 // captureLoop 按固定帧率采屏并写出到 stdout；stopCh 关闭即返回。

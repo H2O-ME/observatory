@@ -9,8 +9,10 @@ import (
 	stdlog "log"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"gopkg.in/natefinch/lumberjack.v2"
@@ -38,12 +40,21 @@ var levelNames = map[Level]string{Debug: "DEBUG", Info: "INFO", Warn: "WARN", Er
 type Logger struct {
 	mu      sync.Mutex
 	writers []io.Writer
-	min     Level
+	min     atomic.Int32
 }
 
 // New 构建日志器：文件滚动 + 可选控制台；调用方负责 Close（仅控制台模式无需）。
 func New(logsDir string, console bool) (*Logger, error) {
-	l := &Logger{min: Info}
+	l := &Logger{}
+	l.min.Store(int32(Info))
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("OBS_LOG_LEVEL"))) {
+	case "debug":
+		l.SetLevel(Debug)
+	case "warn", "warning":
+		l.SetLevel(Warn)
+	case "error":
+		l.SetLevel(Error)
+	}
 	if logsDir != "" {
 		if err := os.MkdirAll(logsDir, 0o700); err != nil {
 			return nil, fmt.Errorf("创建日志目录失败: %w", err)
@@ -61,8 +72,42 @@ func New(logsDir string, console bool) (*Logger, error) {
 	return l, nil
 }
 
-// SetLevel 调整输出门槛（OBS_LOG_LEVEL 环境变量在 main 里解析后调用）。
-func (l *Logger) SetLevel(min Level) { l.min = min }
+// SetLevel 调整输出门槛（OBS_LOG_LEVEL 在 New 中解析；并发安全）。
+func (l *Logger) SetLevel(level Level) { l.min.Store(int32(level)) }
+
+// secretValueRE 对齐 Python core/logging.py SecretScrubber：落盘前兜底脱敏
+// "token=…" / "enroll_code": "…" 之类敏感值，避免错误文本回显导致泄漏。
+var secretValueRE = regexp.MustCompile(
+	`(?i)\b(install_token|device_token|access_token|token|authorization|secret|password|enroll_code)(\s*['"]?\s*[:=]\s*['"]?)([^\s'",;)\]}]+)`,
+)
+
+// bearerRE 匹配 Authorization: Bearer <token> 里的实际令牌（上面的键值正则
+// 遇到空格只截到 "Bearer" 本身）。
+var bearerRE = regexp.MustCompile(`(?i)\b(bearer\s+)([A-Za-z0-9._~+/=-]{6,})`)
+
+func scrubSecrets(message string) string {
+	if !strings.Contains(strings.ToLower(message), "token") &&
+		!strings.Contains(strings.ToLower(message), "secret") &&
+		!strings.Contains(strings.ToLower(message), "password") &&
+		!strings.Contains(strings.ToLower(message), "code") &&
+		!strings.Contains(strings.ToLower(message), "authorization") &&
+		!strings.Contains(strings.ToLower(message), "bearer") {
+		return message
+	}
+	out := secretValueRE.ReplaceAllStringFunc(message, func(match string) string {
+		parts := secretValueRE.FindStringSubmatch(match)
+		if len(parts) < 4 {
+			return match
+		}
+		value := parts[3]
+		redacted := "***"
+		if len(value) > 4 {
+			redacted = value[:2] + "***" + value[len(value)-2:]
+		}
+		return parts[1] + parts[2] + redacted
+	})
+	return bearerRE.ReplaceAllString(out, "${1}***")
+}
 
 // BindStandardLog 把标准库 log.Printf 的输出接到本日志器。受控端各包用
 // log.Printf 输出诊断（控制会话起停、采集失败、上传重试等）；服务模式下
@@ -95,12 +140,12 @@ func (l *Logger) Close() {
 }
 
 func (l *Logger) logf(level Level, format string, args ...any) {
-	if level < l.min {
+	if int32(level) < l.min.Load() {
 		return
 	}
 	now := time.Now()
-	line := fmt.Sprintf("%s [%s] %s\n",
-		now.Format("2006-01-02 15:04:05.000"), levelNames[level], fmt.Sprintf(format, args...))
+	message := scrubSecrets(fmt.Sprintf(format, args...))
+	line := fmt.Sprintf("%s [%s] %s\n", now.Format("2006-01-02 15:04:05.000"), levelNames[level], message)
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	for _, w := range l.writers {

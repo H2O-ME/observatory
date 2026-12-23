@@ -205,7 +205,7 @@ def acl_grants(*, allow_owner: bool = False) -> list[str]:
     return grants
 
 
-def _harden_acl(path: Path, *, allow_owner: bool = False) -> None:
+def _harden_acl(path: Path, *, allow_owner: bool = False, force: bool = False) -> None:
     """P1（2026-10 审查）：收紧数据目录/配置的 DACL 到 SYSTEM+Administrators。
 
     ProgramData 子目录继承的默认 ACL 允许本地 Users 读取；config.json 里躺着
@@ -228,7 +228,7 @@ def _harden_acl(path: Path, *, allow_owner: bool = False) -> None:
 
     if os.name != "nt":
         return
-    if not is_production_path(path):
+    if not force and not is_production_path(path):
         return
     grants = acl_grants(allow_owner=allow_owner)
     try:
@@ -820,6 +820,13 @@ class ConfigStore:
                 indent=2,
             )
             target.write_text(text, encoding="utf-8")
+            # fallback 位于安装目录（Program Files），默认继承 Users 可读；
+            # 里面含设备令牌/准入密钥，必须同数据目录一样收紧 ACL。
+            try:
+                if target.resolve().parent == install_dir().resolve():
+                    _harden_acl(target, force=True)
+            except Exception as exc:  # noqa: BLE001 - 加固失败不阻断保存
+                log.warning("fallback 配置 ACL 收紧失败（%s）：%s", target, exc)
             log.warning("配置已写入 fallback %s（主路径持续不可写时设备靠它免于失忆）", target)
         except OSError as exc:
             log.error("fallback 配置也写不进 %s: %s", target, exc)

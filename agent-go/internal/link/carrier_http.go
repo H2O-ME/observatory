@@ -39,7 +39,7 @@ func (l *Link) runHTTPPhase(ctx context.Context) bool {
 		interval = MinHTTPRoundS
 	}
 	nextProbeAt := time.Time{}
-	for !l.isClosing() {
+	for !l.isClosing() && ctx.Err() == nil {
 		started := time.Now()
 		l.wake.drain()
 		if nextProbeAt.IsZero() {
@@ -84,7 +84,9 @@ func (l *Link) runHTTPPhase(ctx context.Context) bool {
 				}
 				return false // 回到载体循环顶部重新走 WS
 			}
-			return false // 终态由 Run 处理
+			// HTTP 410：终态。必须在这里终止，否则会回到载体循环反复重试 WS/HTTP。
+			l.terminate(goneReason(roundErr))
+			return false
 		case KindClosed:
 			return false
 		}

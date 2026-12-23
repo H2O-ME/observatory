@@ -132,6 +132,29 @@ func TestInputStateReleaseFailureKeepsLedger(t *testing.T) {
 	}
 }
 
+func TestReleaseAllWithRetryRetriesUntilCleared(t *testing.T) {
+	state := NewInputState()
+	state.keys[0x41] = true
+	state.buttons[1] = true
+	failures := 2
+	calls := 0
+	state.sender = func(inputs []winInput) bool {
+		calls++
+		if failures > 0 {
+			failures--
+			return false
+		}
+		return true
+	}
+	releaseAllWithRetry(state, 3)
+	if state.PendingCount() != 0 {
+		t.Fatalf("重试后应全部释放，仍有 %d 个按下", state.PendingCount())
+	}
+	if calls != 4 { // 第 1/2 次失败（每次两个键各调一次 sender），第 3 次成功
+		t.Fatalf("sender 调用次数异常: %d", calls)
+	}
+}
+
 func TestHandleUnsupportedEventLogsNotPanics(t *testing.T) {
 	state := NewInputState()
 	state.sender = func(inputs []winInput) bool { return true }

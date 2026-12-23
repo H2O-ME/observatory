@@ -10,7 +10,6 @@ import (
 	"fmt"
 	"image/jpeg"
 	"io"
-	"os"
 	"os/exec"
 	"strconv"
 	"strings"
@@ -269,15 +268,81 @@ func openNulInput() (windows.Handle, error) {
 	return handle, nil
 }
 
+// readAllLimited 读取至多 limit 字节作为返回值，但到达上限后继续丢弃式
+// drain 到 EOF：读端提前关闭会让仍在写管道的子进程收到 broken pipe 或阻塞。
+// captureReadHandle 串行化 helper 管道读句柄与 CancelIoEx；读取线程自行关闭句柄。
+type captureReadHandle struct {
+	mu sync.Mutex
+	h  windows.Handle
+}
+
+func (c *captureReadHandle) raw() windows.Handle {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.h
+}
+
+func (c *captureReadHandle) cancel() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.h != 0 {
+		_ = windows.CancelIoEx(c.h, nil)
+	}
+}
+
+func (c *captureReadHandle) close() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.h != 0 {
+		_ = windows.CloseHandle(c.h)
+		c.h = 0
+	}
+}
+
+// readHandleLimited 直接读 pipe 句柄（不经 os.File/netpoller），到上限后继续
+// 排空丢弃；EOF/管道破裂/取消时返回已有数据。句柄所有权交给调用者。
+func readHandleLimited(rh *captureReadHandle, limit int) ([]byte, error) {
+	defer rh.close()
+	data := make([]byte, 0, min(limit, 64*1024))
+	buf := make([]byte, 32*1024)
+	for {
+		var n uint32
+		err := windows.ReadFile(rh.raw(), buf, &n, nil)
+		if n > 0 && len(data) < limit {
+			take := int(n)
+			if len(data)+take > limit {
+				take = limit - len(data)
+			}
+			data = append(data, buf[:take]...)
+		}
+		if err != nil {
+			if errors.Is(err, windows.ERROR_BROKEN_PIPE) || errors.Is(err, windows.ERROR_HANDLE_EOF) {
+				return data, nil
+			}
+			return data, err
+		}
+	}
+}
+
 func readAllLimited(r io.Reader, limit int) ([]byte, error) {
-	data, err := io.ReadAll(io.LimitReader(r, int64(limit)+1))
-	if err != nil {
-		return nil, err
+	data := make([]byte, 0, min(limit, 64*1024))
+	buf := make([]byte, 32*1024)
+	for {
+		n, err := r.Read(buf)
+		if n > 0 && len(data) < limit {
+			take := n
+			if len(data)+take > limit {
+				take = limit - len(data)
+			}
+			data = append(data, buf[:take]...)
+		}
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				return data, nil
+			}
+			return data, err
+		}
 	}
-	if len(data) > limit {
-		data = data[:limit]
-	}
-	return data, nil
 }
 
 func runSessionHelper(exePath string, args []string, timeout time.Duration) ([]byte, string, error) {
@@ -380,8 +445,8 @@ func runSessionHelper(exePath string, args []string, timeout time.Duration) ([]b
 	defer windows.CloseHandle(pi.Process)
 	defer windows.CloseHandle(pi.Thread)
 
-	stdoutFile := os.NewFile(uintptr(stdoutR), "capture-stdout")
-	stderrFile := os.NewFile(uintptr(stderrR), "capture-stderr")
+	stdoutHandle := &captureReadHandle{h: stdoutR}
+	stderrHandle := &captureReadHandle{h: stderrR}
 	type readResult struct {
 		data []byte
 		err  error
@@ -389,13 +454,11 @@ func runSessionHelper(exePath string, args []string, timeout time.Duration) ([]b
 	stdoutCh := make(chan readResult, 1)
 	stderrCh := make(chan readResult, 1)
 	go func() {
-		data, rerr := readAllLimited(stdoutFile, maxCaptureOutputBytes)
-		_ = stdoutFile.Close()
+		data, rerr := readHandleLimited(stdoutHandle, maxCaptureOutputBytes)
 		stdoutCh <- readResult{data: data, err: rerr}
 	}()
 	go func() {
-		data, rerr := readAllLimited(stderrFile, maxCapturedStderr)
-		_ = stderrFile.Close()
+		data, rerr := readHandleLimited(stderrHandle, maxCapturedStderr)
 		stderrCh <- readResult{data: data, err: rerr}
 	}()
 
@@ -413,15 +476,35 @@ func runSessionHelper(exePath string, args []string, timeout time.Duration) ([]b
 		<-waitCh
 	}
 	var stdoutRes, stderrRes readResult
+	stdoutDone, stderrDone := false, false
 	select {
 	case stdoutRes = <-stdoutCh:
+		stdoutDone = true
 	case <-time.After(3 * time.Second):
 		stdoutRes = readResult{err: errors.New("读取 stdout 超时")}
+		stdoutHandle.cancel()
 	}
 	select {
 	case stderrRes = <-stderrCh:
+		stderrDone = true
 	case <-time.After(time.Second):
 		stderrRes = readResult{}
+		stderrHandle.cancel()
+	}
+	// 取消后让读 goroutine 有机会自行关闭句柄，避免函数返回后仍滞留。
+	for _, wait := range []struct {
+		done bool
+		ch   <-chan readResult
+	}{{stdoutDone, stdoutCh}, {stderrDone, stderrCh}} {
+		if wait.done {
+			continue
+		}
+		select {
+		case <-wait.ch:
+		case <-time.After(200 * time.Millisecond):
+			stdoutHandle.cancel()
+			stderrHandle.cancel()
+		}
 	}
 	stderrText := string(stderrRes.data)
 	if timedOut {

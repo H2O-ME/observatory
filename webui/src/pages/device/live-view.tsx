@@ -31,6 +31,15 @@ const PAD_WHEEL_STEP_PX = 36;
 const PAD_TOUCH_SENSITIVITY = 1.8;
 const PAD_MOUSE_SENSITIVITY = 1.0;
 const PAD_MOVE_THROTTLE_MS = 16;
+/** 双指距离每变化 18% 算一格缩放（对数比，张开/捏合对称）。 */
+const PAD_PINCH_LOG_STEP = Math.log(1.18);
+/** 惯性滚动：每帧衰减系数、停止阈值（像素/帧）、帧长、单次最多补的格数。 */
+const PAD_INERTIA_FRICTION = 0.92;
+const PAD_INERTIA_MIN_PX = 1.5;
+const PAD_INERTIA_FRAME_MS = 16;
+const PAD_MAX_WHEEL_STEPS = 6;
+/** Ctrl 的虚拟键码：双指缩放 = Ctrl+滚轮。 */
+const VK_CONTROL = 0x11;
 
 type ControlStatus = "idle" | "granting" | "connecting" | "streaming" | "error" | "closed";
 type ControlMode = "video" | "pad";
@@ -288,6 +297,14 @@ export function LiveView({ device }: Props) {
     wheelAccum: 0,
     accX: 0,
     accY: 0,
+    /** 双指初始间距与已消费的缩放格数（捏合/张开）。 */
+    pinchDist: 0,
+    pinchLog: 0,
+    /** 双指抬起后的惯性速度（格/帧）与帧定时器。 */
+    inertia: 0,
+    inertiaTimer: 0,
+    /** 双指最后一次产生位移的时间戳（抬手前停住则清零惯性）。 */
+    lastMoveAt: 0,
   });
   const lastPadMoveRef = useRef(0);
   const inputCountRef = useRef(0);
@@ -398,6 +415,16 @@ export function LiveView({ device }: Props) {
     pad.secondTap = false;
     pad.accX = 0;
     pad.accY = 0;
+    pad.pinchDist = 0;
+    pad.pinchLog = 0;
+    pad.longPressed = false;
+    pad.lastMoveAt = 0;
+    // 惯性定时器必须停：会话结束后它还会继续往死通道发滚轮。
+    if (pad.inertiaTimer) {
+      window.clearInterval(pad.inertiaTimer);
+      pad.inertiaTimer = 0;
+    }
+    pad.inertia = 0;
 
     for (const code of heldModifiersRef.current) {
       send({ type: "input", ev: { kind: "key", code, down: false } });
@@ -681,9 +708,11 @@ export function LiveView({ device }: Props) {
   const onPointerDown = (event: React.PointerEvent) => {
     if (event.pointerType === "touch") return;
     event.preventDefault();
+    (event.currentTarget as HTMLElement).focus?.();
     (event.target as HTMLElement).setPointerCapture?.(event.pointerId);
     const { x, y } = normalized(event.clientX, event.clientY);
-    const button = event.button === 2 ? 3 : event.button === 1 ? 2 : 1;
+    // DOM button: 0=left, 1=middle, 2=right. Agent protocol: 1=left, 2=right, 3=middle.
+    const button = event.button === 2 ? 2 : event.button === 1 ? 3 : 1;
     // W4：记下按下的键，失焦时补 up。
     heldButtonsRef.current.add(button);
     send({ type: "input", ev: { kind: "mouse", action: "move", x, y, norm: true } });
@@ -693,7 +722,7 @@ export function LiveView({ device }: Props) {
   const onPointerUp = (event: React.PointerEvent) => {
     if (event.pointerType === "touch") return;
     const { x, y } = normalized(event.clientX, event.clientY);
-    const button = event.button === 2 ? 3 : event.button === 1 ? 2 : 1;
+    const button = event.button === 2 ? 2 : event.button === 1 ? 3 : 1;
     heldButtonsRef.current.delete(button);
     send({ type: "input", ev: { kind: "mouse", action: "up", button, x, y, norm: true } });
   };
@@ -852,13 +881,72 @@ export function LiveView({ device }: Props) {
   //   拖动            = 移动光标
   //   轻点            = 左键单击
   //   长按            = 右键单击
+  //   长按后移动      = 左键拖拽（拖选文件/选区）
   //   双击后按住拖动  = 左键拖拽
-  //   双指上下滑      = 滚轮
+  //   双指上下滑      = 滚轮（抬手后有惯性）
+  //   双指捏合/张开   = Ctrl+滚轮缩放
   const padButton = (action: "down" | "up" | "click", button: number) => {
     send({ type: "input", ev: { kind: "mouse", action, button, relative: true, dx: 0, dy: 0 } });
     if (action === "down") heldButtonsRef.current.add(button);
     else if (action === "up") heldButtonsRef.current.delete(button);
     inputCountRef.current += 1;
+  };
+
+  const padWheel = (steps: number) => {
+    const direction = steps > 0 ? 1 : -1;
+    for (let i = 0; i < Math.min(PAD_MAX_WHEEL_STEPS, Math.abs(steps)); i += 1) {
+      send({ type: "input", ev: { kind: "wheel", delta: direction } });
+      inputCountRef.current += 1;
+    }
+  };
+
+  /** Ctrl+滚轮 = 缩放：按住 Ctrl 期间滚轮对远端是缩放语义。 */
+  const padZoom = (steps: number) => {
+    if (!steps) return;
+    const direction = steps > 0 ? 1 : -1;
+    const count = Math.min(PAD_MAX_WHEEL_STEPS, Math.abs(steps));
+    send({ type: "input", ev: { kind: "key", code: VK_CONTROL, down: true } });
+    for (let i = 0; i < count; i += 1) {
+      send({ type: "input", ev: { kind: "wheel", delta: direction } });
+      inputCountRef.current += 1;
+    }
+    send({ type: "input", ev: { kind: "key", code: VK_CONTROL, down: false } });
+  };
+
+  const stopPadInertia = () => {
+    const pad = padRef.current;
+    if (pad.inertiaTimer) {
+      window.clearInterval(pad.inertiaTimer);
+      pad.inertiaTimer = 0;
+    }
+    pad.inertia = 0;
+  };
+
+  /**
+   * 惯性滚动：双指抬起后按末速度衰减。
+   *
+   * 真实触控板抬手后内容还会继续滑一小段，缺了这一步双指滚动会有"急刹"
+   * 的生硬感。速度取抬手前最后一段的像素/帧，按固定摩擦衰减到阈值即停。
+   */
+  const startPadInertia = (velocity: number) => {
+    const pad = padRef.current;
+    stopPadInertia();
+    if (Math.abs(velocity) < 6) return;
+    pad.inertia = velocity;
+    pad.inertiaTimer = window.setInterval(() => {
+      const current = padRef.current;
+      current.inertia *= PAD_INERTIA_FRICTION;
+      if (!sessionRef.current || Math.abs(current.inertia) < PAD_INERTIA_MIN_PX) {
+        stopPadInertia();
+        return;
+      }
+      current.wheelAccum += current.inertia;
+      const steps = Math.trunc(current.wheelAccum / PAD_WHEEL_STEP_PX);
+      if (steps !== 0) {
+        current.wheelAccum -= steps * PAD_WHEEL_STEP_PX;
+        padWheel(steps);
+      }
+    }, PAD_INERTIA_FRAME_MS);
   };
 
   const flushPadMove = () => {
@@ -897,6 +985,12 @@ export function LiveView({ device }: Props) {
     return points.reduce((sum, point) => sum + point.y, 0) / points.length;
   };
 
+  const twoFingerDistance = () => {
+    const points = [...padRef.current.pointers.values()];
+    if (points.length < 2) return 0;
+    return Math.hypot(points[0].x - points[1].x, points[0].y - points[1].y);
+  };
+
   const onPadPointerEnter = (event: React.PointerEvent) => {
     if (event.pointerType !== "mouse") return;
     const pad = padRef.current;
@@ -907,14 +1001,15 @@ export function LiveView({ device }: Props) {
   const onPadPointerDown = (event: React.PointerEvent) => {
     if (!sessionRef.current) return;
     event.preventDefault();
+    (event.currentTarget as HTMLElement).focus?.();
     event.currentTarget.setPointerCapture?.(event.pointerId);
     const pad = padRef.current;
     if (event.pointerType === "mouse") {
       pad.lastX = event.clientX;
       pad.lastY = event.clientY;
       // 右键/中键直接单击；左键按下后由 pointerup 抬起，支持在触控板上拖动。
-      if (event.button === 2) padButton("click", 3);
-      else if (event.button === 1) padButton("click", 2);
+      if (event.button === 2) padButton("click", 2);
+      else if (event.button === 1) padButton("click", 3);
       else {
         padButton("down", 1);
         pad.mouseDown = true;
@@ -924,9 +1019,12 @@ export function LiveView({ device }: Props) {
 
     const point = { x: event.clientX, y: event.clientY };
     pad.pointers.set(event.pointerId, point);
+    // 任何新的触摸都打断上一次的惯性滑行（真实触控板同理）。
+    stopPadInertia();
     if (pad.pointers.size >= 2) {
-      // 第二根手指落下：取消点按/长按候选，进入双指滚动。
+      // 第二根手指落下：取消点按/长按候选，进入双指手势。
       cancelPadLongPress();
+      pad.longPressed = false;
       if (pad.dragging) {
         pad.dragging = false;
         padButton("up", 1);
@@ -936,6 +1034,9 @@ export function LiveView({ device }: Props) {
       pad.moved = true;
       pad.wheelY = twoFingerMidY();
       pad.wheelAccum = 0;
+      pad.pinchDist = twoFingerDistance();
+      pad.pinchLog = 0;
+      pad.lastMoveAt = performance.now();
       return;
     }
 
@@ -945,6 +1046,7 @@ export function LiveView({ device }: Props) {
     pad.downAt = performance.now();
     pad.longPressed = false;
     pad.twoFinger = false;
+    pad.lastMoveAt = 0;
     const now = performance.now();
     pad.secondTap =
       now - pad.lastTapAt <= DOUBLE_TAP_MS &&
@@ -953,9 +1055,9 @@ export function LiveView({ device }: Props) {
     pad.longPress = window.setTimeout(() => {
       pad.longPress = 0;
       if (pad.moved || pad.twoFinger || pad.pointers.size !== 1) return;
-      // 单指长按 = 右键（用户定的手势，和画面模式的长按拖拽不同）。
+      // 单指长按 = 右键。这里只**标记**，真正的右键在抬手时才发：
+      // 若用户按住后继续移动，说明想做的是拖选，先弹右键菜单会立刻打断它。
       pad.longPressed = true;
-      padButton("click", 3);
       navigator.vibrate?.(10);
     }, PAD_LONG_PRESS_MS);
   };
@@ -983,19 +1085,38 @@ export function LiveView({ device }: Props) {
       const midY = twoFingerMidY();
       const delta = pad.wheelY - midY; // 手指上滑 → 滚轮上滑（正值）
       pad.wheelY = midY;
+      const nowMs = performance.now();
+      if (Math.abs(delta) > 1) {
+        pad.twoFingerMoved = true;
+        // 归一到 16ms 帧速度，避免惯性强度随触控采样率漂移。
+        const dt = pad.lastMoveAt > 0 ? Math.max(8, Math.min(100, nowMs - pad.lastMoveAt)) : PAD_INERTIA_FRAME_MS;
+        pad.inertia = delta * (PAD_INERTIA_FRAME_MS / dt);
+        pad.lastMoveAt = nowMs;
+      }
       pad.wheelAccum += delta;
-      if (Math.abs(delta) > 1) pad.twoFingerMoved = true;
       const steps = Math.trunc(pad.wheelAccum / PAD_WHEEL_STEP_PX);
       if (steps !== 0) {
         pad.wheelAccum -= steps * PAD_WHEEL_STEP_PX;
-        const direction = steps > 0 ? 1 : -1;
-        for (let i = 0; i < Math.min(3, Math.abs(steps)); i += 1) {
-          send({ type: "input", ev: { kind: "wheel", delta: direction } });
-          inputCountRef.current += 1;
+        padWheel(steps);
+      }
+      // 双指间距变化 → 缩放（Ctrl+滚轮）。用增量对数比，每帧更新基准距离。
+      const dist = twoFingerDistance();
+      if (pad.pinchDist > 0 && dist > 0) {
+        const logRatio = Math.log(dist / pad.pinchDist);
+        pad.pinchDist = dist;
+        const total = pad.pinchLog + logRatio;
+        const stepsZoom = Math.trunc(total / PAD_PINCH_LOG_STEP);
+        if (stepsZoom !== 0) {
+          pad.pinchLog = total - stepsZoom * PAD_PINCH_LOG_STEP;
+          // 张开 = 放大 = 滚轮上滚（正值）。
+          padZoom(stepsZoom);
+        } else {
+          pad.pinchLog = total;
         }
       }
       return;
     }
+    if (pad.twoFinger) return; // 双指手势中剩余单指不移动光标
 
     const dx = event.clientX - pad.lastX;
     const dy = event.clientY - pad.lastY;
@@ -1006,8 +1127,14 @@ export function LiveView({ device }: Props) {
       if (total <= PAD_MOVE_SLOP_PX) return;
       pad.moved = true;
       cancelPadLongPress();
-      // 双击后按住拖动 = 按住左键拖拽（触控板惯例）。
-      if (pad.secondTap && !pad.dragging) {
+      if (pad.longPressed) {
+        // 长按已判定为右键，首次移动越阈立刻转为左键拖拽。
+        pad.longPressed = false;
+        pad.dragging = true;
+        padButton("down", 1);
+        navigator.vibrate?.(10);
+      } else if (pad.secondTap && !pad.dragging) {
+        // 双击后按住拖动 = 按住左键拖拽（触控板惯例）。
         pad.dragging = true;
         padButton("down", 1);
       }
@@ -1028,11 +1155,22 @@ export function LiveView({ device }: Props) {
     pad.pointers.delete(event.pointerId);
 
     if (pad.twoFinger) {
-      if (pad.pointers.size < 2) {
+      if (pad.pointers.size === 0) {
         pad.twoFinger = false;
         pad.wheelAccum = 0;
         // 双指结束后剩余手指抬起不能再算一次点按。
         pad.moved = true;
+        // 抬手前已经停住超过 100ms：不启动惯性（避免按住后松手又滑）。
+        const stale = performance.now() - pad.lastMoveAt > 100;
+        const velocity = stale ? 0 : pad.inertia;
+        pad.inertia = 0;
+        startPadInertia(velocity);
+      } else if (pad.pointers.size >= 2) {
+        // 仍是双指（如三指抬起一指）：用新的两指位置重设基准，避免跳变。
+        pad.wheelY = twoFingerMidY();
+        pad.wheelAccum = 0;
+        pad.pinchDist = twoFingerDistance();
+        pad.pinchLog = 0;
       }
       return;
     }
@@ -1040,7 +1178,9 @@ export function LiveView({ device }: Props) {
     cancelPadLongPress();
     flushPadMove();
     if (pad.longPressed) {
+      // 长按且没移动 → 右键单击；移动过则已在 move 里转成拖拽。
       pad.longPressed = false;
+      if (!pad.dragging) padButton("click", 2);
       return;
     }
     if (pad.dragging) {
@@ -1053,7 +1193,7 @@ export function LiveView({ device }: Props) {
       padButton("click", 1);
     } else {
       // 计时器被事件循环推迟的兜底：按长按处理。
-      padButton("click", 3);
+      padButton("click", 2);
     }
     pad.lastTapAt = performance.now();
     pad.lastTapX = event.clientX;
@@ -1167,7 +1307,8 @@ export function LiveView({ device }: Props) {
   };
 
   const requestFullscreen = () => {
-    const element = stageRef.current?.parentElement ?? stageRef.current;
+    const node = mode === "pad" ? padNode : stageNode;
+    const element = node?.parentElement ?? node;
     const enter = (element as { requestFullscreen?: () => unknown } | null)?.requestFullscreen;
     if (typeof enter === "function") {
       try {
@@ -1383,7 +1524,8 @@ export function LiveView({ device }: Props) {
                   {session ? "拖动移动光标 · 轻点左键 · 长按右键" : "点击上方“开始触控板控制”建立会话"}
                 </p>
                 <p className="max-w-md break-words text-xs text-faint">
-                  双击后拖动 = 拖拽 · 双指上下滑 = 滚轮{watch ? "" : " · 不传输画面"}
+                  长按后拖动 = 拖拽 · 双指上下滑 = 滚轮 · 双指捏合 = 缩放
+                  {watch ? "" : " · 不传输画面"}
                 </p>
               </div>
               {session ? (
@@ -1394,7 +1536,7 @@ export function LiveView({ device }: Props) {
                   <Button variant="outline" size="sm" className="min-h-8" onClick={() => padButton("click", 1)}>
                     左键
                   </Button>
-                  <Button variant="outline" size="sm" className="min-h-8" onClick={() => padButton("click", 3)}>
+                  <Button variant="outline" size="sm" className="min-h-8" onClick={() => padButton("click", 2)}>
                     右键
                   </Button>
                 </div>

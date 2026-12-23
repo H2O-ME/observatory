@@ -190,6 +190,81 @@ def test_repeat_ack_is_idempotent(client) -> None:
     assert again.json()["uninstalled"] is True, "但必须仍然回答'已卸载'"
 
 
+def test_replayed_ack_after_reinstall_does_not_uninstall_active_device(client) -> None:
+    """ACK → 重装（清 uninstalled）→ 旧令牌重放旧 ACK：不得把活设备再次标卸载/踢线。"""
+
+    headers = _admin(client)
+    uid = "OBS-P2-REPLAY"
+    old_token = _enrol(client, uid)
+    command_id = _uninstall(client, headers, uid)["body"]["data"]["command_id"]
+    _started(client, old_token, command_id)
+    first = client.post(
+        "/api/v1/agent/uninstall/ack",
+        headers={"X-Device-Token": old_token},
+        json={"command_id": command_id},
+    )
+    assert first.status_code == 200, first.text
+    assert first.json()["settled"] is True and first.json()["uninstalled"] is True
+
+    # 重装：用旧令牌证明身份，轮换到新令牌并清 uninstalled_at_ms（旧令牌进入 grace）。
+    back = client.post(
+        "/api/v1/agent/enroll",
+        json={"uid": uid, "hostname": "obs-p2-replay", "prev_token": old_token},
+    )
+    assert back.status_code == 200, back.text
+    new_token = back.json()["token"]
+    assert _sql(client, "SELECT uninstalled_at_ms FROM devices WHERE uid=?", (uid,))[0][0] is None
+
+    replay = client.post(
+        "/api/v1/agent/uninstall/ack",
+        headers={"X-Device-Token": old_token},
+        json={"command_id": command_id},
+    )
+    assert replay.status_code == 200, replay.text
+    body = replay.json()
+    assert body["settled"] is False
+    assert body["uninstalled"] is False, body
+    assert _sql(client, "SELECT uninstalled_at_ms FROM devices WHERE uid=?", (uid,))[0][0] is None
+    assert _sql(client, "SELECT COUNT(*) FROM devices WHERE uid=?", (uid,))[0][0] == 1
+
+    # 新令牌链路不受影响（没有 410/被注销）。
+    _uplink(client, new_token, "hello", {"agent_version": "0.3.41", "protocol": 3, "boot_id": "boot-replay"})
+
+
+def test_late_ack_after_uninstall_failed_does_not_uninstall(client) -> None:
+    """uninstall_failed 把命令结算成 error 后迟到的 ACK 不得把设备标卸载。"""
+
+    headers = _admin(client)
+    uid = "OBS-P2-FAILACK"
+    token = _enrol(client, uid)
+    command_id = _uninstall(client, headers, uid)["body"]["data"]["command_id"]
+    _started(client, token, command_id)
+    device_id = _sql(client, "SELECT id FROM devices WHERE uid=?", (uid,))[0][0]
+
+    async def mark_failed():
+        return await client.app.state.journal.settle_result(
+            command_id,
+            device_id=int(device_id),
+            ok=False,
+            error="staging failed",
+            error_code="UNINSTALL_FAILED",
+        )
+
+    client.portal.call(mark_failed)
+    assert _sql(client, "SELECT status FROM commands WHERE id=?", (command_id,))[0][0] == "error"
+
+    late = client.post(
+        "/api/v1/agent/uninstall/ack",
+        headers={"X-Device-Token": token},
+        json={"command_id": command_id},
+    )
+    assert late.status_code == 200, late.text
+    body = late.json()
+    assert body["settled"] is False and body["uninstalled"] is False, body
+    assert _sql(client, "SELECT uninstalled_at_ms FROM devices WHERE uid=?", (uid,))[0][0] is None
+    assert _sql(client, "SELECT status FROM commands WHERE id=?", (command_id,))[0][0] == "error"
+
+
 def test_reinstall_cancels_queued_purge(client) -> None:
     """已排队清理的设备若重装，不能被清理通道误删（守卫）。"""
 
@@ -270,6 +345,85 @@ def test_second_uninstall_while_open_is_409(client) -> None:
         "AND type='uninstall' AND status IN ('pending','dispatched','running')",
     )[0][0]
     assert open_rows == 1
+
+
+def test_ack_with_ok_non_uninstall_command_does_not_uninstall(client) -> None:
+    """0.3.41 回归：普通命令的 command_id 不能当卸载证据把活跃设备误标卸载。"""
+
+    headers = _admin(client)
+    uid = "OBS-P2-WRONGKIND"
+    token = _enrol(client, uid)
+
+    created = client.post(
+        f"/api/v1/devices/{uid}/commands",
+        json={"type": "sysinfo", "payload": {}},
+        headers=headers,
+    )
+    assert created.status_code == 200, created.text
+    command_id = created.json()["data"]["id"]
+    device_id = _sql(client, "SELECT id FROM devices WHERE uid=?", (uid,))[0][0]
+
+    async def finish_ok():
+        return await client.app.state.journal.settle_result(
+            command_id, device_id=int(device_id), ok=True, result={"sysinfo": {}}
+        )
+
+    client.portal.call(finish_ok)
+    assert _sql(client, "SELECT status FROM commands WHERE id=?", (command_id,))[0][0] == "ok"
+
+    ack = client.post(
+        "/api/v1/agent/uninstall/ack",
+        headers={"X-Device-Token": token},
+        json={"command_id": command_id},
+    )
+    assert ack.status_code == 200, ack.text
+    body = ack.json()
+    assert body["settled"] is False and body["uninstalled"] is False, body
+    assert _sql(client, "SELECT uninstalled_at_ms FROM devices WHERE uid=?", (uid,))[0][0] is None
+    assert _sql(client, "SELECT status FROM commands WHERE id=?", (command_id,))[0][0] == "ok"
+
+
+def test_generic_commands_uninstall_requires_confirm_and_preflight(client) -> None:
+    """通用 /commands 入口下发 uninstall 不能绕过 /uninstall 的前置不变量。"""
+
+    headers = _admin(client)
+    uid = "OBS-P2-CMD-UNINSTALL"
+    token = _enrol(client, uid)
+
+    no_confirm = client.post(
+        f"/api/v1/devices/{uid}/commands",
+        json={"type": "uninstall", "payload": {}},
+        headers=headers,
+    )
+    assert no_confirm.status_code == 422, no_confirm.text
+
+    first = client.post(
+        f"/api/v1/devices/{uid}/commands",
+        json={"type": "uninstall", "payload": {}, "confirm": True},
+        headers=headers,
+    )
+    assert first.status_code == 200, first.text
+    command_id = first.json()["data"]["id"]
+
+    # 进行中卸载任务必须被同一台机器的任意入口拦住（409）。
+    dup = client.post(
+        f"/api/v1/devices/{uid}/commands",
+        json={"type": "uninstall", "payload": {}, "confirm": True},
+        headers=headers,
+    )
+    assert dup.status_code == 409, dup.text
+    assert "uninstall.in_progress" in str(dup.json())
+
+    # 结算并清理，避免残留进行中任务影响同模块用例。
+    _started(client, token, command_id)
+    ack = client.post(
+        "/api/v1/agent/uninstall/ack",
+        headers={"X-Device-Token": token},
+        json={"command_id": command_id},
+    )
+    assert ack.status_code == 200, ack.text
+    _purge_pass(client)
+    assert _sql(client, "SELECT COUNT(*) FROM devices WHERE uid=?", (uid,))[0][0] == 0
 
 
 def test_legacy_ack_without_command_id_settles_single_open_task(client) -> None:

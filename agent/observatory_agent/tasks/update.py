@@ -288,6 +288,8 @@ def _fallback_staging_dirs(primary: Path, install_dir: Path | None) -> list[Path
         seen.add(text)
         candidates.append(path)
 
+    # 只允许当前进程自己的 temp 与系统 Temp。枚举所有用户 Profile 的
+    # AppData\Local\Temp 会把 SYSTEM 更新落到普通用户可写的目录（本地提权面）。
     for env_name in ("TEMP", "TMP"):
         value = os.environ.get(env_name, "").strip()
         if value:
@@ -296,13 +298,6 @@ def _fallback_staging_dirs(primary: Path, install_dir: Path | None) -> list[Path
     if local_app_data:
         add(Path(local_app_data) / "Temp" / "Observatory-staging")
     system_drive = os.environ.get("SystemDrive", drive or "C:").rstrip("\\/") or "C:"
-    users = Path(f"{system_drive}\\Users")
-    try:
-        profiles = sorted(users.iterdir())
-    except OSError:
-        profiles = []
-    for profile in profiles:
-        add(profile / "AppData" / "Local" / "Temp" / "Observatory-staging")
     add(Path(f"{system_drive}\\Windows\\Temp\\Observatory-staging"))
     return candidates
 
@@ -613,6 +608,16 @@ def _reset_install_acl(path: Path) -> None:
             log.info("安装目录 ACL 已重置为继承 %s", path)
     except OSError as exc:
         log.warning("icacls 不可用，跳过安装目录 ACL 重置（%s）：%s", path, exc)
+    # /reset 会把保留的 fallback 配置（含设备令牌/准入密钥）重新变成 Users
+    # 可读；重置后再单独收紧它。
+    fallback = Path(path) / "observatory-config.json"
+    if fallback.is_file():
+        try:
+            from ..core.config import _harden_acl  # noqa: PLC0415
+
+            _harden_acl(fallback, force=True)
+        except Exception as exc:  # noqa: BLE001 - best-effort
+            log.warning("收紧 fallback 配置 ACL 失败（%s）：%s", fallback, exc)
 
 
 def _preserve_config_into_payload(plan: SwapPlan) -> None:

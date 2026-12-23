@@ -147,6 +147,7 @@ class AgentSession:
         device_reporter: DeviceReporter | None = None,
         update_offer_provider: UpdateOfferProvider | None = None,
         event_sink: AgentEventSink | None = None,
+        credential_current: bool = True,
     ) -> None:
         self.device_id = int(device_id)
         self.uid = str(uid)
@@ -165,6 +166,10 @@ class AgentSession:
         #: v3 update loop (F1): the provider turns agent_version into an offer.
         self._update_offer_provider = update_offer_provider
         self._event_sink = event_sink
+        #: False when the carrier authenticated with a superseded token (rotation
+        #: grace). Lifecycle-advancing uplinks (uninstall_ack) must not settle or
+        #: re-uninstall an active device on stale credentials.
+        self.credential_current = bool(credential_current)
         self._last_offer_check_ms = 0
         self.last_seen_ms = self.clock.now_ms()
         self.connected_at_ms = self.last_seen_ms
@@ -471,7 +476,11 @@ class AgentSession:
             log_event(log, logging.INFO, "session.uninstall_ack", device_id=self.device_id)
             # F2: persist uninstalled_at_ms + audit + revoke grants via the
             # injected sink (same facts the removed legacy endpoint wrote).
-            await self._emit("uninstall_ack", envelope.body)
+            body = dict(envelope.body or {})
+            # Internal marker (overwritten here, never trusted from the agent):
+            # confirms the token that authenticated this session is current.
+            body["__credential_current"] = self.credential_current
+            await self._emit("uninstall_ack", body)
             return []
 
         if kind == "pong":

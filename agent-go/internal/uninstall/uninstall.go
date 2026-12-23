@@ -149,6 +149,24 @@ func copyFile(src, dst string) error {
 	return closeErr
 }
 
+func hardenStagingDir(dir string) error {
+	if os.Getenv("OBS_SKIP_ACL_HARDEN") == "1" {
+		return nil
+	}
+	systemRoot := strings.TrimRight(os.Getenv("SystemRoot"), `\/`)
+	if systemRoot == "" {
+		systemRoot = `C:\Windows`
+	}
+	icacls := filepath.Join(systemRoot, "System32", "icacls.exe")
+	out, code, err := winproc.RunExe(icacls, []string{
+		dir, "/inheritance:r", "/grant:r", "SYSTEM:(OI)(CI)F", "/grant:r", "Administrators:(OI)(CI)F",
+	}, 30*time.Second)
+	if err != nil || code != 0 {
+		return fmt.Errorf("收紧卸载 staging ACL 失败: rc=%d %v %s", code, err, strings.TrimSpace(out))
+	}
+	return nil
+}
+
 func stageHelper(installDir string, now time.Time) (string, error) {
 	if !dirExists(installDir) {
 		return "", fmt.Errorf("安装目录不存在: %s", installDir)
@@ -157,18 +175,20 @@ func stageHelper(installDir string, now time.Time) (string, error) {
 	if !fileExists(source) {
 		return "", fmt.Errorf("安装目录缺少 %s: %s", ExeName, installDir)
 	}
-	stagingRoot := filepath.Join(os.TempDir(), "ObservatoryGo-purge")
-	if err := os.MkdirAll(stagingRoot, 0o700); err != nil {
+	// 每次用系统临时根下的新目录（MkdirTemp 防预建/撞名），并在复制 exe 前
+	// 收紧 ACL 到 SYSTEM+Administrators，避免本地用户可写的目录里运行
+	// SYSTEM helper（TOCTOU 提权面）。
+	stagingRoot, err := os.MkdirTemp(os.TempDir(), fmt.Sprintf("ObservatoryGo-purge-%07d-", now.UnixMilli()%10_000_000))
+	if err != nil {
 		return "", fmt.Errorf("创建 staging 根目录失败: %w", err)
 	}
-	staged := filepath.Join(stagingRoot, fmt.Sprintf("purge-%07d", now.UnixMilli()%10_000_000))
-	if err := os.RemoveAll(staged); err != nil && !os.IsNotExist(err) {
-		return "", fmt.Errorf("清理旧 staging 失败: %w", err)
+	if err := hardenStagingDir(stagingRoot); err != nil {
+		_ = os.RemoveAll(stagingRoot)
+		return "", err
 	}
-	if err := os.MkdirAll(staged, 0o700); err != nil {
-		return "", fmt.Errorf("创建 staging 目录失败: %w", err)
-	}
+	staged := stagingRoot
 	if err := copyFile(source, filepath.Join(staged, ExeName)); err != nil {
+		_ = os.RemoveAll(staged)
 		return "", fmt.Errorf("复制卸载 helper 失败: %w", err)
 	}
 	versionSrc := filepath.Join(installDir, VersionFile)
@@ -202,7 +222,10 @@ func PerformRemote(ctx context.Context, opts PerformOptions, commandID string) (
 		return 0, errors.New("安装目录或数据目录未配置")
 	}
 	statusPath := filepath.Join(opts.DataDir, StatusFile)
-	_ = os.Remove(statusPath) // 丢弃上次可能残留的 ok=true
+	if err := os.Remove(statusPath); err != nil && !os.IsNotExist(err) {
+		// 旧状态文件删不掉会导致后续 helper 永远被 expectedPID 校验拒掉。
+		return 0, fmt.Errorf("清理旧卸载状态文件失败: %w", err)
+	}
 	staged, err := stageHelper(opts.InstallDir, now())
 	if err != nil {
 		return 0, err
@@ -214,7 +237,7 @@ func PerformRemote(ctx context.Context, opts PerformOptions, commandID string) (
 		"--data-dir", opts.DataDir,
 		"--confirm-file", statusPath,
 	}
-	logPath := staged + ".log"
+	logPath := filepath.Join(staged, "purge.log")
 	pid, err := winproc.SpawnDetached(filepath.Join(staged, ExeName), args, staged, logPath)
 	if err != nil {
 		return 0, fmt.Errorf("无法启动卸载 helper: %w", err)
@@ -237,6 +260,9 @@ func PerformRemote(ctx context.Context, opts PerformOptions, commandID string) (
 	return pid, nil
 }
 
+// readStatusForConfirm 状态文件读取入口（单测可注入以覆盖瞬时 IO 错误重试）。
+var readStatusForConfirm = ReadStatus
+
 func awaitConfirmation(ctx context.Context, statusPath string, helperPID int, logPath string, timeout time.Duration) error {
 	deadline := time.Now().Add(timeout)
 	for time.Now().Before(deadline) {
@@ -245,9 +271,15 @@ func awaitConfirmation(ctx context.Context, statusPath string, helperPID int, lo
 			return statusError("wait_for_ready_status", "卸载 helper 等待被取消: %v", ctx.Err())
 		default:
 		}
-		doc, err := ReadStatus(statusPath, helperPID)
+		doc, err := readStatusForConfirm(statusPath, helperPID)
 		if err != nil {
-			return err
+			var statusErr *StatusError
+			if errors.As(err, &statusErr) {
+				return err // 损坏/来自其它 helper：确定性失败，重试无意义
+			}
+			// 原子替换瞬间/杀软短暂锁文件等瞬时 IO 错误：与 Python 一致，下一轮再读。
+			log.Printf("读取卸载状态文件瞬时失败（下一轮重试）: %v", err)
+			doc = nil
 		}
 		if doc != nil {
 			if doc.OK {
@@ -441,9 +473,15 @@ func runPurgeHelper(opts PurgeOptions) int {
 	}
 	if status != RC_OK {
 		message := fmt.Sprintf("卸载清理未完全成功（rc=%d），详见系统日志与临时目录 purge 日志", status)
-		_ = WriteStatus(opts.ConfirmFile, StatusDocument{
-			OK: false, PID: pid, TSMS: now().UnixMilli(), Error: &message,
-		})
+		// 数据目录可能已被成功删除：此时再写状态文件会把它重新建出来，只在
+		// 确认目录仍存在时回写 ok=false。
+		if dirExists(filepath.Dir(opts.ConfirmFile)) {
+			_ = WriteStatus(opts.ConfirmFile, StatusDocument{
+				OK: false, PID: pid, TSMS: now().UnixMilli(), Error: &message,
+			})
+		} else {
+			log.Printf("数据目录已删除，跳过回写失败状态（%s）", message)
+		}
 	}
 	// 自己的 staging（临时目录）在运行中删不掉：登记重启时删除。
 	if exe, err := os.Executable(); err == nil {

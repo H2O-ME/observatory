@@ -180,10 +180,11 @@ func ExtractPayload(archive, destination string, maxEntries int, maxBytes int64)
 	}
 	var total uint64
 	for _, f := range reader.File {
-		total += f.UncompressedSize64
-		if total > uint64(maxBytes) {
-			return "", fmt.Errorf("安装包解压体积过大（%d 字节）", total)
+		// 防 UncompressedSize64 累加溢出：任何单条或累计超过上限都直接拒绝。
+		if f.UncompressedSize64 > uint64(maxBytes) || total > uint64(maxBytes)-f.UncompressedSize64 {
+			return "", fmt.Errorf("安装包解压体积过大（超过 %d 字节）", maxBytes)
 		}
+		total += f.UncompressedSize64
 	}
 	if err := os.RemoveAll(destination); err != nil && !os.IsNotExist(err) {
 		return "", fmt.Errorf("清理旧 payload 失败: %w", err)
@@ -195,6 +196,7 @@ func ExtractPayload(archive, destination string, maxEntries int, maxBytes int64)
 	if err != nil {
 		return "", err
 	}
+	var extracted int64
 	for _, f := range reader.File {
 		name := filepath.FromSlash(f.Name)
 		if strings.Contains(name, "..") || filepath.IsAbs(name) || strings.HasPrefix(f.Name, "/") {
@@ -226,7 +228,12 @@ func ExtractPayload(archive, destination string, maxEntries int, maxBytes int64)
 			rc.Close()
 			return "", err
 		}
-		_, copyErr := io.Copy(out, rc)
+		remaining := int64(maxBytes) - extracted
+		if remaining < 0 {
+			remaining = 0
+		}
+		// 不能只信 zip header 的 UncompressedSize64（可伪造）：流式限制实际写出字节数。
+		n, copyErr := io.Copy(out, io.LimitReader(rc, remaining+1))
 		closeErr := out.Close()
 		rc.Close()
 		if copyErr != nil {
@@ -235,6 +242,11 @@ func ExtractPayload(archive, destination string, maxEntries int, maxBytes int64)
 		if closeErr != nil {
 			return "", closeErr
 		}
+		if n > remaining {
+			_ = os.Remove(target)
+			return "", fmt.Errorf("安装包实际解压体积超过上限（%d 字节）", maxBytes)
+		}
+		extracted += n
 	}
 	if fileExists(filepath.Join(rootAbs, ExeName)) {
 		return rootAbs, nil
@@ -304,7 +316,10 @@ func cleanupStaging(directory string) {
 	}
 	live := liveHelperPids(directory)
 	if len(live) > 0 {
-		log.Printf("staging 仍有存活的 update helper（pid=%v），本次跳过 payload/apply 目录清理", live)
+		// 有存活 helper 时完全不清理：payload/apply 是它的工作目录，刚下载的
+		// .part/.zip 与 helper 日志（失败取证）也可能属于并发/上一轮流程。
+		log.Printf("staging 仍有存活的 update helper（pid=%v），跳过本次 staging 清理", live)
+		return
 	}
 	type logEntry struct {
 		path string
@@ -475,7 +490,7 @@ func spawnHelper(payloadRoot, installDir, stagingDir, version string, currentPID
 	if err := os.MkdirAll(stagingDir, 0o700); err != nil {
 		return helperHandle{}, fmt.Errorf("创建 staging 失败: %w", err)
 	}
-	workName := fmt.Sprintf("apply-%s-%07d", version, now.UnixMilli()%10_000_000)
+	workName := fmt.Sprintf("apply-%s-%d-%d", version, currentPID, now.UnixMilli())
 	workDir := filepath.Join(stagingDir, workName)
 	if err := os.RemoveAll(workDir); err != nil && !os.IsNotExist(err) {
 		return helperHandle{}, fmt.Errorf("清理旧 helper 目录失败: %w", err)
@@ -619,6 +634,9 @@ func Apply(ctx context.Context, opts ApplyOptions) (int, error) {
 		}
 	}
 	if opts.SizeBytes > 0 {
+		if opts.SizeBytes > 1<<62 {
+			return 0, fmt.Errorf("size_bytes 超出合理范围: %d", opts.SizeBytes)
+		}
 		if free, err := winproc.DiskFreeBytes(staging); err == nil {
 			required := uint64(opts.SizeBytes) * 3
 			if free < required {
@@ -1059,6 +1077,9 @@ func rollback(plan swapPlan, svc serviceOps, sleep func(time.Duration)) bool {
 		log.Printf("service.stop() reported failure before rollback; continuing")
 	}
 	if dirExists(plan.InstallDir) {
+		// 目标名可能恰好残留（同一毫秒/重试）：先清掉，否则 Windows 上非空目录
+		// rename 会直接失败，回滚走不下去。
+		_ = os.RemoveAll(plan.FailedDir)
 		if err := replaceWithRetries(plan.InstallDir, plan.FailedDir, 3, sleep); err != nil {
 			log.Printf("rollback after failed start did not work (move failed): %v", err)
 			return false
@@ -1134,6 +1155,9 @@ func applyNow(opts HelperOptions) int {
 	}
 	if ok, err := svc.Stop(); err != nil || !ok {
 		log.Printf("could not stop the service before swapping: ok=%v err=%v", ok, err)
+		if serr := svc.Start(); serr != nil {
+			log.Printf("恢复旧服务调用返回（可能仍在运行）: %v", serr)
+		}
 		return RC_SWAP_FAILED
 	}
 	preserveConfig(plan)

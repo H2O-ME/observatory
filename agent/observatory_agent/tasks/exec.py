@@ -22,6 +22,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import subprocess
+import threading
 import time
 from collections.abc import Callable, Mapping
 from typing import Any, Final
@@ -100,6 +101,62 @@ def _kill_tree(pid: int) -> None:
         log.warning("taskkill /T /F 失败 pid=%s: %s", pid, exc)
 
 
+def _pump_limited(stream: Any, limit: int, sink: bytearray, flags: list[bool], slot: int) -> None:
+    """后台读取管道：只保留前 limit 字节，之后继续排空丢弃（防子进程写阻塞）。"""
+
+    try:
+        while True:
+            chunk = stream.read(8192)
+            if not chunk:
+                return
+            room = limit - len(sink)
+            if room > 0:
+                sink.extend(chunk[:room])
+                if len(chunk) > room:
+                    flags[slot] = True
+            else:
+                flags[slot] = True
+    except (OSError, ValueError):
+        return
+
+
+def _run_streaming(process: Any, timeout_s: int) -> tuple[bytes, bytes, int, bool, bool, bool]:
+    """线程有界读取真实子进程管道（避免 communicate 无限占用内存）。"""
+
+    out = bytearray()
+    err = bytearray()
+    flags = [False, False]
+    t_out = threading.Thread(
+        target=_pump_limited, args=(process.stdout, MAX_STDOUT_BYTES, out, flags, 0), daemon=True
+    )
+    t_err = threading.Thread(
+        target=_pump_limited, args=(process.stderr, MAX_STDERR_BYTES, err, flags, 1), daemon=True
+    )
+    t_out.start()
+    t_err.start()
+    timed_out = False
+    try:
+        process.wait(timeout=timeout_s)
+    except subprocess.TimeoutExpired:
+        timed_out = True
+        _kill_tree(process.pid)
+        try:
+            process.wait(timeout=5)
+        except Exception as exc:  # noqa: BLE001 - 杀树后仍卡：带已有输出走
+            log.debug("杀树后等待退出超时: %s", exc)
+    for thread in (t_out, t_err):
+        thread.join(timeout=2)
+    if t_out.is_alive() or t_err.is_alive():
+        for stream in (process.stdout, process.stderr):
+            try:
+                stream.close()
+            except Exception as exc:  # noqa: BLE001
+                log.debug("关闭输出管道失败: %s", exc)
+        for thread in (t_out, t_err):
+            thread.join(timeout=1)
+    return bytes(out), bytes(err), int(process.returncode or 0), timed_out, flags[0], flags[1]
+
+
 def run_command(
     command: str,
     timeout_s: int,
@@ -139,17 +196,30 @@ def run_command(
             "duration_ms": max(0, now_ms() - started),
             "timed_out": False,
         }
-    try:
-        stdout_data, stderr_data = process.communicate(timeout=timeout_s)
-        exit_code = int(process.returncode or 0)
-    except subprocess.TimeoutExpired:
-        timed_out = True
-        _kill_tree(process.pid)
+    stdout_capped = False
+    stderr_capped = False
+    has_streams = (
+        callable(getattr(getattr(process, "stdout", None), "read", None))
+        and callable(getattr(getattr(process, "stderr", None), "read", None))
+        and callable(getattr(process, "wait", None))
+    )
+    if has_streams:
+        stdout_data, stderr_data, exit_code, timed_out, stdout_capped, stderr_capped = _run_streaming(
+            process, timeout_s
+        )
+    else:
         try:
-            # 树已杀，管道应立即 EOF；再给 5s 兜底，仍不通就放弃读取。
-            stdout_data, stderr_data = process.communicate(timeout=5)
-        except Exception:  # noqa: BLE001 - 收不到就带部分输出走
-            stdout_data, stderr_data = b"", b""
+            stdout_data, stderr_data = process.communicate(timeout=timeout_s)
+            exit_code = int(process.returncode or 0)
+        except subprocess.TimeoutExpired:
+            timed_out = True
+            _kill_tree(process.pid)
+            try:
+                # 树已杀，管道应立即 EOF；再给 5s 兜底，仍不通就放弃读取。
+                stdout_data, stderr_data = process.communicate(timeout=5)
+                exit_code = int(getattr(process, "returncode", 0) or 0)
+            except Exception:  # noqa: BLE001 - 收不到就带部分输出走
+                stdout_data, stderr_data = b"", b""
     duration_ms = max(0, now_ms() - started)
     stdout, stdout_truncated = truncate(decode_output(stdout_data), MAX_STDOUT_BYTES)
     stderr, stderr_truncated = truncate(decode_output(stderr_data), MAX_STDERR_BYTES)
@@ -157,8 +227,8 @@ def run_command(
         "exit_code": exit_code,
         "stdout": stdout,
         "stderr": stderr,
-        "stdout_truncated": stdout_truncated,
-        "stderr_truncated": stderr_truncated,
+        "stdout_truncated": stdout_truncated or stdout_capped,
+        "stderr_truncated": stderr_truncated or stderr_capped,
         "duration_ms": duration_ms,
         "timed_out": timed_out,
     }

@@ -20,9 +20,37 @@ type UserProcess struct {
 	Stdout io.ReadCloser
 	Stderr io.ReadCloser
 
-	done    chan struct{}
-	exitErr error
-	killFn  func()
+	done        chan struct{}
+	exitErr     error
+	killFn      func()
+	stdinMu     sync.Mutex
+	stdinHandle windows.Handle
+}
+
+// AbortStdin 取消 stdin 句柄上阻塞中的写操作（CancelIoEx）。控制会话结束时
+// 若 inputWriter 正卡在写满的管道上（helper 不再读 stdin），用它打破僵局；
+// 不关闭句柄——关闭者仍唯一是 inputWriter，且 CloseStdin 与 CancelIoEx 都
+// 受 stdinMu 串行化，避免对已关闭/复用的句柄 CancelIoEx。
+func (p *UserProcess) AbortStdin() {
+	if p == nil {
+		return
+	}
+	p.stdinMu.Lock()
+	defer p.stdinMu.Unlock()
+	if p.stdinHandle != 0 {
+		_ = windows.CancelIoEx(p.stdinHandle, nil)
+	}
+}
+
+// CloseStdin 是 stdin 的唯一关闭入口（空值化句柄与 AbortStdin 互斥）。
+func (p *UserProcess) CloseStdin() error {
+	if p == nil || p.Stdin == nil {
+		return nil
+	}
+	p.stdinMu.Lock()
+	p.stdinHandle = 0
+	p.stdinMu.Unlock()
+	return p.Stdin.Close()
 }
 
 // Done 进程退出后关闭。
@@ -76,6 +104,9 @@ func startLocalUserProcess(exePath string, args []string) (*UserProcess, error) 
 		Stdout: stdout,
 		Stderr: stderr,
 		done:   make(chan struct{}),
+	}
+	if f, ok := stdin.(*os.File); ok {
+		p.stdinHandle = windows.Handle(f.Fd())
 	}
 	p.killFn = func() {
 		if cmd.Process != nil {
@@ -195,10 +226,11 @@ func startSessionUserProcess(exePath string, args []string) (*UserProcess, error
 	_ = windows.CloseHandle(stderrChildWrite)
 
 	p := &UserProcess{
-		Stdin:  os.NewFile(uintptr(stdinParentWrite), "control-stdin"),
-		Stdout: os.NewFile(uintptr(stdoutR), "control-stdout"),
-		Stderr: os.NewFile(uintptr(stderrR), "control-stderr"),
-		done:   make(chan struct{}),
+		Stdin:       os.NewFile(uintptr(stdinParentWrite), "control-stdin"),
+		Stdout:      os.NewFile(uintptr(stdoutR), "control-stdout"),
+		Stderr:      os.NewFile(uintptr(stderrR), "control-stderr"),
+		done:        make(chan struct{}),
+		stdinHandle: stdinParentWrite,
 	}
 	var procMu sync.Mutex
 	procClosed := false

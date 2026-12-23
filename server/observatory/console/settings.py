@@ -107,10 +107,42 @@ async def patch_settings(
     raw = payload.get("values")
     if not isinstance(raw, dict) or not raw:
         raise AppError.bad_request("values 必须是非空对象")
+    before_values = await store().load(session)
     try:
         changed = await store().patch(session, raw)
     except SettingsError as exc:
         raise AppError.bad_request(str(exc)) from exc
+
+    if {"control_enabled", "go_features"} & set(changed):
+        # 全局设置修改实时控制开关/归属：与设备级 PATCH 同一语义，立即撤销
+        # 受影响的活跃控制授权（按主机族去重）。
+        from .. import presence  # noqa: PLC0415
+        from ..core.settings_spec import go_features  # noqa: PLC0415
+        from .control import revoke_device_grants  # noqa: PLC0415
+        from .devices import host_family_ids  # noqa: PLC0415
+
+        rows = list((await session.execute(select(Device))).scalars().all())
+        revoked: set[int] = set()
+        for device in rows:
+            if device.uninstalled_at_ms:
+                continue
+            before_eff = store().merge_overrides(before_values, device.settings or {})
+            after_eff = await store().effective(session, device.settings or {})
+            owner_flipped = not presence.is_go_agent(device) and (
+                ("control" in go_features(before_eff.get("go_features", "")))
+                != ("control" in go_features(after_eff.get("go_features", "")))
+            )
+            disabled = bool(before_eff.get("control_enabled", True)) and not bool(
+                after_eff.get("control_enabled", True)
+            )
+            if not (owner_flipped or disabled):
+                continue
+            reason = "control ownership changed" if owner_flipped else "control disabled"
+            for lock_id in sorted(await host_family_ids(session, device)):
+                if lock_id in revoked:
+                    continue
+                revoked.add(lock_id)
+                await revoke_device_grants(request.app, lock_id, reason=reason)
 
     await audit.record(
         session,

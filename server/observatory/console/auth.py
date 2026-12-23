@@ -118,7 +118,9 @@ async def _check_password(settings: Any, session: AsyncSession, password: str) -
         # W7: bcrypt(12) takes ~300ms — off the event loop, or every login
         # stalls every agent long-poll and frame upload for that duration.
         return bool(await asyncio.to_thread(verify_password, password, stored_hash))
-    expected = settings.admin_password
+    expected = str(getattr(settings, "admin_password", "") or "")
+    if not expected.strip():
+        return False
     return constant_time_compare(password, expected)
 
 

@@ -388,7 +388,9 @@ class Link:
         self._http = http_client or httpx.AsyncClient(
             timeout=httpx.Timeout(HTTP_TIMEOUT_S, connect=CONNECT_TIMEOUT_S),
             verify=verify,
-            follow_redirects=True,
+            # 不自动跟随重定向：httpx 不会剥离自定义 X-Device-Token 头，且可能
+            # 把请求降到 http 明文；3xx 按普通 4xx 错误处理（线路不应重定向）。
+            follow_redirects=False,
             limits=httpx.Limits(max_connections=8, max_keepalive_connections=4),
         )
 
@@ -846,6 +848,22 @@ class Link:
                         log.debug("关闭未读完的下载响应失败", exc_info=True)
                 last_error = str(exc) or "全部线路不可达"
                 continue
+            except LinkBadRequest:
+                # 服务端 416（Range 越界，常见于 .part 残片大于新包/同版本重传
+                # 变小）：丢弃半截包并从 0 重下一次，避免永久卡死。
+                status = response.status_code if response is not None else None
+                if response is not None:
+                    try:
+                        await response.aclose()
+                    except Exception:  # noqa: BLE001
+                        log.debug("关闭 416 响应失败", exc_info=True)
+                if str(status) == "416" and offset > 0:
+                    log.warning("安装包续传 Range 越界（416），丢弃 .part 从头下载")
+                    temporary.unlink(missing_ok=True)
+                    offset = 0
+                    last_error = "续传 Range 越界，已重置"
+                    continue
+                raise
             except Exception:
                 # 4xx 等语义错误不重试：响应体没读完也要先关连接再抛。
                 if response is not None:

@@ -82,14 +82,43 @@ func Open(path string) (*Store, error) {
 	return s, nil
 }
 
-// Update 在锁内变更状态并原子落盘；fn 返回错误则不提交。
+// Update 在锁内变更状态并原子落盘；fn 返回错误或落盘失败都不提交。
+// 在深拷贝上执行 fn：saveLocked 失败时内存状态保持原样，避免内存游标/
+// pending/outbox 与磁盘不一致。
 func (s *Store) Update(fn func(st *State) error) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if err := fn(s.st); err != nil {
+	previous := s.st
+	next := cloneState(previous)
+	if err := fn(next); err != nil {
 		return err
 	}
-	return s.saveLocked()
+	s.st = next
+	if err := s.saveLocked(); err != nil {
+		s.st = previous
+		return err
+	}
+	return nil
+}
+
+func cloneState(st *State) *State {
+	out := &State{
+		DownCursor: st.DownCursor,
+		LastAckID:  st.LastAckID,
+	}
+	if st.Outbox != nil {
+		out.Outbox = append([]*envelope.Envelope(nil), st.Outbox...)
+	}
+	if st.PendingCommands != nil {
+		out.PendingCommands = make([]PendingCommand, len(st.PendingCommands))
+		for i, pc := range st.PendingCommands {
+			out.PendingCommands[i] = pc
+			if pc.Payload != nil {
+				out.PendingCommands[i].Payload = append([]byte(nil), pc.Payload...)
+			}
+		}
+	}
+	return out
 }
 
 // saveLocked tmp + Flush + rename 原子写（调用方持锁）。
@@ -175,7 +204,12 @@ func appendOutbox(st *State, e *envelope.Envelope) error {
 	}
 	// 条数或字节数任一超限：丢最旧（Python OVERFLOW_DROP_OLDEST 语义）。
 	for len(st.Outbox) > 0 && (len(st.Outbox)+1 > MaxOutbox || total > maxOutboxBytes) {
-		total -= outboxEntryBytes(st.Outbox[0])
+		victim := st.Outbox[0]
+		if victim != nil && victim.ID == st.LastAckID {
+			// 被淘汰的恰是续传锚点：清空它，避免声称"已确认到 X"却拿不出 X 之后的消息。
+			st.LastAckID = ""
+		}
+		total -= outboxEntryBytes(victim)
 		st.Outbox = st.Outbox[1:]
 	}
 	st.Outbox = append(st.Outbox, e)
@@ -219,6 +253,11 @@ func (s *Store) Discard(msgIDs ...string) error {
 		for _, e := range st.Outbox {
 			if !drop[e.ID] {
 				kept = append(kept, e)
+				continue
+			}
+			if e.ID == st.LastAckID {
+				// 与淘汰路径同语义：锚点条目被丢弃时必须清空锚点。
+				st.LastAckID = ""
 			}
 		}
 		st.Outbox = kept

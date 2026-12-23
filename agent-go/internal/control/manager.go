@@ -407,7 +407,7 @@ func (m *Manager) handleInput(body map[string]any) {
 // （句柄被并发关闭后写入会落到被系统复用的其他句柄上）。
 func (m *Manager) inputWriter(sess *activeSession) {
 	defer close(sess.stdinClosed)
-	defer sess.proc.Stdin.Close()
+	defer sess.proc.CloseStdin()
 	for {
 		select {
 		case <-sess.ctx.Done():
@@ -490,7 +490,12 @@ func (m *Manager) stopCurrent(reason string, notify bool) {
 	if m.opts.Sender != nil {
 		m.opts.Sender.DropControlFrames(sess.token)
 	}
-	waitOrTimeout(sess.stdinClosed, stdinCloseWait)
+	if !waitOrTimeout(sess.stdinClosed, 100*time.Millisecond) {
+		// inputWriter 可能阻塞在写满的 stdin 管道上（helper 停止读 stdin）：
+		// CancelIoEx 取消阻塞写，让它退出并由它关闭 stdin。
+		sess.proc.AbortStdin()
+		waitOrTimeout(sess.stdinClosed, stdinCloseWait)
+	}
 	if !waitOrTimeout(sess.proc.Done(), helperExitWait) {
 		sess.proc.Kill()
 		waitOrTimeout(sess.proc.Done(), killExitWait)

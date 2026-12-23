@@ -713,6 +713,20 @@ class CommandJournal:
                     session, command_id=command_id, device_id=device_id, phase="ack"
                 )
                 return AckOutcome(refused=True)
+            if str(row.type) != "uninstall":
+                # 卸载 ACK 只能结算卸载命令：普通命令（即使已是 ok）不能被
+                # 当作"设备已卸载"的证据，否则错误的 command_id 会把活跃设备
+                # 误标 uninstalled 并踢下线。按"未结算"返回，不写任何行。
+                log_event(
+                    log,
+                    logging.WARNING,
+                    "journal.ack_not_uninstall",
+                    command_id=command_id,
+                    device_id=device_id,
+                    kind=str(row.type),
+                    status=str(row.status),
+                )
+                return AckOutcome()
             previous = str(row.status)
             outcome = await session.execute(
                 update(Command)

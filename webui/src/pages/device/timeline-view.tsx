@@ -136,24 +136,29 @@ export function TimelineView({ device }: { device: DeviceLike }) {
     viewMemo.set(uid, { daysAgo, custom, scrollTop: viewMemo.get(uid)?.scrollTop ?? 0 });
   }, [uid, daysAgo, custom]);
 
-  const window = useMemo(() => {
+  const timeWindow = useMemo(() => {
     if (custom) return custom;
     if (anchor === null) return null;
     const raw = dayWindow(anchor, daysAgo);
     if (daysAgo !== 0) return raw;
-    // "今天"的原始终点 = 当前分钟，queryKey 每分钟换一次 key：周期性骨架屏、
-    // 重挂载永远打不中缓存。终点向上取整到整小时，一小时内 key 稳定；终点仍
-    // ≥ now，最新帧不会缺席，WS frame_added 失效继续保鲜。
+    // "今天"的终点取当前整点到下一整点（不能用 raw.toMs —— 它就是 now，
+    // 会让 queryKey 每分钟变化、已加载无限滚页与滚动位置全部重置）。
+    // hourEnd 始终 >= anchor(now)，最新帧不会缺席，WS frame_added 继续保鲜。
     const hourEnd = Math.ceil(anchor / 3_600_000) * 3_600_000;
-    return { ...raw, toMs: Math.min(raw.toMs, Math.max(raw.fromMs + 1000, hourEnd)) };
+    const dayEnd = (() => {
+      const next = new Date(raw.fromMs);
+      next.setDate(next.getDate() + 1);
+      return next.getTime();
+    })();
+    return { ...raw, toMs: Math.min(dayEnd, Math.max(raw.fromMs + 1000, hourEnd)) };
   }, [anchor, custom, daysAgo]);
 
   const feedQuery = useInfiniteQuery({
-    queryKey: ["frames", uid, window?.fromMs ?? 0, window?.toMs ?? 0],
+    queryKey: ["frames", uid, timeWindow?.fromMs ?? 0, timeWindow?.toMs ?? 0],
     queryFn: ({ pageParam }) =>
       api.listFrames(uid, {
-        fromMs: window!.fromMs,
-        toMs: window!.toMs,
+        fromMs: timeWindow!.fromMs,
+        toMs: timeWindow!.toMs,
         limit: FEED_PAGE_SIZE,
         offset: pageParam,
       }),
@@ -162,7 +167,7 @@ export function TimelineView({ device }: { device: DeviceLike }) {
       if (lastPage.frames.length < FEED_PAGE_SIZE) return undefined;
       return allPages.reduce((sum, page) => sum + page.frames.length, 0);
     },
-    enabled: Boolean(window),
+    enabled: Boolean(timeWindow),
     // "今天"的窗口每小时换 key；换窗口/重挂载时旧数据先撑住画面。
     placeholderData: keepPreviousData,
   });
@@ -265,6 +270,12 @@ export function TimelineView({ device }: { device: DeviceLike }) {
     setRangeError("");
   };
 
+  const scrollContainer = () => {
+    // 手表端用文档级滚动；桌面/手机滚动发生在 AppShell 的 main 内。
+    if (watch) return null;
+    return rootRef.current?.closest("main") as HTMLElement | null;
+  };
+
   // 恢复滚动位置：等列表真正渲染出来，且晚一拍——路由往返时 AppShell 的
   // "路由变化归零滚动" effect 挂在父层、后于子 effect 执行，不能跟它赛跑。
   const hasContent = hourGroups.length > 0;
@@ -274,22 +285,29 @@ export function TimelineView({ device }: { device: DeviceLike }) {
     const saved = viewMemo.get(uid)?.scrollTop ?? 0;
     if (saved <= 0) return;
     const timer = setTimeout(() => {
-      const scroller = rootRef.current?.closest("main");
+      const scroller = scrollContainer();
       if (scroller) scroller.scrollTo({ top: saved, behavior: "auto" });
       else pageScrollTo(saved);
     }, 0);
     return () => clearTimeout(timer);
-  }, [hasContent, uid]);
+  }, [hasContent, uid, watch]);
 
-  // 卸载（切 Tab / 路由离开）时把滚动位置写回记忆。
+  // 持续记录滚动位置：不能依赖卸载时 ref（React 18 cleanup 时 DOM ref 已置
+  // null），在滚动事件里随时写回记忆；卸载时再补一次最终位置。
   useEffect(() => {
-    return () => {
-      const scroller = rootRef.current?.closest("main");
+    const scroller = scrollContainer();
+    const target: HTMLElement | Window = scroller ?? window;
+    const save = () => {
       const top = scroller ? scroller.scrollTop : pageScrollTop();
       const prev = viewMemo.get(uid);
       if (prev) viewMemo.set(uid, { ...prev, scrollTop: top });
     };
-  }, [uid]);
+    target.addEventListener("scroll", save, { passive: true });
+    return () => {
+      save();
+      target.removeEventListener("scroll", save);
+    };
+  }, [uid, watch]);
 
   // 无极滚动哨兵：进入视口（含 800px 预加载区）就向后拉一页。
   useEffect(() => {
@@ -357,13 +375,13 @@ export function TimelineView({ device }: { device: DeviceLike }) {
               onChange={(event) => setToText(event.target.value)}
               aria-label="结束时间"
             />
-            {anchor !== null && window && !fromText && !toText ? (
+            {anchor !== null && timeWindow && !fromText && !toText ? (
               <button
                 type="button"
                 className="inline-flex h-9 items-center whitespace-nowrap text-xs text-muted-foreground underline-offset-2 hover:text-foreground hover:underline"
                 onClick={() => {
-                  setFromText(toDateTimeLocal(window.fromMs));
-                  setToText(toDateTimeLocal(window.toMs));
+                  setFromText(toDateTimeLocal(timeWindow.fromMs));
+                  setToText(toDateTimeLocal(timeWindow.toMs));
                 }}
               >
                 用当前范围填充
@@ -377,7 +395,7 @@ export function TimelineView({ device }: { device: DeviceLike }) {
             size="sm"
             variant="ghost"
             onClick={() => void feedQuery.refetch()}
-            disabled={feedQuery.isFetching || !window}
+            disabled={feedQuery.isFetching || !timeWindow}
           >
             <RefreshCw className={cn("size-4", feedQuery.isFetching && "animate-spin")} aria-hidden />
             刷新
@@ -405,9 +423,9 @@ export function TimelineView({ device }: { device: DeviceLike }) {
         </div>
       </div>
 
-      {window ? (
+      {timeWindow ? (
         <p className="min-w-0 break-words text-sm text-muted-foreground">
-          <span className="tnum">{formatWindow(window)}</span>
+          <span className="tnum">{formatWindow(timeWindow)}</span>
           <span className="text-faint"> · </span>
           <span className="tnum">
             {feedQuery.isError
@@ -421,7 +439,7 @@ export function TimelineView({ device }: { device: DeviceLike }) {
 
       {rangeError ? <Banner tone="error">{rangeError}</Banner> : null}
 
-      {!window ? (
+      {!timeWindow ? (
         <LoadingBlock label="等待服务端校时后再查询时间线…" />
       ) : feedQuery.isError ? (
         <ErrorBlock

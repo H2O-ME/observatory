@@ -6,6 +6,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"net/http"
 	"net/url"
@@ -102,7 +103,11 @@ func (c *Client) Token() string {
 }
 
 // rotateBase 连接层失败后换下一条线路（401/410 不轮换）。
+// 与 SetBaseURLs/currentBase 共用 c.mu：线路轮换会在链路循环、HTTP 请求、
+// 帧上传、Go 包下载与 reauth 等 goroutine 上并发发生。
 func (c *Client) rotateBase() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	if len(c.baseURLs) > 1 {
 		c.baseIndex = (c.baseIndex + 1) % len(c.baseURLs)
 	}
@@ -113,6 +118,9 @@ func (c *Client) currentBase() string {
 	defer c.mu.Unlock()
 	if len(c.baseURLs) == 0 {
 		return ""
+	}
+	if c.baseIndex < 0 || c.baseIndex >= len(c.baseURLs) {
+		c.baseIndex = 0
 	}
 	return c.baseURLs[c.baseIndex]
 }
@@ -174,10 +182,16 @@ func (c *Client) Request(ctx context.Context, method, path string, body []byte, 
 			c.rotateBase()
 			continue
 		}
-		raw, readErr := io.ReadAll(io.LimitReader(resp.Body, WSMaxMessageB))
+		raw, readErr := io.ReadAll(io.LimitReader(resp.Body, WSMaxMessageB+1))
 		_ = resp.Body.Close()
 		if readErr != nil {
 			lastErr = readErr
+			c.rotateBase()
+			continue
+		}
+		if len(raw) > WSMaxMessageB {
+			// 绝不静默截断：截断的 JSON 会让同一批下行永久解析失败、卡死游标。
+			lastErr = fmt.Errorf("服务端响应超过 %d 字节上限", WSMaxMessageB)
 			c.rotateBase()
 			continue
 		}
@@ -243,8 +257,8 @@ func retryAfterS(h http.Header) float64 {
 	if raw == "" {
 		return 5
 	}
-	var secs float64
-	if _, err := fmt.Sscanf(raw, "%f", &secs); err != nil {
+	secs, err := strconv.ParseFloat(raw, 64)
+	if err != nil || math.IsNaN(secs) || math.IsInf(secs, 0) {
 		return 5
 	}
 	if secs < 0 {

@@ -211,6 +211,50 @@ func TestHeartbeatClamp(t *testing.T) {
 	}
 }
 
+func TestGatesAcceptStringAndNumericBooleans(t *testing.T) {
+	cfg := &Config{Settings: map[string]any{
+		"exec_enabled":       "true",
+		"file_write_enabled": "false",
+		"control_enabled":    float64(0),
+	}}
+	if !cfg.ExecEnabled() {
+		t.Fatal(`exec_enabled="true" 应放行`)
+	}
+	if cfg.FileWriteEnabled() {
+		t.Fatal(`file_write_enabled="false" 必须关闭写入，不能被当成缺省 true`)
+	}
+	if cfg.ControlEnabled() {
+		t.Fatal("control_enabled=0 必须关闭实时控制")
+	}
+	cfg.Settings["file_write_enabled"] = "1"
+	if !cfg.FileWriteEnabled() {
+		t.Fatal(`file_write_enabled="1" 应放行`)
+	}
+}
+
+func TestPollIntervalClamp(t *testing.T) {
+	cfg := &Config{Settings: map[string]any{"poll_interval_s": float64(0)}}
+	if got := cfg.PollIntervalS(); got != 1 {
+		t.Fatalf("下钳不符: %d", got)
+	}
+	cfg.Settings["poll_interval_s"] = float64(-5)
+	if got := cfg.PollIntervalS(); got != 1 {
+		t.Fatalf("负数应钳到 1: %d", got)
+	}
+	cfg.Settings["poll_interval_s"] = float64(99999)
+	if got := cfg.PollIntervalS(); got != 300 {
+		t.Fatalf("上钳不符: %d", got)
+	}
+	cfg.Settings["transport_reprobe_s"] = float64(1)
+	if got := cfg.TransportReprobeS(); got != 30 {
+		t.Fatalf("reprobe 下钳不符: %d", got)
+	}
+	cfg.Settings["transport_reprobe_s"] = float64(99999)
+	if got := cfg.TransportReprobeS(); got != 3600 {
+		t.Fatalf("reprobe 上钳不符: %d", got)
+	}
+}
+
 func TestBaseUrlsEnvOverride(t *testing.T) {
 	t.Setenv("OBS_BASE_URLS", "https://a.example/, https://b.example")
 	cfg, err := Load(Paths{ConfigPath: filepath.Join(t.TempDir(), "cfg.json")})

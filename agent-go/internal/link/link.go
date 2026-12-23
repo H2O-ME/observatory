@@ -333,9 +333,9 @@ func (l *Link) Run(ctx context.Context) {
 	l.mu.Lock()
 	l.policy = NewCarrierPolicy(nil, l.opts.ProbeBaseS, l.opts.ProbeMaxS)
 	l.mu.Unlock()
-	for !l.isClosing() {
-		// 1) 首选 WS。连不上/断开都直接落到 HTTP（"ws 失败→http"）。
-		wsErr := l.runWS(ctx)
+	for !l.isClosing() && ctx.Err() == nil {
+		// 1) 首选 WS。瞬时断链先短退避原地重连，仍失败才落到 HTTP。
+		wsErr := l.runWSWithFastRetry(ctx)
 		switch KindOf(wsErr) {
 		case KindAuth:
 			log.Printf("WS 鉴权失败：%v", wsErr)
@@ -378,6 +378,35 @@ func (l *Link) Run(ctx context.Context) {
 		}
 	}
 	l.setCarrier("", "载体循环退出")
+}
+
+// runWSWithFastRetry 跑 WS 载体；瞬时断链（网络闪断/服务端重启）先按
+// 1s/3s/5s 原地重连，避免直接降级 HTTP 等 transport_reprobe_s（默认 120s）
+// 期间控制不可用。鉴权/终态/限流/关闭不重试，交给 Run 的 switch 处理。
+func (l *Link) runWSWithFastRetry(ctx context.Context) error {
+	for attempt := 0; ; attempt++ {
+		started := time.Now()
+		err := l.runWS(ctx)
+		if err == nil || l.isClosing() || ctx.Err() != nil {
+			return err
+		}
+		if time.Since(started) >= WSStableS {
+			attempt = -1 // 连接稳定期后断开：重新从最短快速重试开始
+		}
+		switch KindOf(err) {
+		case KindAuth, KindGone, KindRateLimited, KindClosed, KindBadRequest:
+			return err
+		}
+		if attempt >= len(WSFastRetryDelays) {
+			return err
+		}
+		delay := WSFastRetryDelays[attempt]
+		log.Printf("WS 瞬时断链（%v），%.0fs 后原地重连（%d/%d）", err, delay.Seconds(), attempt+1, len(WSFastRetryDelays))
+		sleepCtx(ctx, delay)
+		if l.isClosing() || ctx.Err() != nil {
+			return err
+		}
+	}
 }
 
 func (l *Link) pullLastError() error {
@@ -488,32 +517,46 @@ func (l *Link) onDownlink(env *envelope.Envelope) error {
 		log.Printf("下行 %s 持久化失败，游标停在 %s（等待重投）: %v", env.ID, previous, err)
 		return err
 	}
+	// 命令与非命令一样落盘后同步内存游标：心跳/pong/hello 回带的
+	// last_ack_id 读的是内存游标，落后会让服务端无法确认该命令下行。
+	l.mu.Lock()
+	l.downCursor = env.ID
+	l.lastCursorPersist = time.Now()
+	l.mu.Unlock()
 	return nil
 }
 
-// advance 成功消化一条下行后推进游标（内存 + 落盘）。
+// advance 成功消化一条下行后推进游标（先落盘成功、再更新内存，避免
+// 落盘失败时心跳仍把未持久化的游标报给服务端导致下行被误确认）。
 func (l *Link) advance(msgID string) error {
+	if err := l.store.ConsumeDownlink(msgID); err != nil {
+		return err
+	}
 	l.mu.Lock()
 	l.downCursor = msgID
 	l.lastCursorPersist = time.Now()
 	l.mu.Unlock()
-	return l.store.ConsumeDownlink(msgID)
+	return nil
 }
 
 // advanceTransient 瞬态输入类下行：内存游标立即前移，落盘每 2 秒最多一次。
 func (l *Link) advanceTransient(msgID string) error {
 	l.mu.Lock()
-	l.downCursor = msgID
 	now := time.Now()
 	shouldPersist := now.Sub(l.lastCursorPersist) >= 2*time.Second
+	l.mu.Unlock()
+	if shouldPersist {
+		if err := l.store.ConsumeDownlink(msgID); err != nil {
+			return err
+		}
+	}
+	l.mu.Lock()
+	l.downCursor = msgID
 	if shouldPersist {
 		l.lastCursorPersist = now
 	}
 	l.mu.Unlock()
-	if !shouldPersist {
-		return nil
-	}
-	return l.store.ConsumeDownlink(msgID)
+	return nil
 }
 
 // commandID 提取命令 id；缺 id 时用信封 id 兜底（幂等锚点不能为空）。

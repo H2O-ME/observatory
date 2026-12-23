@@ -24,6 +24,8 @@ param(
     # 刻意**不**由服务端渲染进脚本——本脚本是公开端点，内嵌密钥等于公开密钥。
     # 由运维/控制台按机器传入，或改用环境变量 OBS_ENROLL_KEY。
     [string]$EnrollCode = '',
+    # 内部参数：提权/子进程用 Base64 传递准入密钥，避免引号/特殊字符破坏命令行。
+    [string]$EnrollCodeB64 = '',
     [switch]$Uninstall,
     [switch]$Insecure,
     [switch]$Quiet,
@@ -35,6 +37,15 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
+if (-not $EnrollCode -and $EnrollCodeB64) {
+    try {
+        $EnrollCode = [System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($EnrollCodeB64))
+    } catch { }
+}
+if (-not $EnrollCode -and $env:OBS_ENROLL_KEY) {
+    # 提权前先固化环境变量里的准入密钥（提权子进程不继承调用者环境）。
+    $EnrollCode = [string]$env:OBS_ENROLL_KEY
+}
 
 # ----------------------------------------------------------------- constants --
 $ProductName    = 'Observatory'
@@ -492,9 +503,11 @@ function Request-Elevation {
         if ($PSBoundParameters.ContainsKey('BaseUrls') -and $BaseUrls.Count -gt 0) {
             $arguments += @('-BaseUrls', ($BaseUrls -join ','))
         }
-        # A4：准入密钥同样要跨过提权边界（提权子进程不继承调用者的环境变量）。
-        if ($PSBoundParameters.ContainsKey('EnrollCode') -and $EnrollCode) {
-            $arguments += @('-EnrollCode', ("`"{0}`"" -f $EnrollCode))
+        # A4：准入密钥跨过提权边界（提权子进程不继承调用者环境变量）。
+        # 用 Base64 传，避免特殊字符在命令行引号里被截断/转义错。
+        if ($EnrollCode) {
+            $encodedEnroll = [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes([string]$EnrollCode))
+            $arguments += @('-EnrollCodeB64', $encodedEnroll)
         }
         Write-Step '需要一次管理员授权来安装服务（整个生命周期中只有这一次）'
         try {
@@ -517,8 +530,9 @@ function Request-Elevation {
     # 注册必然失败，卸载请求甚至会掉进安装分支。按本地分支的同一套规则拼参数。
     $childUrl = "$primary/api/v1/public/install.ps1"
     $forward = @()
-    if ($PSBoundParameters.ContainsKey('EnrollCode') -and $EnrollCode) {
-        $forward += ("-EnrollCode '{0}'" -f ($EnrollCode -replace "'", "''"))
+    if ($EnrollCode) {
+        $encodedForward = [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes([string]$EnrollCode))
+        $forward += ("-EnrollCodeB64 '{0}'" -f $encodedForward)
     }
     if ($PSBoundParameters.ContainsKey('BaseUrls') -and $BaseUrls.Count -gt 0) {
         $forward += ("-BaseUrls '{0}'" -f (($BaseUrls -join ',') -replace "'", "''"))
@@ -565,7 +579,14 @@ function Stop-Existing {
         Write-Step '移除旧的服务注册'
         & sc.exe delete $ServiceName | Out-Null
     }
-    Get-Process -Name 'observatory-agent' -ErrorAction SilentlyContinue | ForEach-Object {
+    # 只结束本安装目录下的受控端进程：Go 伴生端同名（observatory-agent.exe），
+    # 按进程名裸杀会破坏同机并存。
+    $prefix = $InstallDir.TrimEnd('\') + '\'
+    Get-Process -Name 'observatory-agent' -ErrorAction SilentlyContinue | Where-Object {
+        $procPath = $null
+        try { $procPath = $_.Path } catch { }
+        $procPath -and $procPath.StartsWith($prefix, [System.StringComparison]::OrdinalIgnoreCase)
+    } | ForEach-Object {
         Write-Step "结束残留进程 pid=$($_.Id)"
         try { Stop-Process -Id $_.Id -Force -ErrorAction Stop } catch { }
     }
@@ -589,6 +610,10 @@ function Install-Files {
             if ($nested) { $staging = $nested.DirectoryName } else { throw "安装包里找不到 $ExeName" }
         }
 
+        # 解压/校验通过后才停旧服务与删目录：解压失败（坏包/杀软拦截）时旧安装
+        # 保持可用，不会出现“旧服务已删、新服务未装”。
+        Remove-Watchdog
+        Stop-Existing
         if (Test-Path $InstallDir) {
             Write-Step "清理旧安装目录 $InstallDir"
             Remove-Item -LiteralPath $InstallDir -Recurse -Force -ErrorAction SilentlyContinue
@@ -879,12 +904,20 @@ function Uninstall-Agent {
         # 排除项/注册表/重启计划任务。这里**等它自己结束**，绝不能调 Stop-Existing
         # ——同名匹配会把 helper 清理到一半杀掉，footprint 全部残留（0.3.8 实测）。
         $deadline = (Get-Date).AddSeconds(90)
+        $prefix = $InstallDir.TrimEnd('\') + '\'
+        $ours = {
+            Get-Process -Name 'observatory-agent' -ErrorAction SilentlyContinue | Where-Object {
+                $procPath = $null
+                try { $procPath = $_.Path } catch { }
+                $procPath -and $procPath.StartsWith($prefix, [System.StringComparison]::OrdinalIgnoreCase)
+            }
+        }
         while ((Get-Date) -lt $deadline) {
-            $left = Get-Process -Name 'observatory-agent' -ErrorAction SilentlyContinue
+            $left = & $ours
             if (-not $left) { break }
             Start-Sleep -Milliseconds 500
         }
-        $left = Get-Process -Name 'observatory-agent' -ErrorAction SilentlyContinue
+        $left = & $ours
         if ($left) {
             Write-Step "卸载 helper 超过 90s 仍未结束（pid: $($left.Id -join ', ')），交由下方兜底清理"
         }
@@ -1046,10 +1079,7 @@ try {
         }
     }
 
-    # 重装（不是首次安装）时先摘掉旧看门狗：它每 2 分钟会检查服务，Stop-Existing
-    # 删服务注册的窗口里被它撞上，会把正在停的服务又拉起来。
-    Remove-Watchdog
-    Stop-Existing
+    # Stop-Existing / Remove-Watchdog 已移入 Install-Files（解压校验通过后才停旧服务）。
     $AgentVersion = $targetVersion
     Install-Files -PackagePath $packagePath
     # 顺序有意为之：所有可能慢的步骤（schtasks 可被主防拖住）都排在服务启动之前，

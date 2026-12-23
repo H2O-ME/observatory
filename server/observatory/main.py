@@ -408,16 +408,19 @@ def _record_update_failure(app: FastAPI, device_id: int, version: str) -> None:
         )
 
 
-def _update_in_cooldown(app: FastAPI, device_id: int) -> bool:
+def _update_in_cooldown(app: FastAPI, device_id: int, version: str = "") -> bool:
     cooldowns = getattr(app.state, "update_failure_cooldowns", None)
     if not cooldowns:
         return False
     entry = cooldowns.get(int(device_id))
     if entry is None:
         return False
-    _version, until_ms = entry
+    failed_version, until_ms = entry
     if time.time() * 1000.0 >= until_ms:
         cooldowns.pop(int(device_id), None)
+        return False
+    if version and str(failed_version) != str(version)[:32]:
+        # 冷却只针对失败的那个版本；上传修复版后应允许新版本继续推送。
         return False
     return True
 
@@ -429,8 +432,6 @@ async def _update_offer(app: FastAPI, device_id: int, agent_version: str) -> dic
 
     if not can_self_update(agent_version):
         return None
-    if _update_in_cooldown(app, device_id):
-        return None
     database = getattr(app.state, "db", None)
     if database is None:
         return None
@@ -441,6 +442,8 @@ async def _update_offer(app: FastAPI, device_id: int, agent_version: str) -> dic
             return None
         go_agent = presence.is_go_agent(device)
         offer = await PackageService(app.state.settings).update_offer(session, device)
+    if offer and _update_in_cooldown(app, device_id, str(offer.get("version") or "")):
+        return None
     if offer and is_newer(str(offer.get("version") or ""), agent_version or "0.0.0"):
         with contextlib.suppress(Exception):
             if go_agent:
@@ -525,8 +528,10 @@ async def _handle_uninstall_ack(app: FastAPI, device_id: int, uid: str, body: di
     if database is None:
         return
     command_id = ""
+    credential_current = True
     if isinstance(body, dict):
         command_id = str(body.get("command_id") or "")
+        credential_current = bool(body.get("__credential_current", True))
     async with database.sessionmaker() as session:
         device = await session.get(Device, device_id)
         if device is None:
@@ -539,6 +544,7 @@ async def _handle_uninstall_ack(app: FastAPI, device_id: int, uid: str, body: di
             command_id=command_id or None,
             source="legacy_uplink",
             stage="acked",
+            credential_current=credential_current,
         )
     del uid
 
@@ -649,13 +655,15 @@ def _ensure_production_credentials(settings: Settings) -> None:
     if env in WEBUI_DEV_ENVS:
         return
     defaults = []
-    if settings.secret_key == "change-me-in-production":
+    secret_key = str(getattr(settings, "secret_key", "") or "")
+    admin_password = str(getattr(settings, "admin_password", "") or "")
+    if not secret_key.strip() or secret_key == "change-me-in-production":
         defaults.append("OBS_SECRET_KEY")
-    if settings.admin_password == "change-me-in-production":
+    if not admin_password.strip() or admin_password == "change-me-in-production":
         defaults.append("OBS_ADMIN_PASSWORD")
     if defaults:
         raise RuntimeError(
-            "拒绝启动：以下凭据仍是文档默认值 "
+            "拒绝启动：以下凭据为空或仍是文档默认值 "
             f"{', '.join(defaults)}。请在 server/.env 设置随机密钥后重启"
             "（开发环境可设 OBS_ENV=dev 跳过此检查）。"
         )
@@ -805,6 +813,17 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         settings.enroll_global_rate_limit, settings.enroll_rate_window_s
     )
 
+    # P1（2026-10 审查）：网络层请求体上限——在 FastAPI 解析 body 之前拒绝
+    # 超限请求（限流此前发生在 body 完整读入内存之后）。
+    # Starlette 的 add_middleware 是 insert(0)：后注册的在外层。要让 HostSplit
+    # 先于 BodyLimit 执行（外域统一 404，不向扫描器暴露 413 差异），必须先注册
+    # BodyLimit、再注册 HostSplit。
+    from .adapters.bodylimit import BodyLimit  # noqa: PLC0415 - 就地导入保持启动顺序清晰
+
+    app.add_middleware(
+        BodyLimit,
+        frame_limit=int(settings.max_frame_bytes),
+    )
     app.add_middleware(
         HostSplit,
         console_hosts=settings.console_hosts,
@@ -816,15 +835,6 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         trusted_proxy_ips=os.environ.get(
             "OBS_FORWARDED_ALLOW_IPS", "127.0.0.1,172.16.0.0/12"
         ),
-    )
-    # P1（2026-10 审查）：网络层请求体上限——在 FastAPI 解析 body 之前拒绝
-    # 超限请求（限流此前发生在 body 完整读入内存之后）。装在 HostSplit 内层：
-    # 外域先 404，不向扫描器暴露 413 差异。
-    from .adapters.bodylimit import BodyLimit  # noqa: PLC0415 - 就地导入保持启动顺序清晰
-
-    app.add_middleware(
-        BodyLimit,
-        frame_limit=int(settings.max_frame_bytes),
     )
     errors.install_error_handlers(app)
 

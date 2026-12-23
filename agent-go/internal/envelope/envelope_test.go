@@ -156,6 +156,19 @@ func TestGoldenBatches(t *testing.T) {
 	}
 }
 
+func TestDecodeRejectsTrailingBracketOrBrace(t *testing.T) {
+	base := `{"v":3,"id":"n1","t":"event","ts_ms":1,"body":{}}`
+	for _, suffix := range []string{"]", "}", "]", "  ]"} {
+		if _, err := Decode([]byte(base + suffix)); err == nil {
+			t.Fatalf("尾随 %q 应被拒绝", suffix)
+		}
+	}
+	// 尾随空白仍应合法。
+	if _, err := Decode([]byte(base + " \r\n\t")); err != nil {
+		t.Fatalf("尾随空白不应报错: %v", err)
+	}
+}
+
 func TestDecodeNormalizesBodyNumbers(t *testing.T) {
 	env, err := Decode([]byte(`{"v":3,"id":"n1","t":"config","ts_ms":1,"body":{"config":{"control_max_width":800,"scale":1.5,"enabled":true,"list":[1,2.25]}}}`))
 	if err != nil {

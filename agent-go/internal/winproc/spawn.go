@@ -146,8 +146,15 @@ func SpawnDetached(exe string, args []string, cwd, logPath string) (int, error) 
 	var pi windows.ProcessInformation
 	flags := uint32(windows.DETACHED_PROCESS | windows.CREATE_NEW_PROCESS_GROUP |
 		windows.CREATE_NO_WINDOW | windows.CREATE_UNICODE_ENVIRONMENT | windows.EXTENDED_STARTUPINFO_PRESENT)
-	if err := windows.CreateProcess(appName, cmdLine, nil, nil, true, flags, nil, cwdPtr, &siw.StartupInfo, &pi); err != nil {
-		return 0, fmt.Errorf("启动 helper 失败: %w", err)
+	// 尽量脱离调用方 Job Object：DETACHED_PROCESS 本身不脱离 Job，若服务宿主
+	// 被放进带 KILL_ON_JOB_CLOSE 的 Job，父进程退出会连 helper 一起杀掉。
+	// CREATE_BREAKAWAY_FROM_JOB 在 Job 不允许 breakaway 时返回 ACCESS_DENIED，
+	// 此时退回普通 detached 启动（保持旧行为而不是完全失败）。
+	if err := windows.CreateProcess(appName, cmdLine, nil, nil, true, flags|windows.CREATE_BREAKAWAY_FROM_JOB, nil, cwdPtr, &siw.StartupInfo, &pi); err != nil {
+		var retryErr error
+		if retryErr = windows.CreateProcess(appName, cmdLine, nil, nil, true, flags, nil, cwdPtr, &siw.StartupInfo, &pi); retryErr != nil {
+			return 0, fmt.Errorf("启动 helper 失败: %w", err)
+		}
 	}
 	pid := int(pi.ProcessId)
 	_ = windows.CloseHandle(pi.Thread)
@@ -173,6 +180,10 @@ func SameVolume(first, second string) bool {
 	return strings.EqualFold(va, vb)
 }
 
+// scheduledDelete 同进程内已登记的延迟删除路径（防 removeTree 与调用方
+// 重复登记同一批 PendingFileRenameOperations 项）。
+var scheduledDelete sync.Map
+
 // ScheduleDeleteTree 把目录/文件登记为"重启时删除"（MoveFileExW
 // MOVEFILE_DELAY_UNTIL_REBOOT）。用于 helper 清理自己的 staging 与删不掉的残留。
 func ScheduleDeleteTree(root string) {
@@ -183,9 +194,12 @@ func ScheduleDeleteTree(root string) {
 	var paths []string
 	if info, err := os.Stat(root); err == nil && info.IsDir() {
 		_ = filepath.Walk(root, func(path string, fi os.FileInfo, walkErr error) error {
-			if walkErr == nil && path != root {
-				paths = append(paths, path)
+			if path == root {
+				return nil
 			}
+			// 遍历失败的子树（权限/占用）也要登记路径本身，否则重启后父目录
+			// 因残留子项非空而删不掉。
+			paths = append(paths, path)
 			return nil
 		})
 		paths = append(paths, root)
@@ -197,6 +211,10 @@ func ScheduleDeleteTree(root string) {
 		paths[i], paths[j] = paths[j], paths[i]
 	}
 	for _, candidate := range paths {
+		key := strings.ToLower(filepath.Clean(candidate))
+		if _, loaded := scheduledDelete.LoadOrStore(key, struct{}{}); loaded {
+			continue
+		}
 		namePtr, err := windows.UTF16PtrFromString(candidate)
 		if err != nil {
 			continue
@@ -326,12 +344,14 @@ func runCaptured(exe string, args []string, timeout time.Duration) (string, stri
 	stderrP.closeWrite()
 
 	var stdoutBuf, stderrBuf truncBuffer
+	stdoutH := &cancelableHandle{h: stdoutP.takeRead()}
+	stderrH := &cancelableHandle{h: stderrP.takeRead()}
 	doneReading := make(chan struct{})
 	go func() {
 		var wg sync.WaitGroup
 		wg.Add(2)
-		go func() { defer wg.Done(); stdoutBuf.drain(stdoutP.takeRead(), 8192) }()
-		go func() { defer wg.Done(); stderrBuf.drain(stderrP.takeRead(), 8192) }()
+		go func() { defer wg.Done(); stdoutBuf.drain(stdoutH, 8192) }()
+		go func() { defer wg.Done(); stderrBuf.drain(stderrH, 8192) }()
 		wg.Wait()
 		close(doneReading)
 	}()
@@ -359,6 +379,18 @@ func runCaptured(exe string, args []string, timeout time.Duration) (string, stri
 		select {
 		case <-doneReading:
 		case <-time.After(2 * time.Second):
+			stdoutH.cancel()
+			stderrH.cancel()
+			select {
+			case <-doneReading:
+			case <-time.After(200 * time.Millisecond):
+				stdoutH.cancel()
+				stderrH.cancel()
+				select {
+				case <-doneReading:
+				case <-time.After(800 * time.Millisecond):
+				}
+			}
 		}
 	}
 	if timedOut {

@@ -8,7 +8,9 @@ import (
 	"bytes"
 	"crypto/rand"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"strings"
 )
 
@@ -146,7 +148,9 @@ func decodeStrict(raw []byte) (map[string]any, error) {
 	if err := dec.Decode(&m); err != nil {
 		return nil, envErrf("不是合法 JSON: %v", err)
 	}
-	if dec.More() {
+	// 必须读到 EOF；dec.More() 对尾随的 ']' / '}' 会返回 false，放行非法尾随内容。
+	var extra any
+	if err := dec.Decode(&extra); !errors.Is(err, io.EOF) {
 		return nil, envErrf("JSON 之后存在尾随内容")
 	}
 	return m, nil

@@ -48,20 +48,29 @@ func (w *Worker) Run(ctx context.Context) {
 			return
 		case <-time.After(PollInterval):
 		}
-		if !w.executePending() {
+		if !w.executePendingCtx(ctx) {
 			continue
 		}
 	}
 }
 
-// executePending 执行全部 pending；返回是否有命令被处理。
+// executePending 执行全部 pending；返回是否有命令被处理（单测入口）。
 func (w *Worker) executePending() bool {
+	return w.executePendingCtx(context.Background())
+}
+
+// executePendingCtx 执行全部 pending；ctx 取消时停止派发新命令并立即返回
+// （当前未完成的命令保留 pending，下次启动重放——已接受边界）。
+func (w *Worker) executePendingCtx(ctx context.Context) bool {
 	snap := w.store.Snapshot()
 	if len(snap.PendingCommands) == 0 {
 		return false
 	}
 	handled := false
 	for _, pc := range snap.PendingCommands {
+		if ctx.Err() != nil {
+			return handled
+		}
 		body, err := parsePendingBody(pc)
 		if err != nil {
 			log.Printf("pending %s 解析失败（%v），按 BAD_REQUEST 消化", pc.EnvelopeID, err)
@@ -83,7 +92,11 @@ func (w *Worker) executePending() bool {
 			result = ExpiredResult(cmd)
 		} else {
 			started := time.Now()
-			result = w.dispatchWithWatchdog(cmd)
+			var completed bool
+			result, completed = w.dispatchWithWatchdog(ctx, cmd)
+			if !completed {
+				return handled
+			}
 			elapsed = time.Since(started).Milliseconds()
 		}
 		w.finishBody(pc, result.ToBody(cmd.ID, time.Now().UnixMilli(), elapsed))
@@ -93,8 +106,9 @@ func (w *Worker) executePending() bool {
 }
 
 // dispatchWithWatchdog 在独立 goroutine 执行处理器并限时等待；超时回
-// TIMEOUT 并继续处理后续命令（不阻塞 worker 循环）。
-func (w *Worker) dispatchWithWatchdog(cmd *Command) *Result {
+// TIMEOUT 并继续处理后续命令（不阻塞 worker 循环）。completed=false 表示
+// ctx 被取消（停服），调用方不得提交回执、pending 保留待下次启动重放。
+func (w *Worker) dispatchWithWatchdog(ctx context.Context, cmd *Command) (result *Result, completed bool) {
 	timeout := handlerWatchdog
 	if cmd.DeadlineMS > 0 {
 		if budget := time.Duration(cmd.DeadlineMS)*time.Millisecond + 30*time.Second; budget > timeout {
@@ -102,21 +116,33 @@ func (w *Worker) dispatchWithWatchdog(cmd *Command) *Result {
 		}
 	}
 	if timeout <= 0 {
-		return w.disp.Dispatch(cmd)
+		return w.disp.Dispatch(cmd), true
 	}
 	done := make(chan *Result, 1)
 	go func() { done <- w.disp.Dispatch(cmd) }()
 	select {
 	case result := <-done:
-		return result
+		return result, true
+	case <-ctx.Done():
+		// 优先取回已完成的处理器结果，避免无谓的重放。
+		select {
+		case result := <-done:
+			return result, true
+		default:
+		}
+		log.Printf("停服取消：命令 %s（type=%s）未完成，保留 pending 待下次启动重放", cmd.ID, cmd.Type)
+		return nil, false
 	case <-time.After(timeout):
 		log.Printf("命令 %s（type=%s）处理器超过 %.0fs 未返回，放弃等待（worker 继续）",
 			cmd.ID, cmd.Type, timeout.Seconds())
-		return &Result{
+		abandoned := &Result{
 			OK:        false,
 			Error:     fmt.Sprintf("命令处理器超过 %.0fs 未返回，已放弃等待，worker 继续处理后续命令", timeout.Seconds()),
 			ErrorCode: ERROR_TIMEOUT,
 		}
+		// 清 inflight 并缓存超时回执：同一 command_id 重投拿到 TIMEOUT 而不是
+		// IN_FLIGHT，且不会再启动第二个处理器并发执行同一命令。
+		return w.disp.Abandon(cmd.ID, abandoned), true
 	}
 }
 

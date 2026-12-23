@@ -130,6 +130,7 @@ install_nginx_certbot() {
 ensure_repo() {
   if [[ -d "$APP_DIR/.git" ]]; then
     log "已有仓库，跳过克隆：$APP_DIR"
+    mkdir -p "$APP_DIR/agent/dist"
     return
   fi
   if [[ -z "$REPO_URL" ]]; then
@@ -145,6 +146,7 @@ ensure_repo() {
       git -C "$APP_DIR" init -q
       git -C "$APP_DIR" remote add origin "$REPO_ROOT" 2>/dev/null || true
       git -C "$APP_DIR" fetch -q "$REPO_ROOT" HEAD 2>/dev/null || true
+      mkdir -p "$APP_DIR/agent/dist"
       return
     fi
     die "请设置 REPO_URL=git@github.com:you/observatory.git 后重试"
@@ -152,6 +154,7 @@ ensure_repo() {
   log "克隆仓库到 $APP_DIR"
   mkdir -p "$(dirname "$APP_DIR")"
   git clone "$REPO_URL" "$APP_DIR"
+  mkdir -p "$APP_DIR/agent/dist"
 }
 
 ensure_env() {
@@ -173,7 +176,8 @@ OBS_ADMIN_PASSWORD=$admin
 OBS_DATA_DIR=/data
 OBS_CONSOLE_HOST=$CONSOLE_HOST
 OBS_AGENT_HOSTS=$AGENT_HOST,$CONSOLE_HOST
-OBS_PUBLIC_BASE_URLS=https://$CONSOLE_HOST,https://$AGENT_HOST
+# F52：受控端域在首位——设备 WS/长轮询/帧/包下载都走列表首个可达地址。
+OBS_PUBLIC_BASE_URLS=https://$AGENT_HOST,https://$CONSOLE_HOST
 # 8443 只绑回环，由本机 nginx 反代；只有在这种拓扑下才信任转发头。
 OBS_BIND_ADDR=127.0.0.1
 OBS_PORT=8443
@@ -191,8 +195,16 @@ EOF
 ensure_env_defaults() {
   # 旧版 .env 没有 compose 层变量：补默认值，但不覆盖已有值。
   local env_file="$APP_DIR/server/.env"
-  local pair key value
-  for pair in "OBS_BIND_ADDR=127.0.0.1" "OBS_PORT=8443" "OBS_TRUST_FORWARDED_FOR=true"; do
+  local pair key value bind_addr trust_default
+  bind_addr="$(grep -E '^OBS_BIND_ADDR=' "$env_file" | tail -1 | cut -d= -f2- | tr -d '\r" ' || true)"
+  bind_addr="${bind_addr:-127.0.0.1}"
+  # 只有回环绑定（本机可信反代）才默认信任 X-Forwarded-For；0.0.0.0 直连/CDN
+  # 场景默认 false，避免客户端伪造来源 IP。
+  case "$bind_addr" in
+    127.0.0.1|::1|localhost) trust_default="true" ;;
+    *) trust_default="false" ;;
+  esac
+  for pair in "OBS_BIND_ADDR=127.0.0.1" "OBS_PORT=8443" "OBS_TRUST_FORWARDED_FOR=$trust_default"; do
     key="${pair%%=*}"
     value="${pair#*=}"
     if ! grep -q "^${key}=" "$env_file"; then

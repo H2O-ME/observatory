@@ -12,9 +12,8 @@
 # 80 端口（ACME + HTTP→HTTPS 跳转）统一由 console.conf.template 的 80 块承担，
 # 这里不再重复定义 server_name，避免 nginx 报 conflicting server name。
 server {
-    listen 443 ssl;
-    listen [::]:443 ssl;
-    http2 on;
+    listen 443 ssl http2;
+    listen [::]:443 ssl http2;
     server_name @@AGENT_HOST@@;
 
     ssl_certificate     /etc/letsencrypt/live/@@CERT_NAME@@/fullchain.pem;

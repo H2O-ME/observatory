@@ -7,12 +7,51 @@ import (
 	"encoding/hex"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/H2O-ME/observatory/agent-go/internal/command"
 )
+
+func TestCleanupStagingSkipsWhenHelperAlive(t *testing.T) {
+	dir := t.TempDir()
+	pidPath := filepath.Join(dir, "apply-1.2.3-1.pid")
+	if err := os.WriteFile(pidPath, []byte(strconv.Itoa(os.Getpid())), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	payload := filepath.Join(dir, "payload-1.2.3")
+	if err := os.MkdirAll(payload, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	part := filepath.Join(dir, "pkg.zip.part")
+	archive := filepath.Join(dir, "pkg.zip")
+	logFile := filepath.Join(dir, "apply-1.2.3-1.log")
+	for _, path := range []string{part, archive, logFile} {
+		if err := os.WriteFile(path, []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cleanupStaging(dir)
+	for _, path := range []string{pidPath, payload, part, archive, logFile} {
+		if _, err := os.Stat(path); err != nil {
+			t.Fatalf("存活 helper 期间不应清理 %s: %v", path, err)
+		}
+	}
+	if err := os.Remove(pidPath); err != nil {
+		t.Fatal(err)
+	}
+	cleanupStaging(dir)
+	for _, path := range []string{payload, part, archive} {
+		if _, err := os.Stat(path); !os.IsNotExist(err) {
+			t.Fatalf("无存活 helper 后应清理 %s: err=%v", path, err)
+		}
+	}
+	if _, err := os.Stat(logFile); err != nil {
+		t.Fatalf("最近一份 helper 日志应保留: %v", err)
+	}
+}
 
 func TestValidateSHA256(t *testing.T) {
 	valid := strings.Repeat("a", 64)

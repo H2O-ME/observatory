@@ -521,3 +521,24 @@ def test_control_host_on_poll_go_on_ws(client) -> None:
         assert detail["presence"]["transport"] == "poll"
         assert detail["presence"].get("control_transport") not in ("ws",)
         assert detail["presence"]["capabilities"]["control"] is False
+
+
+def test_old_go_companion_does_not_overwrite_host_control_transport(client) -> None:
+    """go_features=control 但 Go 旧版不支持时，执行者仍是 Python：不能折叠 Go 载体。"""
+
+    host = "OBS-CTL-OLDGO"
+    go = host + "-G"
+    host_token = _enroll(client, host, version="0.3.33")
+    go_token = _enroll(client, go, version="0.3.32", extra={"agent_impl": "go", "host_uid": host})
+    assert _link_probe(client, go_token).status_code == 200  # Go 在线但为旧版（轮询载体）
+    _patch_settings(client, host, {"go_features": "control"})
+
+    with client.websocket_connect("/api/v1/agent/link", headers={"X-Device-Token": host_token}) as host_ws:
+        host_ws.send_json(_hello(host))
+        assert host_ws.receive_json()["t"] == "welcome"
+        detail = client.get(f"/api/v1/devices/{host}", headers=_admin(client)).json()["data"]["device"]
+        assert detail["presence"]["transport"] == "ws"
+        assert detail["presence"]["capabilities"]["control"] is True
+        # Go 0.3.32 不声明 control 能力，实际路由回退 Python 主机（WS）：
+        # control_transport 不能折成 Go 的 poll，否则前端会误判实时控制不可用。
+        assert "control_transport" not in detail["presence"]

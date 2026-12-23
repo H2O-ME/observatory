@@ -18,6 +18,13 @@ var ReconnectDelays = []time.Duration{
 	20 * time.Second, 30 * time.Second, 60 * time.Second, 120 * time.Second,
 }
 
+// WSFastRetryDelays：WS 瞬时断链（非鉴权/终态）先原地短退避重连，
+// 连续失败或连接稳定 >=WSStableS 才重新计数（对齐 Python 0.3.27）。
+var WSFastRetryDelays = []time.Duration{1 * time.Second, 3 * time.Second, 5 * time.Second}
+
+// WSStableS 一次 WS 连接持续这么久视为稳定（重置快速重试计数）。
+const WSStableS = 15 * time.Second
+
 // CarrierPolicy 载体升/降级的纯状态机：只存计数，不读时钟、不做 IO
 // （link.py:180-220 的逐行移植，时间由调用方传入）。
 type CarrierPolicy struct {

@@ -24,10 +24,15 @@ param(
     [switch]$Stage2,
     # 部署准入密钥（可选）：服务端启用 OBS_ENROLL_KEY 时用于裸机/无 Python 安装；
     # 刻意不由服务端渲染进脚本（公开端点内嵌密钥等于公开密钥）。
-    [string]$EnrollCode = ''
+    [string]$EnrollCode = '',
+    # 内部参数：stage1 用 Base64 传递准入密钥，避免特殊字符在命令行引号里被
+    # 截断/转义错（密钥只作为纯 [A-Za-z0-9+/=] 出现在命令行）。
+    [string]$EnrollCodeB64 = ''
 )
 
 $ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
+try { [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12 } catch { }
 $GoVersion   = '@@VERSION@@'
 $GoSha256    = '@@SHA256@@'
 $BaseUrls    = @(@@BASE_URLS@@)
@@ -74,8 +79,12 @@ if (-not $Stage2) {
         try {
             Invoke-WebRequest -UseBasicParsing -TimeoutSec 60 -Uri $scriptUrl -OutFile $stageFile
             if ((Get-Item -LiteralPath $stageFile).Length -gt 1000) {
-                $fetched = $true
-                break
+                $head = ''
+                try { $head = (Get-Content -LiteralPath $stageFile -TotalCount 40 -ErrorAction Stop) -join "`n" } catch { }
+                if ($head -match 'ObservatoryGo') {
+                    $fetched = $true
+                    break
+                }
             }
         } catch { }
     }
@@ -87,7 +96,8 @@ if (-not $Stage2) {
     $effectiveEnroll = $EnrollCode
     if (-not $effectiveEnroll) { $effectiveEnroll = [string]$env:OBS_ENROLL_KEY }
     if ($effectiveEnroll) {
-        $stageCmd += " -EnrollCode '{0}'" -f ($effectiveEnroll.Replace("'", "''"))
+        $encodedEnroll = [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes([string]$effectiveEnroll))
+        $stageCmd += " -EnrollCodeB64 {0}" -f $encodedEnroll
     }
     try {
         $created = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{ CommandLine = $stageCmd } -ErrorAction Stop
@@ -104,6 +114,13 @@ if (-not $Stage2) {
 
 # stage2：给执行者留出把本次命令回执落盘并发出的时间，再停服替换。
 Start-Sleep -Milliseconds 2000
+if (-not $EnrollCode -and $EnrollCodeB64) {
+    try {
+        $EnrollCode = [System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($EnrollCodeB64))
+    } catch {
+        Write-Step "解码 EnrollCodeB64 失败（继续）：$($_.Exception.Message)"
+    }
+}
 Write-Step "后台安装开始（版本 $GoVersion）"
 
 # 1) 下载 Go 包并按嵌入的 sha256 校验（主备线路依次尝试）。
@@ -131,33 +148,7 @@ if ($hash -ne $GoSha256.ToLower()) {
     exit 1
 }
 
-# 2) 停掉旧的 Go 伴生服务/进程。只匹配安装目录下的进程，绝不误杀同名的
-#    Python 受控端（Program Files\Observatory\observatory-agent.exe）。
-$svc = Get-Service -Name $ServiceName -ErrorAction SilentlyContinue
-if ($svc) {
-    if ($svc.Status -ne 'Stopped') {
-        Write-Step '停止已有 ObservatoryAgentGo 服务'
-        try { Stop-Service -Name $ServiceName -Force -ErrorAction Stop } catch { }
-        for ($i = 0; $i -lt 40; $i++) {
-            Start-Sleep -Milliseconds 500
-            $svc.Refresh()
-            if ($svc.Status -eq 'Stopped') { break }
-        }
-    }
-    & sc.exe delete $ServiceName | Out-Null
-}
-$prefix = $InstallDir.TrimEnd('\') + '\'
-Get-Process -ErrorAction SilentlyContinue | Where-Object {
-    $path = $null
-    try { $path = $_.Path } catch { }
-    $path -and $path.StartsWith($prefix, [System.StringComparison]::OrdinalIgnoreCase)
-} | ForEach-Object {
-    try { Stop-Process -Id $_.Id -Force -ErrorAction Stop } catch { }
-    Write-Step "已结束旧进程 pid=$($_.Id)"
-}
-Start-Sleep -Milliseconds 700
-
-# 3) 解压并替换安装目录（只动 ObservatoryGo）。
+# 2) 先在独立 staging 解压并确认 exe（损坏包/杀软拦截不会先删掉旧服务）。
 $staging = Join-Path $env:TEMP ("observatory-go-" + [guid]::NewGuid().ToString('N').Substring(0, 8))
 New-Item -ItemType Directory -Path $staging -Force | Out-Null
 try {
@@ -166,15 +157,62 @@ try {
         $nested = Get-ChildItem -Path $staging -Recurse -Filter $ExeName | Select-Object -First 1
         if ($nested) { $staging = $nested.DirectoryName } else { throw "Go 包内找不到 $ExeName" }
     }
-    if (Test-Path $InstallDir) {
-        Remove-Item -LiteralPath $InstallDir -Recurse -Force -ErrorAction SilentlyContinue
-        if (Test-Path $InstallDir) {
-            throw "旧安装目录删除失败（占用或杀软拦截）：$InstallDir"
+
+    # 3) 停掉旧的 Go 伴生服务/进程。只匹配安装目录下的进程，绝不误杀同名的
+    #    Python 受控端（Program Files\Observatory\observatory-agent.exe）。
+    $hadService = $false
+    $svc = Get-Service -Name $ServiceName -ErrorAction SilentlyContinue
+    if ($svc) {
+        $hadService = $true
+        if ($svc.Status -ne 'Stopped') {
+            Write-Step '停止已有 ObservatoryAgentGo 服务'
+            try { Stop-Service -Name $ServiceName -Force -ErrorAction Stop } catch { }
+            for ($i = 0; $i -lt 40; $i++) {
+                Start-Sleep -Milliseconds 500
+                $svc.Refresh()
+                if ($svc.Status -eq 'Stopped') { break }
+            }
         }
+        & sc.exe delete $ServiceName | Out-Null
     }
-    New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null
-    Copy-Item -Path (Join-Path $staging '*') -Destination $InstallDir -Recurse -Force
-    Write-Step "已安装到 $InstallDir"
+    $prefix = $InstallDir.TrimEnd('\') + '\'
+    Get-Process -ErrorAction SilentlyContinue | Where-Object {
+        $path = $null
+        try { $path = $_.Path } catch { }
+        $path -and $path.StartsWith($prefix, [System.StringComparison]::OrdinalIgnoreCase)
+    } | ForEach-Object {
+        try { Stop-Process -Id $_.Id -Force -ErrorAction Stop } catch { }
+        Write-Step "已结束旧进程 pid=$($_.Id)"
+    }
+    Start-Sleep -Milliseconds 700
+
+    # 4) 备份旧目录 → 替换安装目录；失败恢复旧目录（只动 ObservatoryGo）。
+    $backupDir = $InstallDir + ".bak-" + [guid]::NewGuid().ToString('N').Substring(0, 8)
+    $movedOld = $false
+    try {
+        if (Test-Path $InstallDir) {
+            Move-Item -LiteralPath $InstallDir -Destination $backupDir -Force
+            $movedOld = $true
+        }
+        New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null
+        Copy-Item -Path (Join-Path $staging '*') -Destination $InstallDir -Recurse -Force
+        Write-Step "已安装到 $InstallDir"
+    } catch {
+        if ($movedOld -and (Test-Path $backupDir)) {
+            Remove-Item -LiteralPath $InstallDir -Recurse -Force -ErrorAction SilentlyContinue
+            Move-Item -LiteralPath $backupDir -Destination $InstallDir -Force -ErrorAction SilentlyContinue
+            if ($hadService) {
+                try {
+                    $oldExe = Join-Path $InstallDir $ExeName
+                    if (Test-Path $oldExe) {
+                        & $oldExe --install --exe $oldExe | Out-Null
+                        try { Start-Service -Name $ServiceName -ErrorAction Stop } catch { }
+                    }
+                } catch { }
+            }
+        }
+        throw "替换安装目录失败（旧版本已恢复）：$($_.Exception.Message)"
+    }
 } finally {
     Remove-Item -LiteralPath $staging -Recurse -Force -ErrorAction SilentlyContinue
     Remove-Item -LiteralPath $tmpZip -Force -ErrorAction SilentlyContinue
@@ -205,8 +243,23 @@ if ($enrollKey) { $agentArgs += @('--enroll-code', $enrollKey) }
 Write-Step "注册服务 $ServiceName"
 & $exe @agentArgs
 if ($LASTEXITCODE -ne 0) {
-    Write-Host "[go-agent] 安装失败（exit=$LASTEXITCODE）"
-    exit $LASTEXITCODE
+    $rc = $LASTEXITCODE
+    Write-Host "[go-agent] 安装失败（exit=$rc），尝试恢复旧版本"
+    try {
+        if (Test-Path $backupDir) {
+            Remove-Item -LiteralPath $InstallDir -Recurse -Force -ErrorAction SilentlyContinue
+            Move-Item -LiteralPath $backupDir -Destination $InstallDir -Force -ErrorAction SilentlyContinue
+            $restoredExe = Join-Path $InstallDir $ExeName
+            if ($hadService -and (Test-Path $restoredExe)) {
+                & $restoredExe --install --exe $restoredExe | Out-Null
+                try { Start-Service -Name $ServiceName -ErrorAction Stop } catch { }
+            }
+        }
+    } catch { }
+    exit $rc
+}
+if (Test-Path $backupDir) {
+    Remove-Item -LiteralPath $backupDir -Recurse -Force -ErrorAction SilentlyContinue
 }
 
 # 6) 汇总（设备标识来自 ProgramData\ObservatoryGo\config.json）。

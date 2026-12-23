@@ -52,6 +52,47 @@ func TestBindStandardLogCapturesLogPrintf(t *testing.T) {
 	}
 }
 
+func TestSecretScrubberRedactsSensitiveValues(t *testing.T) {
+	dir := t.TempDir()
+	l, err := New(dir, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(l.Close)
+	secret := "abcde" + "12345"
+	l.Infof("request failed token=%s", secret)
+	l.Warnf(`{"enroll_code": "ZZ998877"} normal=keep`)
+	raw, err := os.ReadFile(filepath.Join(dir, "agent.log"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := string(raw)
+	if strings.Contains(s, secret) || strings.Contains(s, "ZZ998877") {
+		t.Fatalf("敏感值未脱敏: %q", s)
+	}
+	if !strings.Contains(s, "token=ab***45") || !strings.Contains(s, "normal=keep") {
+		t.Fatalf("脱敏格式或普通字段不符: %q", s)
+	}
+}
+
+func TestLogLevelFromEnvAndSetLevel(t *testing.T) {
+	t.Setenv("OBS_LOG_LEVEL", "debug")
+	dir := t.TempDir()
+	l, err := New(dir, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(l.Close)
+	l.Debugf("debug line")
+	l.SetLevel(Error)
+	l.Infof("info should be filtered")
+	raw, _ := os.ReadFile(filepath.Join(dir, "agent.log"))
+	s := string(raw)
+	if !strings.Contains(s, "debug line") || strings.Contains(s, "info should be filtered") {
+		t.Fatalf("级别过滤不符: %q", s)
+	}
+}
+
 func TestRotationConfig(t *testing.T) {
 	dir := t.TempDir()
 	l, err := New(dir, true)

@@ -187,7 +187,7 @@ func (l *Link) runWS(ctx context.Context) error {
 	defer ticker.Stop()
 	var firstErr error
 wsLoop:
-	for !l.isClosing() {
+	for !l.isClosing() && ctx.Err() == nil {
 		select {
 		case <-ctx.Done():
 			firstErr = Unavailable("请求被取消: %v", ctx.Err())
@@ -234,15 +234,30 @@ func (l *Link) handleWSMessage(raw []byte) {
 
 // flushWS 把 outbox 里未发送的信封写进 WS（link.py:1061-1080）。
 // 不在写成功后删除：只有服务端 ack_id 能推进 outbox（规格 §5.6 至少一次）。
+// 单轮最多 BatchMaxItems 条（Python unsent_envelopes(limit=BATCH_MAX_ITEMS) 同额），
+// 超限/无法序列化条目就地丢弃（与 HTTP 载体同规则），余量由 ticker 下轮继续。
 func (l *Link) flushWS(ws *websocket.Conn, sent map[string]bool) error {
 	snap := l.store.Snapshot()
+	written := 0
+	var oversize []string
 	for _, env := range snap.Outbox {
-		if len(sent) > 0 && sent[env.ID] {
+		if written >= BatchMaxItems {
+			break
+		}
+		if sent[env.ID] {
 			continue
 		}
 		blob, err := env.MarshalJSON()
 		if err != nil {
-			continue // 序列化失败条目由 HTTP 载体的超限清扫兜底
+			oversize = append(oversize, env.ID)
+			log.Printf("上行条目 %s 序列化失败已丢弃: %v", env.ID, err)
+			continue
+		}
+		if len(blob) > envelope.MaxEnvelopeBytes {
+			oversize = append(oversize, env.ID)
+			log.Printf("上行条目 %s 超 %dB 上限（%dB），已丢弃（type=%s）",
+				env.ID, envelope.MaxEnvelopeBytes, len(blob), env.Type)
+			continue
 		}
 		// 半开连接/对端不读时 WriteMessage 可能无限阻塞：必须设写截止，
 		// 超时后返回错误让载具循环关闭连接并降级 HTTP/重连。
@@ -250,9 +265,18 @@ func (l *Link) flushWS(ws *websocket.Conn, sent map[string]bool) error {
 		werr := ws.WriteMessage(websocket.TextMessage, blob)
 		_ = ws.SetWriteDeadline(time.Time{})
 		if werr != nil {
+			if len(oversize) > 0 {
+				_ = l.store.Discard(oversize...)
+			}
 			return mapWSClose(werr)
 		}
 		sent[env.ID] = true
+		written++
+	}
+	if len(oversize) > 0 {
+		if err := l.store.Discard(oversize...); err != nil {
+			log.Printf("丢弃超限条目失败: %v", err)
+		}
 	}
 	return nil
 }

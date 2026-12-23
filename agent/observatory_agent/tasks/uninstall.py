@@ -581,7 +581,10 @@ def run_purge_helper(
         ("stop service", lambda: _clean_service_step(service)),
         ("remove footprint", _remove_footprint),
         ("remove install dir", lambda: _remove_tree(install, sleep=sleep)),
-        ("remove data dir", lambda: _remove_tree(data, sleep=sleep)),
+        (
+            "remove data dir",
+            lambda: _remove_tree(data, sleep=sleep) or _data_leftovers_are_self_locked(data),
+        ),
     ]
     status = RC_OK
     if not service.wait_for_process_exit(wait_pid, timeout_s=WAIT_PID_TIMEOUT_S):
@@ -727,6 +730,34 @@ def _remove_tree(root: Path, *, sleep: Callable[[float], None]) -> bool:
     log.warning("could not remove %s after %s attempts (rest scheduled for reboot)", root, REMOVE_ATTEMPTS)
     _schedule_self_delete(root)
     return False
+
+
+def _data_leftovers_are_self_locked(data: Path) -> bool:
+    """数据目录删不掉时：若残留只有 helper 自身 staging/日志（已登记重启删除），按成功处理。"""
+
+    exe_dir = Path(sys.executable).resolve().parent
+    try:
+        data_resolved = data.resolve()
+        logs_dir = data_resolved / "logs"
+        staging_dir = data_resolved / "staging"
+        allowed_dirs = {exe_dir, logs_dir, staging_dir}
+        leftovers = list(data_resolved.rglob("*"))
+    except OSError:
+        return False
+    if not leftovers:
+        # 只剩空的数据目录本身：也算干净（目录删除失败多为句柄瞬态，已登记重启删除）。
+        return True
+    for path in leftovers:
+        try:
+            rp = path.resolve()
+        except OSError:
+            return False
+        if rp in allowed_dirs or exe_dir in rp.parents or rp in exe_dir.parents:
+            continue
+        if rp.parent == logs_dir and rp.name.startswith("uninstall"):
+            continue
+        return False
+    return True
 
 
 def _schedule_self_delete(root: Path) -> None:

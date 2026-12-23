@@ -422,6 +422,7 @@ class ServiceRuntime:
                 asyncio.create_task(self._session_loop(), name="agent-sessions"),
                 asyncio.create_task(self._sysinfo_loop(), name="agent-sysinfo"),
                 asyncio.create_task(self._maintenance_loop(), name="agent-maintenance"),
+                asyncio.create_task(self._link_terminated_watch(), name="agent-link-terminated"),
             ]
             try:
                 await self._stop_event.wait()
@@ -619,6 +620,17 @@ class ServiceRuntime:
         except Exception as exc:  # noqa: BLE001 - 非 Windows/无权限时降级为空列表
             log.warning("会话枚举失败：%s", exc)
             return []
+
+    async def _link_terminated_watch(self) -> None:
+        """链路收到 410/4410 终态（设备已被卸载）后停止服务进程，避免僵尸服务。"""
+
+        while not self._stop_flag.is_set():
+            link = self._link
+            if link is not None and getattr(link, "terminated", False):
+                log.warning("链路已进入终态（设备已卸载），停止服务进程")
+                self._request_shutdown("link_terminated")
+                return
+            await self._sleep_or_stop(5.0)
 
     async def _session_loop(self) -> None:
         while not self._stop_flag.is_set():
