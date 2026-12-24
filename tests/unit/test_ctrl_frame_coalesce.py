@@ -344,3 +344,74 @@ def test_control_health_reports_send_avg_and_consumes_drops() -> None:
     link._record_ctrl_send("s1", 120.0)
     link._reset_control_senders()
     assert link.control_health("s1") == (None, 0)
+
+
+def test_write_buffer_watermark_gate_holds_new_frames_until_drained(monkeypatch) -> None:
+    """0.3.45：socket 写缓冲高于高水位时先等排空——小增量帧不再在本地缓冲白攒 2~3s。"""
+
+    class _FakeTransport:
+        def __init__(self, size: int) -> None:
+            self.size = size
+
+        def get_write_buffer_size(self) -> int:
+            return self.size
+
+    class _BufferedWS:
+        def __init__(self) -> None:
+            self.transport = _FakeTransport(60 * 1024)
+            self.sent: list[bytes] = []
+
+        async def send(self, blob: bytes) -> None:
+            self.sent.append(blob)
+
+    async def scenario() -> None:
+        monkeypatch.setattr(link_mod, "CTRL_WRITE_DRAIN_TIMEOUT_S", 0.5)
+        link = _make_link()
+        ws = _BufferedWS()
+        link._ws = ws
+        link._carrier = "ws"
+
+        async def drain_later() -> None:
+            await asyncio.sleep(0.08)
+            ws.transport.size = 4 * 1024
+
+        asyncio.create_task(drain_later())
+        assert await link.send_control_frame("s1", b"frame-after-drain", ts_ms=1)
+        task = link._ctrl_tasks["s1"]
+        await asyncio.wait_for(task, 2.0)
+        assert len(ws.sent) == 1 and b"frame-after-drain" in ws.sent[0]
+        # 排空等待耗时计入了 ABR 信号，但已排空不额外算丢帧。
+        _avg_ms, drops = link.control_health("s1")
+        assert drops == 0
+
+    asyncio.run(scenario())
+
+
+def test_write_buffer_watermark_timeout_triggers_abr_drop(monkeypatch) -> None:
+    """0.3.45：缓冲 1.5s 都排不空时把等待耗时并入均值并按一次丢帧触发 ABR 降档。"""
+
+    class _StuckTransport:
+        def get_write_buffer_size(self) -> int:
+            return 80 * 1024
+
+    class _StuckWS:
+        transport = _StuckTransport()
+
+        async def send(self, blob: bytes) -> None:
+            pass
+
+    async def scenario() -> None:
+        monkeypatch.setattr(link_mod, "CTRL_WRITE_DRAIN_TIMEOUT_S", 0.08)
+        link = _make_link()
+        link._ws = _StuckWS()
+        link._carrier = "ws"
+        link._record_ctrl_send("s1", 10.0)  # 原有样本很少 → 看背压合并效果
+        assert await link.send_control_frame("s1", b"f", ts_ms=1)
+        task = link._ctrl_tasks.get("s1")
+        if task is not None:
+            await asyncio.wait_for(task, 1.0)
+        avg_ms, drops = link.control_health("s1")
+        assert drops >= 1, f"排空超时应触发丢帧信号: drops={drops}"
+        assert avg_ms is not None and avg_ms > 25.0, f"排空耗时未并入均值（原样本10ms被拉高到>25ms）: {avg_ms}"
+
+    asyncio.run(scenario())

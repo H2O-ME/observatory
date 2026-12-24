@@ -554,3 +554,44 @@ def test_worker_quality_action_applies_next_frame_and_checks_session() -> None:
 
     worker._handle_control({"action": "quality", "session": "tok-live", "quality": 5})  # noqa: SLF001
     assert worker._control_quality_level == 20  # noqa: SLF001
+
+
+def test_input_event_wakes_control_loop_immediately(monkeypatch) -> None:
+    """0.3.45：输入注入后唤醒控制循环立即采屏（不用傻等剩余 250ms 帧间隔）。"""
+
+    import time as time_module  # noqa: PLC0415
+    from observatory_agent.tasks import input as input_module  # noqa: PLC0415
+
+    worker = _worker()
+    worker._control_session = "tok-wake"  # noqa: SLF001
+    worker._control_deadline = time_module.monotonic() + 60  # noqa: SLF001
+    worker._control_quality_level = 40  # noqa: SLF001
+    monkeypatch.setattr(input_module, "handle_event", lambda event, state=None: True)
+
+    # 注入前从未唤醒。
+    assert not worker._control_wake.is_set()  # noqa: SLF001
+    worker._handle_control(  # noqa: SLF001
+        {"action": "input", "session": "tok-wake", "ev": {"kind": "key", "code": 13, "down": True}}
+    )
+    assert worker._control_wake.is_set()  # noqa: SLF001
+
+    # 120ms 内的第二次输入被节流（防 30Hz 鼠标把抓屏频率推高）。
+    worker._control_wake.clear()  # noqa: SLF001
+    worker._handle_control(  # noqa: SLF001
+        {"action": "input", "session": "tok-wake", "ev": {"kind": "mouse", "action": "move", "x": 1, "y": 1}}
+    )
+    assert not worker._control_wake.is_set()  # noqa: SLF001
+
+
+def test_server_control_stream_queue_drops_oldest_keeps_latest() -> None:
+    """0.3.45：服务端 ControlStream 容量为 2，viewer 收慢时只保留最新两帧。"""
+
+    from observatory.link.session import CONTROL_QUEUE_MAX, ControlStream  # noqa: PLC0415
+
+    assert CONTROL_QUEUE_MAX == 2
+    stream = ControlStream("tok-q")
+    assert stream.push(b"f0")
+    assert stream.push(b"f1")
+    assert stream.push(b"f2")  # 挤掉 f0
+    assert stream.queue.get_nowait() == b"f1"
+    assert stream.queue.get_nowait() == b"f2"

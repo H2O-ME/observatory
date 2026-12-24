@@ -2073,6 +2073,9 @@ class WorkerRuntime:
         self._input_state = InputState()
         #: 0.3.44：当前控制会话的目标 JPEG 质量（ABR 动态覆盖；0=尚无会话）。
         self._control_quality_level = 0
+        #: 0.3.45：输入事件唤醒控制循环立即采屏（Event.set，限频最小间隔防 30Hz 鼠标把 CPU 打满）。
+        self._control_wake = threading.Event()
+        self._control_wake_last = 0.0
         self._control_thread: threading.Thread | None = None
         self._capture_thread: threading.Thread | None = None
         self._heartbeat_thread: threading.Thread | None = None
@@ -2464,6 +2467,12 @@ class WorkerRuntime:
                     log.debug("未识别的输入事件：%s", event.get("kind"))
             except ImportError as exc:  # pragma: no cover - 打包缺模块
                 log.error("输入注入不可用：%s", exc)
+            # 0.3.45：点击/按键后立即触发一次采屏反馈，不傻等剩余帧间隔（最低
+            # 间隔 120ms 防 30Hz 鼠标移动把抓屏频率推高导致 ABR 误判拥堵）。
+            now_s = time.monotonic()
+            if now_s - self._control_wake_last >= 0.12:
+                self._control_wake_last = now_s
+                self._control_wake.set()
             return
         else:
             # stop 只结束**匹配的**那个会话：别人的 stop（或缺少 session 的畸形
@@ -2501,6 +2510,8 @@ class WorkerRuntime:
         control_fps = max(1, min(15, fps or int(settings.get("control_fps", 8) or 8)))
         control_quality = max(20, min(95, quality or int(settings.get("control_quality", 40) or 40)))
         self._control_quality_level = control_quality
+        self._control_wake.clear()
+        self._control_wake_last = 0.0
         self._control_stop.clear()
         engine = self._engine
         reset_diff = getattr(engine, "reset_control_diff", None)
@@ -2598,8 +2609,15 @@ class WorkerRuntime:
                 continue
             if frame is not None:
                 self._send_control_frame(frame)
-            elapsed = time.monotonic() - started
-            self._control_stop.wait(max(0.01, interval - elapsed))
+            # 0.3.45：可被输入事件提前唤醒（点击后 ~20ms 内抓屏），同时保持 stop 响应 <50ms。
+            remaining = max(0.01, interval - (time.monotonic() - started))
+            deadline_s = time.monotonic() + remaining
+            while remaining > 0 and not self._control_stop.is_set():
+                if self._control_wake.is_set():
+                    self._control_wake.clear()
+                    break
+                self._control_wake.wait(min(0.05, remaining))
+                remaining = deadline_s - time.monotonic()
 
 
 # --------------------------------------------------------------- 工厂/入口 ---

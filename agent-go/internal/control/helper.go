@@ -73,6 +73,8 @@ func RunHelper(opts HelperOptions, stdin io.Reader, stdout io.Writer, stderr io.
 	var quality atomic.Int32
 	quality.Store(int32(opts.Quality))
 	stopCh := make(chan struct{})
+	// 0.3.45：输入事件唤醒采集循环立即采屏（容量 1 非阻塞投递，自然限频）。
+	inputWake := make(chan struct{}, 1)
 	var stopOnce sync.Once
 	stop := func() {
 		stopOnce.Do(func() { close(stopCh) })
@@ -120,6 +122,11 @@ func RunHelper(opts HelperOptions, stdin io.Reader, stdout io.Writer, stderr io.
 			if !state.HandleEvent(ev) {
 				fmt.Fprintf(stderr, "input event not handled: kind=%v action=%v\n", ev["kind"], ev["action"])
 			}
+			// 非阻塞唤醒采集循环（缓冲 1，满时说明已有待处理唤醒，直接跳过）。
+			select {
+			case inputWake <- struct{}{}:
+			default:
+			}
 		}
 		if err := scanner.Err(); err != nil {
 			fmt.Fprintf(stderr, "stdin read error: %v\n", err)
@@ -149,7 +156,7 @@ func RunHelper(opts HelperOptions, stdin io.Reader, stdout io.Writer, stderr io.
 
 	var err error
 	if opts.Video {
-		err = captureLoop(opts, stopCh, stdout, stderr, &forceFull, &quality)
+		err = captureLoop(opts, stopCh, inputWake, stdout, stderr, &forceFull, &quality)
 	} else {
 		<-stopCh
 	}
@@ -320,7 +327,7 @@ func tileDiffers(previous, current *image.RGBA, left, top, right, bottom int) bo
 
 // captureLoop 按固定帧率采屏并写出到 stdout；stopCh 关闭即返回。
 // quality 是 ABR 的动态画质（每帧重读，0.3.44）。
-func captureLoop(opts HelperOptions, stopCh <-chan struct{}, stdout io.Writer, stderr io.Writer, forceFull *atomic.Bool, quality *atomic.Int32) error {
+func captureLoop(opts HelperOptions, stopCh <-chan struct{}, inputWake <-chan struct{}, stdout io.Writer, stderr io.Writer, forceFull *atomic.Bool, quality *atomic.Int32) error {
 	interval := time.Second / time.Duration(opts.FPS)
 	var capturer *capture.ScreenCapturer
 	var delta deltaEncoder
@@ -376,7 +383,7 @@ func captureLoop(opts HelperOptions, stopCh <-chan struct{}, stdout io.Writer, s
 			}
 			if frameData == nil {
 				// 静止画面不占上行带宽；不推进序号。
-				if !sleepOrStop(stopCh, frameWait(interval, started)) {
+				if !sleepOrStopOrWake(stopCh, inputWake, frameWait(interval, started)) {
 					return nil
 				}
 				continue
@@ -405,7 +412,7 @@ func captureLoop(opts HelperOptions, stopCh <-chan struct{}, stdout io.Writer, s
 		}
 		// 写出可能很慢（服务端不读时管道阻塞）：期间收到停止要立刻退出，
 		// 不能再睡满一个帧间隔。
-		if !sleepOrStop(stopCh, frameWait(interval, started)) {
+		if !sleepOrStopOrWake(stopCh, inputWake, frameWait(interval, started)) {
 			return nil
 		}
 	}
@@ -432,6 +439,23 @@ func writeFull(w io.Writer, data []byte) error {
 		data = data[n:]
 	}
 	return nil
+}
+
+// sleepOrStopOrWake 睡剩余帧间隔，但收到输入唤醒立即返回（0.3.45：点击即时反馈）。
+func sleepOrStopOrWake(stopCh <-chan struct{}, wake <-chan struct{}, d time.Duration) bool {
+	if wake == nil {
+		return sleepOrStop(stopCh, d)
+	}
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-stopCh:
+		return false
+	case <-wake:
+		return true
+	case <-timer.C:
+		return true
+	}
 }
 
 func sleepOrStop(stopCh <-chan struct{}, d time.Duration) bool {

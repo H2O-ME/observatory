@@ -117,6 +117,11 @@ WS_STABLE_S: Final[float] = 15.0
 CTRL_SEND_TIMEOUT_S: Final[float] = 8.0
 #: ABR 发送耗时窗口：最近 8 次实际 ``ws.send`` 的毫秒均值（0.3.44）。
 CTRL_SEND_SAMPLE_WINDOW: Final[int] = 8
+#: 0.3.45：控制帧写缓冲水位闸（字节）。超过 24KB 先排空到 16KB 以下再写新帧，
+#: 避免默认 64KB 高水位把 8~14 个小增量帧（2~3s 画面）藏在本地发送缓冲里。
+CTRL_WRITE_HIGH_WATER_BYTES: Final[int] = 24 * 1024
+CTRL_WRITE_LOW_WATER_BYTES: Final[int] = 16 * 1024
+CTRL_WRITE_DRAIN_TIMEOUT_S: Final[float] = 1.5
 #: HTTP 载体稳定后向上探测 WS 的间隔：120s 起 ×2，封顶 1800s。
 PROBE_BASE_S: Final[float] = 120.0
 PROBE_MAX_S: Final[float] = 1800.0
@@ -427,6 +432,8 @@ class Link:
         #: 队头，20s pong 超时后整条 WS 被判死。
         self._ctrl_inflight: dict[str, asyncio.Task[Any]] = {}
         self._ctrl_dropped = 0
+        #: 0.3.45：每会话写缓冲排空等待耗时（ms）与是否排空超时，读后清零。
+        self._ctrl_bp_ms: dict[str, tuple[float, bool]] = {}
         #: 0.3.44：ABR（自适应画质）信号——每会话最近若干次控制帧**实际发送**
         #: 毫秒数（8s 超时按上限计），以及自上次 ``control_health`` 查询以来的
         #: 新增丢帧数。服务进程用它判断上行带宽是否吃紧，动态升降 JPEG 质量。
@@ -709,6 +716,19 @@ class Link:
                 if ws is None or self._carrier != "ws":
                     self._ctrl_dropped += 1
                     return
+                # 0.3.45：**写缓冲水位闸**。websockets 的 FlowControlMixin 默认
+                # 高水位 64KB，增量小帧（4~10KB）要连塞 7~14 帧（2~3s 画面）才
+                # 触发暂停——单槽合并与 ABR 全被架空。写新帧前先检查 transport
+                # 未发出去的字节数：超过 24KB 先等它排到 16KB 以下（最多 1.5s），
+                # 期间新帧只在 _ctrl_pending 合并，绝不继续往缓冲塞旧画面。
+                bp_ms, bp_blocked = await self._wait_ctrl_write_buffer(ws)
+                if bp_ms > 0 or bp_blocked:
+                    self._ctrl_bp_ms[session] = (bp_ms, bp_blocked)
+                # 等待排空期间若已切载体或连接被换，放弃这一帧。
+                if self._ws is not ws or self._carrier != "ws":
+                    self._ctrl_dropped += 1
+                    self._ctrl_drops_since[session] = self._ctrl_drops_since.get(session, 0) + 1
+                    return
                 try:
                     blob = encode_binary(
                         {"t": "ctrl", "session": str(session), "ts_ms": pending.ts_ms},
@@ -765,17 +785,58 @@ class Link:
             self._ctrl_send_ms[session] = samples
         samples.append(max(0.0, elapsed_ms))
 
-    def control_health(self, session: str) -> tuple[float | None, int]:
-        """该会话的 ABR 信号：``(最近发送耗时的均值毫秒, 自上次查询以来的新增丢帧)``。
+    async def _wait_ctrl_write_buffer(self, ws: Any) -> tuple[float, bool]:
+        """写新控制帧前排空本地 socket 写缓冲（0.3.45 抗 bufferbloat）。
 
-        没有任何已完成发送时均值返回 ``None``；丢帧计数读后清零（调用方是
-        服务进程的控制帧处理路径，单消费者）。载体断开/租约结束时窗口清空，
-        重连后从新样本重新评估，不把旧连接的拥塞背到新连接上。
+        返回 ``(等待毫秒数, 是否超时仍未排空)``；缓冲本就低于高水位时返回 ``(0, False)``。
+        """
+
+        transport = getattr(ws, "transport", None)
+        get_size = getattr(transport, "get_write_buffer_size", None)
+        if not callable(get_size):
+            return 0.0, False
+        try:
+            size = int(get_size())
+        except Exception:  # noqa: BLE001 - 假 ws / 关闭中的 transport
+            return 0.0, False
+        if size <= CTRL_WRITE_HIGH_WATER_BYTES:
+            return 0.0, False
+        started = time.monotonic()
+        deadline = started + CTRL_WRITE_DRAIN_TIMEOUT_S
+        while not self._closing and time.monotonic() < deadline:
+            try:
+                size = int(get_size())
+            except Exception:  # noqa: BLE001
+                break
+            if size <= CTRL_WRITE_LOW_WATER_BYTES:
+                break
+            await asyncio.sleep(0.02)
+        elapsed_ms = (time.monotonic() - started) * 1000.0
+        try:
+            still_high = int(get_size()) > CTRL_WRITE_HIGH_WATER_BYTES
+        except Exception:  # noqa: BLE001
+            still_high = False
+        return elapsed_ms, still_high
+
+    def control_health(self, session: str) -> tuple[float | None, int]:
+        """该会话的 ABR 信号：``(最近发送/背压耗时的均值毫秒, 自上次查询以来的新增丢帧)``。
+
+        没有任何样本时均值返回 ``None``；背压与丢帧读后清零。载体断开/租约
+        结束时清空，重连后从新样本重新评估。
         """
 
         samples = self._ctrl_send_ms.get(session)
-        avg_ms: float | None = sum(samples) / len(samples) if samples else None
+        combined = list(samples) if samples else []
+        bp = self._ctrl_bp_ms.pop(session, None)
         drops = self._ctrl_drops_since.pop(session, 0)
+        # 0.3.45：写缓冲排空等待是真实上行压力——把排空耗时计入均值；
+        # 若等到 1.5s 都没排完，按一次丢帧让 ABR 立即降档。
+        if bp is not None:
+            bp_ms, bp_blocked = bp
+            combined.append(bp_ms)
+            if bp_blocked:
+                drops += 1
+        avg_ms: float | None = sum(combined) / len(combined) if combined else None
         return avg_ms, drops
 
     def drop_control_frames(self, session: str) -> None:
@@ -784,6 +845,7 @@ class Link:
         self._ctrl_pending.pop(session, None)
         self._ctrl_send_ms.pop(session, None)
         self._ctrl_drops_since.pop(session, None)
+        self._ctrl_bp_ms.pop(session, None)
 
     def _reset_control_senders(self) -> None:
         """载体切换/断开时清掉在途控制帧与写任务（0.3.16）。"""
@@ -795,6 +857,7 @@ class Link:
         self._ctrl_tasks.clear()
         self._ctrl_send_ms.clear()
         self._ctrl_drops_since.clear()
+        self._ctrl_bp_ms.clear()
 
     def enqueue_frame(
         self,

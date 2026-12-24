@@ -32,7 +32,10 @@ from .outbox import Outbox
 log = logging.getLogger(__name__)
 
 #: Bound queue between the agent's control frames and the browser viewer.
-CONTROL_QUEUE_MAX = 4
+# 0.3.45：控制流队列从 4 降到 2——旧容量允许在 viewer 收帧稍慢时积 4 帧
+# （4fps 下接近 1s 陈旧画面），配合前端串行解码链会把点击反馈拖成 1.5~2s。
+# 现在容量 2（1 在途 + 1 待发），push 满时丢最旧的，永远只留最新画面。
+CONTROL_QUEUE_MAX = 2
 
 CloseHook = Callable[[int, str], Awaitable[None]]
 #: ``envelope -> written?`` — the WS carrier's immediate writer. Transient

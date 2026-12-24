@@ -425,7 +425,12 @@ export function LiveView({ device }: Props) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   // 0.3.43：分块增量渲染状态——异步解码串行链、当前基底序号、关键帧请求限频。
   const renderGenRef = useRef(0);
-  const renderChainRef = useRef<Promise<void>>(Promise.resolve());
+  // 0.3.45：改为「最新优先邮箱 + 单消费者」。旧实现把每帧都串进 Promise 链
+  // 逐帧解码，链路一旦抖一下浏览器就要把积压的 5~10 帧按时间顺序慢慢放完
+  // （表现为点击后固定晚 1.5~2s 才看到反馈）。现在信箱里永远只留尚未画的
+  // 帧，消费者取帧时把连续 delta 合并成一帧一次性画，直接跳到最新画面。
+  const frameMailboxRef = useRef<Array<{ blob: Blob; socket: WebSocket; generation: number }>>([]);
+  const renderRunningRef = useRef(false);
   const lastSeqRef = useRef(0);
   const lastKeyframeReqRef = useRef(0);
   const lastMoveRef = useRef(0);
@@ -629,7 +634,7 @@ export function LiveView({ device }: Props) {
         void api.revokeControl(uid, active.token).catch(() => undefined);
       }
       renderGenRef.current += 1;
-      renderChainRef.current = Promise.resolve();
+      frameMailboxRef.current = [];
       lastSeqRef.current = 0;
       // keepMounted 下切换设备时组件不重挂载：清掉上一台的画面尺寸与 RTT，
       // 否则下一台的第一帧绘制之前，指针坐标仍按旧设备宽高比换算
@@ -723,7 +728,7 @@ export function LiveView({ device }: Props) {
    * - OBSF FULL：整帧重绘并作为新基底（可附带合并后的补丁格子）；
    * - OBSF delta：仅当序号接得上上一帧时逐格叠加，否则请求整帧关键帧；
    * - 裸 JPEG：兼容旧受控端的整帧路径。
-   * 所有帧经 renderChainRef 串行解码，避免异步乱序把旧帧盖到新帧上。
+   * 由 drainFrameMailbox 单消费者调用（同时最多一帧在画），避免异步乱序把旧帧盖到新帧上。
    */
   const applyFrameBlob = async (blob: Blob, socket: WebSocket, generation: number): Promise<void> => {
     const canvas = canvasRef.current;
@@ -842,6 +847,143 @@ export function LiveView({ device }: Props) {
     }
   };
 
+  /**
+   * 0.3.45：最新优先渲染——把信箱里尚未画的连续增量合并成一帧一次性绘制。
+   * 旧实现逐帧串行 await 解码，链路抖动后浏览器会按时间顺序慢慢放完积压的
+   * 5~10 帧（点击反馈固定晚 1.5~2s）。合并补丁后**不丢序号、不断增量链**：
+   * 每组补丁仍按先后顺序叠加，只是被后面补丁完整覆盖的旧补丁无需解码。
+   */
+  const drainFrameMailbox = async (): Promise<void> => {
+    if (renderRunningRef.current) return;
+    renderRunningRef.current = true;
+    try {
+      for (;;) {
+        const box = frameMailboxRef.current;
+        const first = box.shift();
+        if (!first) return;
+        const batchInput = [first, ...box.splice(0, box.length)];
+        type Parsed = { bytes: Uint8Array; container: ControlContainer | null; raw: Blob; socket: WebSocket; generation: number };
+        const parsed: Parsed[] = [];
+        for (const item of batchInput) {
+          try {
+            const bytes = await readBlobBytes(item.blob);
+            parsed.push({
+              bytes,
+              container: hasObsfMagic(bytes) ? parseControlContainer(bytes) : null,
+              raw: item.blob,
+              socket: item.socket,
+              generation: item.generation,
+            });
+          } catch {
+            /* 单帧读取失败跳过 */
+          }
+        }
+        if (!parsed.length) continue;
+        const head = parsed[0];
+        if (renderGenRef.current !== head.generation || socketRef.current !== head.socket) continue;
+
+        // 从尾部往前找最近的「重置基底帧」（FULL 容器或裸 JPEG）：它之前的帧全都不用画。
+        let anchorIdx = -1;
+        for (let i = parsed.length - 1; i >= 0; i--) {
+          const c = parsed[i].container;
+          if (!c || c.hasFull) {
+            anchorIdx = i;
+            break;
+          }
+        }
+
+        if (anchorIdx >= 0) {
+          // 先画这个 FULL/裸 JPEG 锚点，再把它后面紧接的 delta 合并画上。
+          const a = parsed[anchorIdx];
+          await applyFrameBlob(a.raw, a.socket, a.generation);
+          const rest = parsed.slice(anchorIdx + 1).filter((p) => p.container && !p.container.hasFull);
+          if (rest.length > 0) {
+            await drawDeltaBatch(rest as Array<Parsed & { container: ControlContainer }>, head.socket, head.generation);
+          }
+        } else {
+          const deltas = parsed.filter((p) => p.container && !p.container.hasFull);
+          if (deltas.length > 0) {
+            await drawDeltaBatch(deltas as Array<Parsed & { container: ControlContainer }>, head.socket, head.generation);
+          }
+        }
+      }
+    } finally {
+      renderRunningRef.current = false;
+      if (frameMailboxRef.current.length > 0) void drainFrameMailbox();
+    }
+  };
+
+  const drawDeltaBatch = async (
+    batch: Array<{
+      bytes: Uint8Array;
+      container: ControlContainer;
+      socket: WebSocket;
+      generation: number;
+    }>,
+    socket: WebSocket,
+    generation: number,
+  ): Promise<void> => {
+    const canvas = canvasRef.current;
+    const ctx = canvas?.getContext('2d');
+    if (!canvas || !ctx) return;
+    const stale = () =>
+      renderGenRef.current !== generation || socketRef.current !== socket || !mountedRef.current;
+    const first = batch[0].container;
+    if (
+      canvas.width !== first.width ||
+      canvas.height !== first.height ||
+      lastSeqRef.current !== first.base
+    ) {
+      requestKeyframe(socket);
+      return;
+    }
+    // 验证批次内部链条连续（不合规的截断到最后一个连续帧）：
+    let upto = 1;
+    while (upto < batch.length && batch[upto].container.base === batch[upto - 1].container.seq) {
+      upto++;
+    }
+    const run = batch.slice(0, upto);
+    const finalSeq = run[run.length - 1].container.seq;
+
+    type Entry = { bytes: Uint8Array; bodyStart: number; t: ControlContainerTile };
+    const entries: Entry[] = [];
+    for (const item of run) {
+      for (const t of item.container.tiles) {
+        entries.push({ bytes: item.bytes, bodyStart: item.container.bodyStart, t });
+      }
+    }
+    // 被后续补丁完整覆盖（或同矩形重复）的旧补丁无需解码绘制——这是合并省时的核心。
+    const todo: Entry[] = [];
+    for (let i = 0; i < entries.length; i++) {
+      const a = entries[i].t;
+      const coveredByLater = entries.slice(i + 1).some(
+        (b) =>
+          b.t.x <= a.x &&
+          b.t.y <= a.y &&
+          b.t.x + b.t.w >= a.x + a.w &&
+          b.t.y + b.t.h >= a.y + a.h,
+      );
+      if (!coveredByLater) todo.push(entries[i]);
+    }
+    try {
+      for (const { bytes, bodyStart, t } of todo) {
+        const start = bodyStart + t.offset;
+        const tileBlob = new Blob([bytes.slice(start, start + t.length)], { type: "image/jpeg" });
+        const image = await decodeFrameImage(tileBlob);
+        try {
+          if (stale()) return;
+          ctx.drawImage(image as CanvasImageSource, t.x, t.y, t.w, t.h);
+        } finally {
+          closeDecodedImage(image);
+        }
+      }
+      lastSeqRef.current = finalSeq;
+      frameCountRef.current += 1;
+    } catch {
+      requestKeyframe(socket);
+    }
+  };
+
   const start = async () => {
     const video = mode === "video";
     const blocked = video ? issue : padIssue;
@@ -905,7 +1047,7 @@ export function LiveView({ device }: Props) {
         socket.binaryType = "blob";
         socketRef.current = socket;
         const renderGeneration = ++renderGenRef.current;
-        renderChainRef.current = Promise.resolve();
+        frameMailboxRef.current = [];
         lastSeqRef.current = 0;
         lastKeyframeReqRef.current = 0;
         // 握手看的是服务端 ready 帧；9 秒没等到就视为该域名不可用。
@@ -934,9 +1076,11 @@ export function LiveView({ device }: Props) {
             return;
           }
           const blob = event.data as Blob;
-          renderChainRef.current = renderChainRef.current
-            .then(() => applyFrameBlob(blob, socket, renderGeneration))
-            .catch(() => undefined);
+          const box = frameMailboxRef.current;
+          box.push({ blob, socket, generation: renderGeneration });
+          // 信箱最多留 32 帧（异常积压兜底），超出只保留末尾。
+          if (box.length > 32) box.splice(0, box.length - 32);
+          void drainFrameMailbox();
         };
 
         socket.onclose = (event) => {
