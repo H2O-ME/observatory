@@ -553,7 +553,7 @@ def test_worker_quality_action_applies_next_frame_and_checks_session() -> None:
     assert worker._control_quality_level == 28  # noqa: SLF001
 
     worker._handle_control({"action": "quality", "session": "tok-live", "quality": 5})  # noqa: SLF001
-    assert worker._control_quality_level == 20  # noqa: SLF001
+    assert worker._control_quality_level == 16  # noqa: SLF001
 
 
 def test_input_event_wakes_control_loop_immediately(monkeypatch) -> None:

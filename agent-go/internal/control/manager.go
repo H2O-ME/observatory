@@ -61,11 +61,11 @@ const (
 // 升降 helper 的 JPEG 质量——快降慢升、只动质量不动分辨率。上限是 start
 // 下发的 quality（控制台 per-device 设置）；链路吃紧时画面从"卡"退成"糊"。
 const (
-	controlABRFloorQ = 20
+	controlABRFloorQ = 16
 	controlABRDown   = 8
 	controlABRUp     = 4
-	// 降档：发送均值超过帧间隔 1.8 倍（或期间有丢帧）。
-	controlABRDownFactor = 1.8
+	// 降档：发送均值超过帧间隔 1.15 倍（0.3.46 从 1.8 收紧，对齐窄上行预算）。
+	controlABRDownFactor = 1.15
 	// 升档：发送均值低于帧间隔 0.6 倍且连续 controlABRUpStreak 帧健康。
 	controlABRUpFactor = 0.6
 	controlABRUpStreak = 4

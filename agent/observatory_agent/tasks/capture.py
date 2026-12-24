@@ -69,10 +69,15 @@ DEFAULT_CONTROL_MAX_WIDTH: Final[int] = 1024
 #: 0.3.43：增量控制帧参数。tile 差异低于该峰值不重编码；超过 30% 格子变化
 #: （或至少 5 格）直接发整帧更划算；每 20s 或收到 keyframe 请求强制刷新整帧，
 #: 避免补丁链长期漂移。
+#: 控制流专用质量下限（时间线截图仍用 MIN_JPEG_QUALITY=30）。
+CONTROL_MIN_QUALITY: Final[int] = 16
 CONTROL_TILE_DIFF_THRESHOLD: Final[int] = 12
-CONTROL_FULL_TILE_RATIO: Final[float] = 0.30
-CONTROL_FULL_TILE_FLOOR: Final[int] = 4
-CONTROL_FULL_REFRESH_MS: Final[int] = 20_000
+#: 0.3.46：脏格超过 65%（原来 30%）才回退整帧——窄上行（200kbps）下局部滚动/切窗口
+#: 用合并条带补丁只要几 KB，回退整帧却要几十 KB，会把后续增量全堵在后面。
+CONTROL_FULL_TILE_RATIO: Final[float] = 0.65
+CONTROL_FULL_TILE_FLOOR: Final[int] = 6
+#: 0.3.46：周期整帧从 20s 拉长到 60s（增量链本身不漂移，无需频繁整帧重置）。
+CONTROL_FULL_REFRESH_MS: Final[int] = 60_000
 
 #: 采不到屏时健康状态每 N 次失败打一条 warning，避免桌面锁屏时刷爆日志
 #: （第一次失败与错误内容变化时总会立即记录，保证可观测）。
@@ -570,17 +575,17 @@ class CaptureEngine:
         ``quality`` 允许本次控制会话覆盖配置值（服务端 control 信封的 quality）。
         0.3.43：``delta=True`` 时按 64px 分块只上传变化格子（OBSF 容器）；画面
         无变化返回 ``None``，首帧/大变化/周期刷新时回退整帧。
+        0.3.46：控制流质量下限独立为 16（时间线截图仍为 30）——此前 clamp_quality
+        把 ABR 降下来的 20 强行抬回 30，导致窄上行下 ABR 降了等于没降。
         """
 
         stamp = self.now_ms() if now_ms is None else int(now_ms)
-        target_quality = clamp_quality(quality, self.settings.control_quality)
+        target_quality = max(CONTROL_MIN_QUALITY, min(MAX_JPEG_QUALITY, int(quality if quality is not None else self.settings.control_quality)))
         image = self._source.grab(self._display)
         try:
             resized = self._resize_for_width(image, self.settings.control_max_width)
             if not delta:
-                # 0.3.17：控制帧用独立的（更小的）分辨率上限——周期采集的 max_width
-                # 是给时间线存图用的，直接拿来发实时流会塞满上行并队头阻塞输入。
-                payload: bytes | None = self._encode_jpeg(resized, target_quality)
+                payload: bytes | None = self._encode_jpeg(resized, target_quality, min_quality=CONTROL_MIN_QUALITY)
                 width, height = resized.size
             else:
                 payload, width, height = self._encode_control_delta(resized, target_quality, stamp)
@@ -631,7 +636,12 @@ class CaptureEngine:
                     need_full = True
             new_seq = seq + 1
             if need_full:
-                full_jpeg = self._encode_jpeg(image, quality)
+                # 0.3.46：整帧仅作「打底基底」，编码为轻量预览（低质量 + 0.6px 平滑，
+                # 800 宽从 ~47KB 降到 ~14KB）。在 25~30KB/s 上行下，一张 47KB 整帧
+                # 要独占管道 1.6~1.9s 挡住后续所有反馈；14KB 整帧约 0.45s 传完，
+                # 随后 0.2s 内高画质局部补丁就会把用户正在看的区域精修清晰。
+                # 注意：差分基准 self._control_prev 仍存**原始像素**，不受打底质量影响。
+                full_jpeg = self._encode_base_full_jpeg(image, quality)
                 payload = encode_container(
                     seq=new_seq,
                     base=0,
@@ -655,7 +665,7 @@ class CaptureEngine:
                             y=y,
                             w=right - x,
                             h=bottom - y,
-                            data=self._encode_jpeg(crop, quality),
+                            data=self._encode_jpeg(crop, quality, min_quality=CONTROL_MIN_QUALITY),
                         )
                     )
                 payload = encode_container(
@@ -789,13 +799,32 @@ class CaptureEngine:
             image = image.resize((limit, target_height), Image.Resampling.BILINEAR)
         return image
 
-    def _encode_jpeg(self, image: Image.Image, quality: int) -> bytes:
+    def _encode_base_full_jpeg(self, image: Image.Image, quality: int) -> bytes:
+        """整帧打底专用编码：绕开 ``clamp_quality`` 的 20 下限，低质量 + 轻度平滑压体积。
+
+        浏览器画完这张打底帧后，后续 delta 补丁仍按会话 ``quality`` 编码，
+        改动的区域会立即被高清晰度补丁覆盖；未改动的文字在 14KB 打底图上
+        稍柔，换取上行不再被 47KB 整帧堵死。
+        """
+
+        from PIL import ImageFilter  # noqa: PLC0415 - 仅整帧路径使用
+
+        try:
+            softened = image.filter(ImageFilter.GaussianBlur(0.6))
+            base_q = max(6, min(12, quality // 4))
+            buffer = io.BytesIO()
+            softened.save(buffer, format="JPEG", quality=base_q, optimize=False)
+            return buffer.getvalue()
+        except Exception as exc:  # noqa: BLE001
+            raise CaptureError(f"整帧打底编码失败: {exc}") from exc
+
+    def _encode_jpeg(self, image: Image.Image, quality: int, *, min_quality: int = MIN_JPEG_QUALITY) -> bytes:
         try:
             buffer = io.BytesIO()
             image.save(
                 buffer,
                 format="JPEG",
-                quality=clamp_quality(quality),
+                quality=max(min_quality, min(MAX_JPEG_QUALITY, int(quality))),
                 optimize=False,  # 优化编码会显著增加 CPU，采集路径要的是帧成本
             )
         except Exception as exc:  # noqa: BLE001 - 统一错误类型

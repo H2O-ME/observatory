@@ -31,9 +31,10 @@ import (
 // 0.3.43：分块增量参数（与 Python capture.py 对齐）。
 const (
 	controlTileDiffThreshold = 12
-	controlFullTileRatio     = 0.30
-	controlFullTileFloor     = 4
-	controlFullRefresh       = 20 * time.Second
+	// 0.3.46：对齐 Python——脏格超 65%（原 30%）才回退整帧，周期整帧拉长到 60s。
+	controlFullTileRatio = 0.65
+	controlFullTileFloor = 6
+	controlFullRefresh   = 60 * time.Second
 )
 
 // HelperOptions 控制 helper 的启动参数（全部经命令行从服务进程传入）。
@@ -60,8 +61,8 @@ func RunHelper(opts HelperOptions, stdin io.Reader, stdout io.Writer, stderr io.
 	if opts.FPS > 15 {
 		opts.FPS = 15
 	}
-	if opts.Quality < 20 {
-		opts.Quality = 20
+	if opts.Quality < 16 {
+		opts.Quality = 16
 	}
 	if opts.Quality > 95 {
 		opts.Quality = 95
@@ -114,7 +115,7 @@ func RunHelper(opts HelperOptions, stdin io.Reader, stdout io.Writer, stderr io.
 				continue
 			case "quality":
 				// 0.3.44：服务进程 ABR 调档（快降慢升，见 manager.go）。
-				if q := toInt(ev["q"]); q >= 20 && q <= 95 {
+				if q := toInt(ev["q"]); q >= 16 && q <= 95 {
 					quality.Store(int32(q))
 				}
 				continue
@@ -226,7 +227,9 @@ func (d *deltaEncoder) encodeFrame(current *image.RGBA, quality int, force bool,
 	tsMS := now.UnixMilli()
 	var payload []byte
 	if needFull {
-		full, err := capture.EncodeJPEG(current, quality)
+		// 0.3.46：整帧只作打底基底，低质量编码减小体积（200kbps 窄上行下大整帧
+		// 会堵死后续反馈），差分基准 d.prev 仍存原始像素。
+		full, err := capture.EncodeJPEG(current, 10)
 		if err != nil {
 			return nil, err
 		}
