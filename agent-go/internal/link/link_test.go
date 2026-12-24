@@ -542,11 +542,11 @@ func TestLinkControlHealthTracksSendMSAndDrops(t *testing.T) {
 	l.ctrlMu.Lock()
 	l.recordCtrlSendLocked(100)
 	l.recordCtrlSendLocked(300)
+	l.ctrlDrops = 1
 	l.ctrlMu.Unlock()
 
 	payload, _ := controlframe.Encode(1, 0, 128, 64, 1, []byte("F1"), nil)
 	l.SendControlFrame("s1", payload, 1)
-	l.SendControlFrame("s1", payload, 2)
 
 	avgMS, drops, ok := l.ControlHealth()
 	if !ok || avgMS != 200 || drops != 1 {

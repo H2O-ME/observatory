@@ -1036,10 +1036,30 @@ class ServiceRuntime:
             interval_ms,
             session[:8],
         )
-        # 复用 _forward_control 的管道护栏与租约校验：quality 是新 action，
-        # worker 端按 body["quality"] 覆盖当前会话目标画质。
+        # 直接走 _pipe_send 护栏下发给当前租约所在会话的 worker——不走完整
+        # _forward_control（那里面管道异常会发 control_failed 打扰用户）。
+        lease = self._controls.get(session)
+        pipe = self._pipes.get(lease.session_id) if lease is not None else None
+        if lease is None or pipe is None or not pipe.connected.is_set():
+            return
         try:
-            await self._forward_control({"action": "quality", "session": session, "quality": target})
+            await self._pipe_send(
+                lease.session_id,
+                pipe,
+                new_envelope(
+                    "control",
+                    {
+                        "action": "quality",
+                        "session": session,
+                        "quality": target,
+                        "fps": int(abr.fps),
+                        "ev": {},
+                        "lease_ms": lease.remaining_ms(now),
+                        "ttl_s": 0,
+                    },
+                    ts_ms=_now_ms(),
+                ),
+            )
         except Exception:  # noqa: BLE001 - 调档失败下一帧会重试，不影响画面
             log.debug("控制画质调档转发失败 session=%s", session[:8])
 

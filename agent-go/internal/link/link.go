@@ -278,9 +278,6 @@ func (l *Link) SendControlFrame(session string, payload []byte, tsMS int64) bool
 	payloadCopy := append([]byte(nil), payload...)
 	l.ctrlMu.Lock()
 	if l.ctrlSlot != nil && l.ctrlSlot.session == session {
-		// 旧帧还没写出就被新帧覆盖（含合并成功的场景）：仍算拥塞信号——
-		// 帧产速度超过上行发送速度，ABR 据此降档。
-		l.ctrlDrops++
 		if merged, ok := controlframe.Merge(l.ctrlSlot.payload, payloadCopy); ok {
 			payloadCopy = merged
 		}
@@ -317,6 +314,7 @@ func (l *Link) ControlHealth() (avgSendMS float64, newDrops int, ok bool) {
 	l.ctrlMu.Lock()
 	defer l.ctrlMu.Unlock()
 	if len(l.ctrlSendMS) == 0 {
+		// 尚未完成任何发送：无均值可判（消费游标不推进，避免漏掉首帧前的超时）。
 		return 0, 0, false
 	}
 	sum := 0.0
@@ -360,6 +358,10 @@ func (l *Link) flushControlWS(ws *websocket.Conn) error {
 	err = ws.WriteMessage(websocket.BinaryMessage, blob)
 	_ = ws.SetWriteDeadline(time.Time{})
 	if err != nil {
+		// 发送超时/失败计入丢帧（写阻塞超 5s 是强拥塞信号）。
+		l.ctrlMu.Lock()
+		l.ctrlDrops++
+		l.ctrlMu.Unlock()
 		return mapWSClose(err)
 	}
 	// 0.3.44：发送成功才计入 ABR 样本（失败意味着连接要重建，样本会随
