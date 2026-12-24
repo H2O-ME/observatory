@@ -2410,6 +2410,26 @@ class WorkerRuntime:
         action = str(body.get("action") or "stop")
         session = str(body.get("session") or "")
         if action == "start":
+            # 0.3.47：同 token 重复 start 幂等（网络抖动/可靠 outbox 重传时会收到重复
+            # start，旧实现每次都 _cleanup_control 杀线程重启 + reset_control_diff 把
+            # seq 归零重发整帧，造成控制画面周期性卡顿）。租约还在就续期不重启。
+            if (
+                session
+                and session == self._control_session
+                and not self._control_expired()
+                and self._control_thread is not None
+                and self._control_thread.is_alive()
+            ):
+                try:
+                    lease_ms_val = int(body.get("lease_ms") or 0)
+                except (TypeError, ValueError):
+                    lease_ms_val = 0
+                seconds = (lease_ms_val / 1000.0) if lease_ms_val > 0 else CONTROL_TTL_DEFAULT_S
+                self._control_deadline = time.monotonic() + max(
+                    CONTROL_TTL_MIN_S, min(CONTROL_TTL_MAX_S, seconds)
+                )
+                log.debug("收到当前会话重复 start，仅续租约不重启 session=%s", session[:8])
+                return
             self._start_control(
                 session=session,
                 fps=int(body.get("fps") or 0),

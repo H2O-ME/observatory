@@ -313,6 +313,20 @@ func (m *Manager) start(ctx context.Context, token string, body map[string]any) 
 		log.Printf("控制启动缺少 session 令牌，忽略")
 		return
 	}
+	// 0.3.47：同 token 重复 start 幂等（可靠 outbox 重传时只续租约，绝不杀掉
+	// helper 重启差分链——否则每次重传都会让画面卡顿并重发整帧）。
+	if cur := m.current; cur != nil && cur.token == token {
+		ttlMS := int64(toFloat(body["lease_ms"]))
+		if ttlMS < 30_000 {
+			ttlMS = 60_000
+		}
+		newDeadline := time.Now().Add(time.Duration(ttlMS) * time.Millisecond)
+		if newDeadline.After(cur.deadline) {
+			cur.deadline = newDeadline
+		}
+		log.Printf("收到当前会话重复 start，仅续租约不重启 session=%s", shortToken(token))
+		return
+	}
 	// 同机单会话：先彻底结束旧会话（等它释放按键退出）。放在校验之前——被拒
 	// 的 start 同样意味着"不再有合法观看端"，旧会话不该留下来。
 	m.stopCurrent("restart", false)
@@ -390,12 +404,21 @@ func (m *Manager) watchProcess(sess *activeSession) {
 
 // leaseTimer 本地租约到期：即使服务端的 stop 丢了，会话也会按时结束。
 func (m *Manager) leaseTimer(sess *activeSession) {
-	timer := time.NewTimer(time.Until(sess.deadline))
-	defer timer.Stop()
-	select {
-	case <-timer.C:
-		m.postInternal(sess, internalEvent{kind: "lease_expired", token: sess.token, proc: sess.proc})
-	case <-sess.ctx.Done():
+	for {
+		remaining := time.Until(sess.deadline)
+		if remaining <= 0 {
+			m.postInternal(sess, internalEvent{kind: "lease_expired", token: sess.token, proc: sess.proc})
+			return
+		}
+		timer := time.NewTimer(remaining)
+		select {
+		case <-timer.C:
+			// 0.3.47：deadline 可能已被幂等重复 start 续租推后，循环重算。
+			continue
+		case <-sess.ctx.Done():
+			timer.Stop()
+			return
+		}
 	}
 }
 

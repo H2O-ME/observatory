@@ -649,3 +649,60 @@ def test_server_merge_queue_frame_preserves_full_base_and_prunes_overlaps() -> N
     # 有效覆盖区域中 64..128 画的是 NEW-RIGHT（最后一个包含 x=64 的补丁）。
     covering = [t for t in merged.tiles if t.x <= 64 < t.x + t.w]
     assert covering and covering[-1].data == b"NEW-RIGHT"
+
+
+def test_worker_duplicate_start_renews_lease_without_restarting_stream() -> None:
+    """0.3.47：同 token 重复 start 只续租约，绝不重启采集线程/清差分序号。"""
+
+    import time as time_module  # noqa: PLC0415
+
+    worker = _worker()
+    worker._control_session = "tok-dup"  # noqa: SLF001
+    worker._control_deadline = time_module.monotonic() + 30  # noqa: SLF001
+    worker._control_quality_level = 55  # noqa: SLF001
+
+    class _AliveThread:
+        def is_alive(self) -> bool:
+            return True
+
+    worker._control_thread = _AliveThread()  # type: ignore[assignment] # noqa: SLF001
+    before_deadline = worker._control_deadline  # noqa: SLF001
+
+    def _should_not_start(**kwargs):  # pragma: no cover - 走到即失败
+        raise AssertionError("重复 start 不应触发 _start_control 重启流")
+
+    worker._start_control = _should_not_start  # type: ignore[method-assign] # noqa: SLF001
+    worker._handle_control(  # noqa: SLF001
+        {"action": "start", "session": "tok-dup", "fps": 6, "quality": 55, "lease_ms": 120000}
+    )
+    assert worker._control_deadline > before_deadline + 60  # noqa: SLF001
+
+
+def test_link_dedups_retransmitted_control_envelopes() -> None:
+    """0.3.47：受控端 Link 对近 120s 内重复出现的 control 信封只认第一次。"""
+
+    from observatory_agent.core.envelope import new_envelope  # noqa: PLC0415
+    from observatory_agent.core.link import Link  # noqa: PLC0415
+
+    link = Link(token="tok", base_urls=["https://example.invalid"], device_uid="OBS-T")
+    env = new_envelope("control", {"session": "s", "action": "start"}, ts_ms=1, msg_id="ctrl-001")
+
+    async def scenario() -> None:
+        delivered: list = []
+        orig_deliver = link._deliver  # noqa: SLF001
+
+        async def spy(e):
+            delivered.append(e.id)
+            return True
+
+        link._deliver = spy  # type: ignore[method-assign] # noqa: SLF001
+        try:
+            await link._on_downlink(env)  # noqa: SLF001
+            await link._on_downlink(env)  # noqa: SLF001  # 重传
+            assert delivered == ["ctrl-001"], f"重复 control 被重复投递: {delivered}"
+            assert link._last_downlink_id == "ctrl-001"  # noqa: SLF001
+            assert orig_deliver is not None
+        finally:
+            link._deliver = orig_deliver  # type: ignore[method-assign] # noqa: SLF001
+
+    asyncio.run(scenario())

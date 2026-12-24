@@ -37,7 +37,7 @@ import os
 import re
 import ssl
 import time
-from collections import deque
+from collections import OrderedDict, deque
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -447,6 +447,8 @@ class Link:
         #: WS 的 hello 都带它，服务端据此推进自己的下行 outbox（规格 §5.6）。
         #: 初值从 outbox 的持久化游标恢复，重启后不会让服务端重发已处理的下行。
         self._last_downlink_id = self._outbox.last_downlink_id
+        #: 0.3.47：最近处理过的控制信封 id（防服务端可靠 outbox 重传导致重复 start）。
+        self._seen_control_ids: OrderedDict[str, float] = OrderedDict()
         self._terminated = False
         #: F32：重新注册单飞（single-flight）。载体循环、帧循环、WS 探测三处
         #: 都会在 401 时并发调用 ``_reauth_or_wait``，没有互斥的话一次令牌失效
@@ -1276,7 +1278,23 @@ class Link:
                 except EnvelopeError as exc:
                     log.warning("收到无法解析的下行信封（忽略）: %s", exc)
                     return
+                ack_before = self._last_downlink_id
                 await self._on_downlink(envelope)
+                # 0.3.47：**下行游标一旦推进立即回 pong 确认**。此前游标只在
+                # 下一次文本上行（心跳 20s 一次）才捎带 ``last_ack_id`` 给服务端，
+                # 控制画面走二进制通道不带游标——服务端把未确认的 control start
+                # 每 13~23 秒重传一次，worker 每次收到重复 start 都把采集线程杀掉
+                # 重启（画面每 15s 卡一下、seq 归 1 重发整帧）。现在即时确认，
+                # 服务端几百毫秒内收到 ack 就不再重传。
+                if self._last_downlink_id != ack_before:
+                    try:
+                        await self.send(
+                            "pong",
+                            {"last_ack_id": self._last_downlink_id, "device_time_ms": self._clock.device_now_ms()},
+                        )
+                        await self._flush_ws(ws)
+                    except (OutboxFull, LinkClosed):
+                        pass
             else:
                 log.warning("收到未知 WS 消息类型 %s（忽略）", type(raw).__name__)
             return
@@ -1718,7 +1736,13 @@ class Link:
                 }
                 if self._heartbeat_payload is not None:
                     try:
-                        extra = self._heartbeat_payload()
+                        # 0.3.47：心跳载荷里的 sysinfo.quick() 会读 Windows PDH 性能
+                        # 计数器——在计数器被禁用/损坏的机器（如 DM）上同步调用会
+                        # 在 asyncio 事件循环里卡数秒，直接饿死 keepalive 与控制帧。
+                        # 改为放工作线程执行并给 2s 上限，超时降级为最小载荷。
+                        extra = await asyncio.wait_for(
+                            asyncio.to_thread(self._heartbeat_payload), timeout=2.0
+                        )
                     except Exception:  # noqa: BLE001 - 载荷故障降级为最小心跳
                         log.exception("心跳载荷生成失败，发送最小心跳")
                         extra = {}
@@ -1782,6 +1806,11 @@ class Link:
             # 心跳回执：只用于 ack_id/时钟校准，不进业务队列。
             self._advance_downlink(envelope.id)
             return
+        if envelope.type == "control" and self._is_duplicate_control(envelope.id):
+            # 0.3.47：双保险——服务端重传的重复 control 信封直接吞掉并推进游标，
+            # 绝不重复投递给 _forward_control（杜绝 start 重启）。
+            self._advance_downlink(envelope.id)
+            return
         if envelope.type == "welcome":
             self._apply_welcome(body)
         elif envelope.type == "config":
@@ -1796,6 +1825,23 @@ class Link:
                 envelope.id,
                 previous_downlink or "(空)",
             )
+
+    def _is_duplicate_control(self, msg_id: str) -> bool:
+        """判断控制信封是否近 120s 内已处理过（0.3.47，防重传重启控制流）。"""
+
+        if not msg_id:
+            return False
+        now = time.monotonic()
+        while self._seen_control_ids:
+            oldest_id, oldest_at = next(iter(self._seen_control_ids.items()))
+            if now - oldest_at <= 120.0 and len(self._seen_control_ids) <= 512:
+                break
+            self._seen_control_ids.pop(oldest_id, None)
+        if msg_id in self._seen_control_ids:
+            log.info("丢弃重复的 control 下行信封 id=%s（游标直接推进）", msg_id[:8])
+            return True
+        self._seen_control_ids[msg_id] = now
+        return False
 
     def _advance_downlink(self, msg_id: str) -> None:
         """成功消化/交付一条下行后推进游标（内存 + 节流落盘，F33）。"""
