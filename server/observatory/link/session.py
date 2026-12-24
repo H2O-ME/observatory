@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import logging
+import time
 from collections import OrderedDict, deque
 from collections.abc import Mapping
 from typing import Any, Awaitable, Callable, Protocol, runtime_checkable
@@ -192,6 +193,10 @@ class AgentSession:
         #: at enqueue with "下行队列已满" (reported 2026-10-27).
         self._direct_sender: DirectSender | None = None
         self._control_streams: dict[str, ControlStream] = {}
+        # 0.3.43：在途帧泄漏治理（每会话一个上限，避免旧租约卡死单槽发送器）。
+        # 无观看者时收到的帧会触发一次 control stop 回执；限频避免刷屏。
+        self._control_stop_requests: dict[str, float] = {}
+        self._control_drop_log: dict[str, float] = {}
         self._seen: OrderedDict[str, int] = OrderedDict()
         self._stats: dict[str, int] = {
             "uplink": 0,
@@ -502,7 +507,36 @@ class AgentSession:
             log_event(log, logging.WARNING, "control.frame_without_session", device_id=self.device_id)
             return
         self._stats["control_frames"] += 1
-        self.push_control_frame(token, payload)
+        if not self.push_control_frame(token, payload):
+            # 0.3.43：观看端已结束/stop 丢失时，旧控制租约还会继续发帧（直到
+            # 受控端本地 TTL 最长 600s），占满上行并挤死 WS keepalive。这里
+            # 无观看者的帧直接回一条 control stop，让受控端尽快停流。
+            await self._request_control_stop(token)
+
+    async def _request_control_stop(self, token: str) -> None:
+        """对没有观看者的控制会话回 stop（同一 token 5s 内只发一次）。"""
+
+        now = time.monotonic()
+        if now - self._control_stop_requests.get(token, 0.0) < 5.0:
+            return
+        self._control_stop_requests[token] = now
+        if len(self._control_stop_requests) > 128:
+            cutoff = now - 30.0
+            for key in [k for k, at in self._control_stop_requests.items() if at < cutoff]:
+                self._control_stop_requests.pop(key, None)
+        if self.closed:
+            return
+        try:
+            await self.send("control", {"session": token, "action": "stop"}, deadline_ms=5_000)
+        except Exception as exc:  # noqa: BLE001 - 清理失败由受控端 TTL 兜底
+            log_event(
+                log,
+                logging.DEBUG,
+                "control.stop_request_failed",
+                device_id=self.device_id,
+                token=token,
+                error=str(exc),
+            )
 
     # -- control streams ---------------------------------------------------
     def open_control(self, token: str) -> ControlStream:
@@ -528,14 +562,21 @@ class AgentSession:
         stream = self._control_streams.get(token)
         if stream is None or stream.closed:
             self._stats["control_dropped"] += 1
-            log_event(
-                log,
-                logging.WARNING,
-                "control.frame_dropped",
-                device_id=self.device_id,
-                token=token,
-                reason="no active viewer",
-            )
+            now = time.monotonic()
+            if now - self._control_drop_log.get(token, 0.0) >= 5.0:
+                self._control_drop_log[token] = now
+                if len(self._control_drop_log) > 128:
+                    cutoff = now - 30.0
+                    for key in [k for k, at in self._control_drop_log.items() if at < cutoff]:
+                        self._control_drop_log.pop(key, None)
+                log_event(
+                    log,
+                    logging.WARNING,
+                    "control.frame_dropped",
+                    device_id=self.device_id,
+                    token=token,
+                    reason="no active viewer",
+                )
             return False
         return stream.push(payload)
 

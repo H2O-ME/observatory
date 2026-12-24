@@ -181,14 +181,6 @@ def ensure_dirs() -> None:
     _harden_acl(PROGRAM_DATA)
 
 
-#: 敏感路径的 ACL 授权表：只有 SYSTEM 与 Administrators（A2）。
-#: 设备令牌、outbox、staging（更新包）都在这里，普通用户一个字节都不能读。
-SENSITIVE_ACL_GRANTS: tuple[str, ...] = (
-    "SYSTEM:(OI)(CI)F",
-    "Administrators:(OI)(CI)F",
-)
-
-
 def acl_grants(*, allow_owner: bool = False, directory: bool = True) -> list[str]:
     """构造 ``icacls`` 授权表（纯函数，便于单测）。
 
@@ -902,7 +894,6 @@ __all__ = [
     "PROGRAM_DATA",
     "OUTBOX_PATH",
     "SECRET_KEYS",
-    "SENSITIVE_ACL_GRANTS",
     "SERVICE_DESCRIPTION",
     "SERVICE_DISPLAY_NAME",
     "SERVICE_NAME",

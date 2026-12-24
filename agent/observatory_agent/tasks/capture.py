@@ -30,7 +30,9 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any, Final, Protocol
 
-from PIL import Image
+from PIL import Image, ImageChops
+
+from ..core.control_frame import TILE_SIZE, Tile, encode_container
 
 log = logging.getLogger(__name__)
 
@@ -64,6 +66,13 @@ DEFAULT_CONTROL_QUALITY: Final[int] = 40
 #: 1-2Mbps 上行根本吃不下（8fps 需要 2Mbps+），且每帧在 TCP 上队头阻塞输入
 #: 事件——"点击无响应"的直接来源。控制帧降到 1024 宽后单帧约 40-70KB。
 DEFAULT_CONTROL_MAX_WIDTH: Final[int] = 1024
+#: 0.3.43：增量控制帧参数。tile 差异低于该峰值不重编码；超过 30% 格子变化
+#: （或至少 5 格）直接发整帧更划算；每 20s 或收到 keyframe 请求强制刷新整帧，
+#: 避免补丁链长期漂移。
+CONTROL_TILE_DIFF_THRESHOLD: Final[int] = 12
+CONTROL_FULL_TILE_RATIO: Final[float] = 0.30
+CONTROL_FULL_TILE_FLOOR: Final[int] = 4
+CONTROL_FULL_REFRESH_MS: Final[int] = 20_000
 
 #: 采不到屏时健康状态每 N 次失败打一条 warning，避免桌面锁屏时刷爆日志
 #: （第一次失败与错误内容变化时总会立即记录，保证可观测）。
@@ -429,6 +438,12 @@ class CaptureEngine:
         # 但两条失败路径都汇入这里，成功抓屏即清零）。
         self._backoff_failures = 0
         self._last_failure_ms = 0
+        # 0.3.43：实时控制分块增量的上一帧/序号/强制关键帧标记。
+        self._control_lock = threading.Lock()
+        self._control_prev: Image.Image | None = None
+        self._control_seq = 0
+        self._control_last_full_ms = 0
+        self._control_force_full = False
 
     # -- 配置 ------------------------------------------------------------
     @property
@@ -449,6 +464,21 @@ class CaptureEngine:
 
     def set_control_active(self, active: bool) -> None:
         self._policy.set_control_active(active)
+
+    def reset_control_diff(self) -> None:
+        """新控制会话/停止时清空上一帧，下一帧必发整帧（0.3.43）。"""
+
+        with self._control_lock:
+            self._control_prev = None
+            self._control_seq = 0
+            self._control_last_full_ms = 0
+            self._control_force_full = False
+
+    def force_control_keyframe(self) -> None:
+        """浏览器丢了增量链（base 对不上）时请求下一帧整帧（0.3.43）。"""
+
+        with self._control_lock:
+            self._control_force_full = True
 
     def reset_signature(self) -> None:
         self._signature = None
@@ -533,23 +563,34 @@ class CaptureEngine:
         now_ms: int | None = None,
         session_id: int = 0,
         quality: int | None = None,
-    ) -> CaptureFrame:
+        delta: bool = False,
+    ) -> CaptureFrame | None:
         """实时控制流的一帧：低质量、不参与周期策略/指纹，避免拖慢采集。
 
         ``quality`` 允许本次控制会话覆盖配置值（服务端 control 信封的 quality）。
+        0.3.43：``delta=True`` 时按 64px 分块只上传变化格子（OBSF 容器）；画面
+        无变化返回 ``None``，首帧/大变化/周期刷新时回退整帧。
         """
 
         stamp = self.now_ms() if now_ms is None else int(now_ms)
         target_quality = clamp_quality(quality, self.settings.control_quality)
         image = self._source.grab(self._display)
         try:
-            # 0.3.17：控制帧用独立的（更小的）分辨率上限——周期采集的 max_width
-            # 是给时间线存图用的，直接拿来发实时流会塞满上行并队头阻塞输入。
-            payload, width, height = self._encode(image, target_quality, max_width=self.settings.control_max_width)
+            resized = self._resize_for_width(image, self.settings.control_max_width)
+            if not delta:
+                # 0.3.17：控制帧用独立的（更小的）分辨率上限——周期采集的 max_width
+                # 是给时间线存图用的，直接拿来发实时流会塞满上行并队头阻塞输入。
+                payload: bytes | None = self._encode_jpeg(resized, target_quality)
+                width, height = resized.size
+            else:
+                payload, width, height = self._encode_control_delta(resized, target_quality, stamp)
         except CaptureError:
             raise
         except Exception as exc:  # noqa: BLE001 - 统一错误类型
             raise CaptureError(f"编码控制帧失败: {exc}") from exc
+        if payload is None:
+            self._mark_grab_ok()
+            return None
         self._mark_frame(stamp)
         return CaptureFrame(
             payload=payload,
@@ -561,6 +602,90 @@ class CaptureEngine:
             session_id=int(session_id),
             quality=target_quality,
         )
+
+    def _encode_control_delta(self, image: Image.Image, quality: int, stamp: int) -> tuple[bytes | None, int, int]:
+        """与上一控制帧逐 64px 格子比较，输出整帧或仅脏格子的增量容器。"""
+
+        width, height = image.size
+        with self._control_lock:
+            previous = self._control_prev
+            seq = self._control_seq
+            force_full = self._control_force_full
+            self._control_force_full = False
+            last_full_ms = self._control_last_full_ms
+            need_full = (
+                force_full
+                or previous is None
+                or seq <= 0
+                or previous.size != (width, height)
+                or (last_full_ms > 0 and stamp - last_full_ms >= CONTROL_FULL_REFRESH_MS)
+            )
+            boxes: list[tuple[int, int, int, int]] = []
+            if not need_full:
+                boxes = self._dirty_tile_boxes(previous, image)
+                if not boxes:
+                    # 画面静止：不占用上行带宽，也不推进序号。
+                    return None, width, height
+                total_tiles = ((width + TILE_SIZE - 1) // TILE_SIZE) * ((height + TILE_SIZE - 1) // TILE_SIZE)
+                if len(boxes) > max(CONTROL_FULL_TILE_FLOOR, int(total_tiles * CONTROL_FULL_TILE_RATIO)):
+                    need_full = True
+            new_seq = seq + 1
+            if need_full:
+                full_jpeg = self._encode_jpeg(image, quality)
+                payload = encode_container(
+                    seq=new_seq,
+                    base=0,
+                    width=width,
+                    height=height,
+                    ts_ms=stamp,
+                    full=full_jpeg,
+                )
+                self._control_last_full_ms = stamp
+            else:
+                tiles: list[Tile] = []
+                for box in boxes:
+                    x, y, right, bottom = box
+                    crop = image.crop((x, y, right, bottom))
+                    tiles.append(
+                        Tile(
+                            x=x,
+                            y=y,
+                            w=right - x,
+                            h=bottom - y,
+                            data=self._encode_jpeg(crop, quality),
+                        )
+                    )
+                payload = encode_container(
+                    seq=new_seq,
+                    base=seq,
+                    width=width,
+                    height=height,
+                    ts_ms=stamp,
+                    tiles=tiles,
+                )
+            self._control_prev = image.copy()
+            self._control_seq = new_seq
+            return payload, width, height
+
+    @staticmethod
+    def _dirty_tile_boxes(previous: Image.Image, current: Image.Image) -> list[tuple[int, int, int, int]]:
+        """返回相对上一帧发生可见变化的格子（按 64px 对齐）。"""
+
+        diff = ImageChops.difference(previous, current)
+        width, height = current.size
+        dirty: list[tuple[int, int, int, int]] = []
+        for top in range(0, height, TILE_SIZE):
+            bottom = min(height, top + TILE_SIZE)
+            for left in range(0, width, TILE_SIZE):
+                right = min(width, left + TILE_SIZE)
+                extrema = diff.crop((left, top, right, bottom)).getextrema()
+                if isinstance(extrema[0], tuple):
+                    peak = max(high for _low, high in extrema)
+                else:
+                    peak = extrema[1]
+                if peak >= CONTROL_TILE_DIFF_THRESHOLD:
+                    dirty.append((left, top, right, bottom))
+        return dirty
 
     def next_due_in_ms(self, now_ms: int | None = None) -> int:
         """worker 循环用它决定睡多久，避免固定 1s 空转。
@@ -633,14 +758,16 @@ class CaptureEngine:
             raise CaptureError(f"生成变化指纹失败: {exc}") from exc
         return small.tobytes()
 
-    def _encode(self, image: Image.Image, quality: int, *, max_width: int = 0) -> tuple[bytes, int, int]:
+    def _resize_for_width(self, image: Image.Image, max_width: int) -> Image.Image:
+        width, height = image.size
+        limit = int(max_width) if max_width else self.settings.max_width
+        if limit and width > limit:
+            target_height = max(1, round(height * limit / width))
+            image = image.resize((limit, target_height), Image.Resampling.BILINEAR)
+        return image
+
+    def _encode_jpeg(self, image: Image.Image, quality: int) -> bytes:
         try:
-            width, height = image.size
-            limit = int(max_width) if max_width else self.settings.max_width
-            if limit and width > limit:
-                target_height = max(1, round(height * limit / width))
-                image = image.resize((limit, target_height), Image.Resampling.BILINEAR)
-                width, height = image.size
             buffer = io.BytesIO()
             image.save(
                 buffer,
@@ -650,7 +777,14 @@ class CaptureEngine:
             )
         except Exception as exc:  # noqa: BLE001 - 统一错误类型
             raise CaptureError(f"JPEG 编码失败: {exc}") from exc
-        return buffer.getvalue(), width, height
+        return buffer.getvalue()
+
+    def _encode(self, image: Image.Image, quality: int, *, max_width: int = 0) -> tuple[bytes, int, int]:
+        try:
+            resized = self._resize_for_width(image, max_width)
+        except Exception as exc:  # noqa: BLE001 - 统一错误类型
+            raise CaptureError(f"JPEG 编码失败: {exc}") from exc
+        return self._encode_jpeg(resized, quality), *resized.size
 
     def _record_backoff_failure(self, stamp: int) -> None:
         """0.3.1（F36）：推进失败退避计数（不触碰健康状态）。"""

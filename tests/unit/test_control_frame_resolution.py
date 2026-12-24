@@ -11,9 +11,10 @@ from __future__ import annotations
 
 import threading
 
+from PIL import Image, ImageDraw
 import pytest
-from PIL import Image
 
+from observatory_agent.core.control_frame import Tile, decode_container, encode_container, merge_containers
 from observatory_agent.tasks.capture import (
     DEFAULT_CONTROL_MAX_WIDTH,
     DEFAULT_CONTROL_QUALITY,
@@ -94,3 +95,73 @@ def test_control_frame_bytes_shrink_beyond_ratio() -> None:
     engine.apply_settings({"control_max_width": 1600, "control_quality": 55})
     big = engine.capture_control_frame().payload
     assert len(small) < len(big) * 0.6, f"降宽后体积没有按比例下降: {len(small)} vs {len(big)}"
+
+
+class _MutableSource:
+    def __init__(self, size=(640, 360)) -> None:
+        self.lock = threading.Lock()
+        self._image = Image.new("RGB", size, (30, 60, 90))
+
+    def grab(self, _display: int) -> Image.Image:
+        with self.lock:
+            return self._image.copy()
+
+    def monitors(self) -> list[dict[str, int]]:
+        return [{"index": 0, "width": self._image.width, "height": self._image.height}]
+
+    def draw_box(self, box: tuple[int, int, int, int]) -> None:
+        with self.lock:
+            draw = ImageDraw.Draw(self._image)
+            draw.rectangle(box, fill=(250, 250, 250))
+
+
+def test_delta_control_frame_sends_only_changed_tiles() -> None:
+    """0.3.43：首帧整帧，静止返回 None，局部变化只传脏格子，keyframe 强制整帧。"""
+
+    source = _MutableSource()
+    engine = CaptureEngine(
+        source=source,
+        settings={"control_max_width": 640, "control_quality": 40},
+        clock=lambda: 1_700_000_000_000,
+    )
+    first = engine.capture_control_frame(delta=True)
+    assert first is not None
+    full = decode_container(first.payload)
+    assert full.is_full and full.seq == 1 and full.width == 640 and full.height == 360
+
+    assert engine.capture_control_frame(delta=True) is None, "画面没变不应占上行带宽"
+
+    source.draw_box((10, 10, 40, 40))
+    delta_frame = engine.capture_control_frame(delta=True)
+    assert delta_frame is not None
+    delta = decode_container(delta_frame.payload)
+    assert delta.seq == 2 and delta.base == 1
+    assert not delta.is_full
+    assert [(tile.x, tile.y, tile.w, tile.h) for tile in delta.tiles] == [(0, 0, 64, 64)]
+    assert len(delta_frame.payload) < len(first.payload), "单格补丁应远小于整帧"
+
+    engine.force_control_keyframe()
+    keyframe = engine.capture_control_frame(delta=True)
+    assert keyframe is not None
+    forced = decode_container(keyframe.payload)
+    assert forced.is_full and forced.seq == 3
+
+
+def test_merge_containers_keeps_full_base_and_overlays_tiles() -> None:
+    old = encode_container(
+        seq=1, base=0, width=128, height=64, ts_ms=1, full=b"FULL"
+    )
+    new = encode_container(
+        seq=2,
+        base=1,
+        width=128,
+        height=64,
+        ts_ms=2,
+        tiles=[Tile(0, 0, 64, 64, b"PATCH")],
+    )
+    merged_payload = merge_containers(old, new)
+    assert merged_payload is not None
+    merged = decode_container(merged_payload)
+    assert merged.seq == 2 and merged.base == 0
+    assert merged.full == b"FULL"
+    assert [tile.data for tile in merged.tiles] == [b"PATCH"]

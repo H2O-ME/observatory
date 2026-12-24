@@ -1694,6 +1694,7 @@ class ServiceRuntime:
                         "session": session_token,
                         "fps": int(body.get("fps") or 0),
                         "quality": int(body.get("quality") or 0),
+                        "delta": bool(body.get("delta", False)),
                         "ev": body.get("ev") or {},
                         # A3：把本地租约的剩余毫秒数下发给 worker——由真正的执行者
                         # （按住键的那一端）执行到期检查，断链时也能自清。
@@ -2275,7 +2276,22 @@ class WorkerRuntime:
                 lease_ms=int(body.get("lease_ms") or 0),
                 # 0.3.29：video=false 是触控板模式——只注入输入，不采集画面。
                 video=bool(body.get("video", True)),
+                # 0.3.43：观看端支持增量容器时才启用分块补丁。
+                delta=bool(body.get("delta", False)),
             )
+        elif action == "keyframe":
+            # 0.3.43：浏览器丢了增量链（base 不匹配/解码失败）→ 强制下一帧整帧。
+            if not self._control_session or session != self._control_session:
+                log.debug("忽略非当前控制会话的关键帧请求（收到 %s）", session or "<空>")
+                return
+            if self._control_expired():
+                self._cleanup_control(reason="lease_expired", notify=True)
+                return
+            if self._engine is not None:
+                force_keyframe = getattr(self._engine, "force_control_keyframe", None)
+                if callable(force_keyframe):
+                    force_keyframe()
+            return
         elif action == "input":
             # A3（严格 session 匹配）：只接受**当前**控制会话的输入。旧实现
             # 不校验就注入，于是过期的控制台（或另一台机器）仍能把输入打到
@@ -2315,7 +2331,14 @@ class WorkerRuntime:
             self._cleanup_control(reason=f"stop:{action}", notify=False)
 
     def _start_control(
-        self, *, session: str, fps: int, quality: int, lease_ms: int = 0, video: bool = True
+        self,
+        *,
+        session: str,
+        fps: int,
+        quality: int,
+        lease_ms: int = 0,
+        video: bool = True,
+        delta: bool = False,
     ) -> None:
         self._cleanup_control(reason="restart", notify=False)
         if not session:
@@ -2331,9 +2354,12 @@ class WorkerRuntime:
         control_quality = max(20, min(95, quality or int(settings.get("control_quality", 40) or 40)))
         self._control_stop.clear()
         engine = self._engine
+        reset_diff = getattr(engine, "reset_control_diff", None)
+        if callable(reset_diff):
+            reset_diff()
         self._control_thread = threading.Thread(
             target=self._control_loop,
-            args=(control_fps, control_quality, video),
+            args=(control_fps, control_quality, video, bool(delta)),
             name="control",
             daemon=True,
         )
@@ -2342,10 +2368,11 @@ class WorkerRuntime:
         engine.set_control_active(video)
         self._control_thread.start()
         log.info(
-            "实时控制流开始 fps=%s quality=%s video=%s session=%s 租约=%.0fs",
+            "实时控制流开始 fps=%s quality=%s video=%s delta=%s session=%s 租约=%.0fs",
             control_fps,
             control_quality,
             video,
+            bool(delta),
             session,
             self._control_deadline - time.monotonic(),
         )
@@ -2373,6 +2400,9 @@ class WorkerRuntime:
         self._control_deadline = 0.0
         if self._engine is not None:
             self._engine.set_control_active(False)
+            reset_diff = getattr(self._engine, "reset_control_diff", None)
+            if callable(reset_diff):
+                reset_diff()
         released = 0
         try:
             released = self._input_state.release_all()
@@ -2393,7 +2423,7 @@ class WorkerRuntime:
                 fatal=False,
             )
 
-    def _control_loop(self, fps: int, quality: int, video: bool = True) -> None:
+    def _control_loop(self, fps: int, quality: int, video: bool = True, delta: bool = False) -> None:
         interval = 1.0 / max(1, fps)
         while not self._control_stop.is_set() and not self._stop.is_set():
             # A3：租约到期由**执行端**自己判定——即使服务进程的 stop 丢了、
@@ -2407,12 +2437,15 @@ class WorkerRuntime:
                 continue
             started = time.monotonic()
             try:
-                frame = self._engine.capture_control_frame(session_id=self.session_id, quality=quality)
+                frame = self._engine.capture_control_frame(
+                    session_id=self.session_id, quality=quality, delta=delta
+                )
             except Exception as exc:  # noqa: BLE001 - 控制流失败不能终止 worker
                 log.warning("控制帧采集失败：%s", exc)
                 self._control_stop.wait(0.5)
                 continue
-            self._send_control_frame(frame)
+            if frame is not None:
+                self._send_control_frame(frame)
             elapsed = time.monotonic() - started
             self._control_stop.wait(max(0.01, interval - elapsed))
 

@@ -13,6 +13,7 @@ import (
 
 	"github.com/gorilla/websocket"
 
+	"github.com/H2O-ME/observatory/agent-go/internal/controlframe"
 	"github.com/H2O-ME/observatory/agent-go/internal/envelope"
 	"github.com/H2O-ME/observatory/agent-go/internal/state"
 )
@@ -74,10 +75,11 @@ type Link struct {
 	ctrlWake wakeChan
 }
 
-// controlFrame 待写出的最新一帧控制画面。
+// controlFrame 待写出的最新一帧控制画面（0.3.43：存载荷以便按 seq/base 合并增量）。
 type controlFrame struct {
 	session string
-	blob    []byte
+	tsMS    int64
+	payload []byte
 }
 
 // wake 非阻塞唤醒通道；inflight 在途长轮询放弃后立刻带上新上行重发。
@@ -267,13 +269,14 @@ func (l *Link) SendControlFrame(session string, payload []byte, tsMS int64) bool
 	if carrier != "ws" {
 		return false
 	}
-	blob, err := envelope.EncodeControlFrame(session, tsMS, payload)
-	if err != nil {
-		log.Printf("控制帧编码失败: %v", err)
-		return false
-	}
+	payloadCopy := append([]byte(nil), payload...)
 	l.ctrlMu.Lock()
-	l.ctrlSlot = &controlFrame{session: session, blob: blob}
+	if l.ctrlSlot != nil && l.ctrlSlot.session == session {
+		if merged, ok := controlframe.Merge(l.ctrlSlot.payload, payloadCopy); ok {
+			payloadCopy = merged
+		}
+	}
+	l.ctrlSlot = &controlFrame{session: session, tsMS: tsMS, payload: payloadCopy}
 	l.ctrlMu.Unlock()
 	l.ctrlWake.signal()
 	return true
@@ -301,9 +304,14 @@ func (l *Link) flushControlWS(ws *websocket.Conn) error {
 	if frame == nil {
 		return nil
 	}
-	// 慢上行/死连接不能无限阻塞心跳与上行文本信封（Python 0.3.28 同语义）。
+	blob, err := envelope.EncodeControlFrame(frame.session, frame.tsMS, frame.payload)
+	if err != nil {
+		log.Printf("控制帧编码失败: %v", err)
+		return nil
+	}
+	// 慢上行/死连接不能无限阻塞心跳与上行文本信封（0.3.28 同语义）。
 	_ = ws.SetWriteDeadline(time.Now().Add(5 * time.Second))
-	err := ws.WriteMessage(websocket.BinaryMessage, frame.blob)
+	err = ws.WriteMessage(websocket.BinaryMessage, blob)
 	_ = ws.SetWriteDeadline(time.Time{})
 	if err != nil {
 		return mapWSClose(err)

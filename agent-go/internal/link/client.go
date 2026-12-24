@@ -28,8 +28,8 @@ const (
 	HTTPTimeoutS  = 30 * time.Second // 客户端超时 ≥ hold+10s（规格 §5.3）
 	FrameTimeoutS = 30 * time.Second // 单帧上传超时
 	EnrollTimeS   = 30 * time.Second
-	ConnectTimeS  = 10 * time.Second
-	WSOpenTimeS   = 12 * time.Second
+	ConnectTimeS  = 6 * time.Second
+	WSOpenTimeS   = 6 * time.Second
 	WSMaxMessageB = 16 * 1024 * 1024
 )
 
@@ -123,6 +123,18 @@ func (c *Client) currentBase() string {
 		c.baseIndex = 0
 	}
 	return c.baseURLs[c.baseIndex]
+}
+
+// preferBase 并发连线路胜出后把首选线路切到成功的那条（0.3.43）。
+func (c *Client) preferBase(base string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for index, item := range c.baseURLs {
+		if item == base {
+			c.baseIndex = index
+			return
+		}
+	}
 }
 
 // Headers 协议请求头（link.py:1718-1727）。

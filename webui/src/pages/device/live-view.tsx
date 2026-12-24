@@ -197,6 +197,182 @@ function ControlModeToggle({
   );
 }
 
+const OBSF_MAGIC = [0x4f, 0x42, 0x53, 0x46] as const;
+const OBSF_HEADER_BYTES = 10;
+const KEYFRAME_REQUEST_MIN_MS = 600;
+
+interface ControlContainerTile {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  offset: number;
+  length: number;
+}
+
+interface ControlContainer {
+  seq: number;
+  base: number;
+  width: number;
+  height: number;
+  hasFull: boolean;
+  fullLen: number;
+  bodyStart: number;
+  tiles: ControlContainerTile[];
+}
+
+type DecodedFrameImage = ImageBitmap | HTMLImageElement;
+
+function hasObsfMagic(bytes: Uint8Array): boolean {
+  return (
+    bytes.length >= OBSF_HEADER_BYTES &&
+    bytes[0] === OBSF_MAGIC[0] &&
+    bytes[1] === OBSF_MAGIC[1] &&
+    bytes[2] === OBSF_MAGIC[2] &&
+    bytes[3] === OBSF_MAGIC[3]
+  );
+}
+
+/** 解析 0.3.43 分块增量容器头（与 agent core/control_frame.py 同格式）。 */
+function parseControlContainer(bytes: Uint8Array): ControlContainer | null {
+  if (!hasObsfMagic(bytes) || bytes[4] !== 1) return null;
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const headerLen = view.getUint32(6, false);
+  if (headerLen <= 0 || headerLen > 64 * 1024 || bytes.length < OBSF_HEADER_BYTES + headerLen) return null;
+  const bodyStart = OBSF_HEADER_BYTES + headerLen;
+  try {
+    const header = JSON.parse(new TextDecoder("utf-8").decode(bytes.subarray(OBSF_HEADER_BYTES, bodyStart))) as Record<
+      string,
+      unknown
+    >;
+    if (!header || header.v !== 1) return null;
+    const seq = Number(header.seq);
+    const base = Number(header.base);
+    const width = Number(header.w);
+    const height = Number(header.h);
+    const fullLen = Number(header.fl ?? 0);
+    if (
+      !Number.isFinite(seq) ||
+      !Number.isFinite(base) ||
+      !Number.isFinite(width) ||
+      !Number.isFinite(height) ||
+      !Number.isFinite(fullLen) ||
+      width <= 0 ||
+      height <= 0 ||
+      fullLen < 0 ||
+      bodyStart + fullLen > bytes.length
+    ) {
+      return null;
+    }
+    const rawTiles = Array.isArray(header.tiles) ? header.tiles : [];
+    const tiles: ControlContainerTile[] = [];
+    const bodyEnd = bytes.length - bodyStart;
+    for (const raw of rawTiles) {
+      if (!Array.isArray(raw) || raw.length !== 6) return null;
+      const [x, y, w, h, offset, length] = raw.map((value) => Number(value));
+      if (
+        !Number.isFinite(x) ||
+        !Number.isFinite(y) ||
+        !Number.isFinite(w) ||
+        !Number.isFinite(h) ||
+        !Number.isFinite(offset) ||
+        !Number.isFinite(length) ||
+        x < 0 ||
+        y < 0 ||
+        w <= 0 ||
+        h <= 0 ||
+        x + w > width ||
+        y + h > height ||
+        offset < fullLen ||
+        length <= 0 ||
+        offset + length > bodyEnd
+      ) {
+        return null;
+      }
+      tiles.push({ x, y, w, h, offset, length });
+    }
+    const hasFull = (bytes[5] & 1) !== 0;
+    if (hasFull ? fullLen <= 0 : fullLen !== 0 || tiles.length === 0) return null;
+    return { seq, base, width, height, hasFull, fullLen, bodyStart, tiles };
+  } catch {
+    return null;
+  }
+}
+
+async function readBlobBytes(blob: Blob): Promise<Uint8Array> {
+  if (typeof blob.arrayBuffer === "function") {
+    return new Uint8Array(await blob.arrayBuffer());
+  }
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      if (reader.result instanceof ArrayBuffer) {
+        resolve(new Uint8Array(reader.result));
+      } else {
+        reject(new Error("无法读取画面帧"));
+      }
+    };
+    reader.onerror = () => reject(reader.error ?? new Error("无法读取画面帧"));
+    reader.readAsArrayBuffer(blob);
+  });
+}
+
+function decodeImageWithElement(blob: Blob): Promise<HTMLImageElement> {
+  return new Promise((resolve, reject) => {
+    const url = URL.createObjectURL(blob);
+    const image = new Image();
+    image.onload = () => {
+      URL.revokeObjectURL(url);
+      resolve(image);
+    };
+    image.onerror = () => {
+      URL.revokeObjectURL(url);
+      reject(new Error("画面帧解码失败"));
+    };
+    image.src = url;
+  });
+}
+
+async function decodeFrameImage(blob: Blob): Promise<DecodedFrameImage> {
+  if (typeof createImageBitmap === "function") {
+    try {
+      return await createImageBitmap(blob);
+    } catch {
+      /* 某些 WebView 的 createImageBitmap 对 JPEG 支持不全，退回 <img> 解码 */
+    }
+  }
+  return decodeImageWithElement(blob);
+}
+
+function closeDecodedImage(image: DecodedFrameImage): void {
+  if (typeof ImageBitmap !== "undefined" && image instanceof ImageBitmap) image.close();
+}
+
+function decodedImageSize(image: DecodedFrameImage): { width: number; height: number } {
+  if (image instanceof HTMLImageElement) {
+    return { width: image.naturalWidth, height: image.naturalHeight };
+  }
+  return { width: image.width, height: image.height };
+}
+
+/** 4409 等关闭码的真实原因文案（0.3.43：不再把所有 4409 都写成“仅轮询”）。 */
+function closeMessage(code: number, reason: string): string {
+  if (code === 4408) return "控制会话已到期，请重新开始。";
+  if (code === 4410) return "控制会话已撤销。";
+  if (code === 4411) return reason ? `受控端已结束实时控制（${reason}）` : "受控端已结束实时控制。";
+  if (code === 4409) {
+    if (reason === "no realtime channel" || reason === "agent cannot stream control") {
+      return "受控端当前没有实时通道，实时控制不可用。";
+    }
+    if (reason === "agent unreachable") return "受控端链路不可达，实时控制已结束。";
+    if (reason === "realtime channel lost") return "实时链路已中断，控制会话已结束。";
+    if (reason === "control channel closed") return "控制通道已关闭，实时控制已结束。";
+    return reason ? `实时通道已关闭（${reason}）` : "实时通道已关闭，实时控制不可用。";
+  }
+  if (code === 1000) return "控制会话已结束";
+  return reason ? `控制会话已结束（${reason}）` : "控制会话已结束";
+}
+
 /**
  * Real-time control.
  *
@@ -218,7 +394,7 @@ export function LiveView({ device }: Props) {
   const [status, setStatus] = useState<ControlStatus>("idle");
   const [message, setMessage] = useState("");
   const [session, setSession] = useState<ControlSession | null>(null);
-  const [frameUrl, setFrameUrl] = useState("");
+  const [hasFrame, setHasFrame] = useState(false);
   const [natural, setNatural] = useState({ width: 0, height: 0 });
   const [fps, setFps] = useState(0);
   const [rttMs, setRttMs] = useState<number | null>(null);
@@ -246,7 +422,12 @@ export function LiveView({ device }: Props) {
   // W1: 卸载检查。世代号在 effect 清理里会推进，这里再保留一个显式的
   // "已卸载" 标记，异步返回后双重确认。
   const mountedRef = useRef(true);
-  const lastUrlRef = useRef("");
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  // 0.3.43：分块增量渲染状态——异步解码串行链、当前基底序号、关键帧请求限频。
+  const renderGenRef = useRef(0);
+  const renderChainRef = useRef<Promise<void>>(Promise.resolve());
+  const lastSeqRef = useRef(0);
+  const lastKeyframeReqRef = useRef(0);
   const lastMoveRef = useRef(0);
   const frameCountRef = useRef(0);
   const pingAtRef = useRef(0);
@@ -447,16 +628,20 @@ export function LiveView({ device }: Props) {
         // Best-effort cleanup; the server also expires the grant on its own.
         void api.revokeControl(uid, active.token).catch(() => undefined);
       }
-      if (lastUrlRef.current) {
-        URL.revokeObjectURL(lastUrlRef.current);
-        lastUrlRef.current = "";
-      }
+      renderGenRef.current += 1;
+      renderChainRef.current = Promise.resolve();
+      lastSeqRef.current = 0;
       // keepMounted 下切换设备时组件不重挂载：清掉上一台的画面尺寸与 RTT，
-      // 否则下一台的第一帧 onLoad 之前，指针坐标仍按旧设备宽高比换算
+      // 否则下一台的第一帧绘制之前，指针坐标仍按旧设备宽高比换算
       // （会点到错误位置），RTT 也显示上一台的值。
       setNatural({ width: 0, height: 0 });
       setRttMs(null);
-      setFrameUrl("");
+      const canvas = canvasRef.current;
+      if (canvas) {
+        const ctx = canvas.getContext("2d");
+        if (ctx) ctx.clearRect(0, 0, canvas.width, canvas.height);
+      }
+      setHasFrame(false);
       setFps(0);
       setStatus(nextMessage ? "closed" : "idle");
       setMessage(nextMessage);
@@ -524,6 +709,139 @@ export function LiveView({ device }: Props) {
     return () => window.clearInterval(timer);
   }, [status]);
 
+  const requestKeyframe = (socket: WebSocket): void => {
+    const now = performance.now();
+    if (now - lastKeyframeReqRef.current < KEYFRAME_REQUEST_MIN_MS) return;
+    lastKeyframeReqRef.current = now;
+    if (socket.readyState === WebSocket.OPEN) {
+      socket.send(JSON.stringify({ type: "keyframe" }));
+    }
+  };
+
+  /**
+   * 0.3.43：把一帧二进制载荷画到常驻 Canvas 上。
+   * - OBSF FULL：整帧重绘并作为新基底（可附带合并后的补丁格子）；
+   * - OBSF delta：仅当序号接得上上一帧时逐格叠加，否则请求整帧关键帧；
+   * - 裸 JPEG：兼容旧受控端的整帧路径。
+   * 所有帧经 renderChainRef 串行解码，避免异步乱序把旧帧盖到新帧上。
+   */
+  const applyFrameBlob = async (blob: Blob, socket: WebSocket, generation: number): Promise<void> => {
+    const canvas = canvasRef.current;
+    const ctx = canvas?.getContext("2d");
+    if (!canvas || !ctx) return;
+    const stale = () =>
+      renderGenRef.current !== generation || socketRef.current !== socket || !mountedRef.current;
+    const bytes = await readBlobBytes(blob);
+    if (stale()) return;
+
+    if (hasObsfMagic(bytes)) {
+      const container = parseControlContainer(bytes);
+      if (!container) {
+        requestKeyframe(socket);
+        return;
+      }
+      const drawTiles = async (): Promise<boolean> => {
+        for (const tile of container.tiles) {
+          const start = container.bodyStart + tile.offset;
+          const tileBlob = new Blob([bytes.slice(start, start + tile.length)], { type: "image/jpeg" });
+          const image = await decodeFrameImage(tileBlob);
+          try {
+            if (stale()) return false;
+            ctx.drawImage(image as CanvasImageSource, tile.x, tile.y, tile.w, tile.h);
+          } finally {
+            closeDecodedImage(image);
+          }
+        }
+        return true;
+      };
+
+      if (container.hasFull) {
+        if (canvas.width !== container.width || canvas.height !== container.height) {
+          canvas.width = container.width;
+          canvas.height = container.height;
+        } else {
+          ctx.clearRect(0, 0, canvas.width, canvas.height);
+        }
+        try {
+          const fullBlob = new Blob(
+            [bytes.slice(container.bodyStart, container.bodyStart + container.fullLen)],
+            { type: "image/jpeg" },
+          );
+          const image = await decodeFrameImage(fullBlob);
+          try {
+            if (stale()) return;
+            ctx.drawImage(image as CanvasImageSource, 0, 0, container.width, container.height);
+          } finally {
+            closeDecodedImage(image);
+          }
+        } catch {
+          requestKeyframe(socket);
+          return;
+        }
+        try {
+          if (!(await drawTiles())) return;
+        } catch {
+          requestKeyframe(socket);
+          return;
+        }
+        lastSeqRef.current = container.seq;
+        setNatural((prev) =>
+          prev.width === container.width && prev.height === container.height
+            ? prev
+            : { width: container.width, height: container.height },
+        );
+        setHasFrame(true);
+        frameCountRef.current += 1;
+        return;
+      }
+
+      if (
+        lastSeqRef.current !== container.base ||
+        canvas.width !== container.width ||
+        canvas.height !== container.height
+      ) {
+        requestKeyframe(socket);
+        return;
+      }
+      try {
+        if (!(await drawTiles())) return;
+      } catch {
+        requestKeyframe(socket);
+        return;
+      }
+      lastSeqRef.current = container.seq;
+      frameCountRef.current += 1;
+      return;
+    }
+
+    // 旧版受控端裸 JPEG：整帧解码重绘，并重置增量基底序号。
+    try {
+      const image = await decodeFrameImage(blob);
+      try {
+        if (stale()) return;
+        const size = decodedImageSize(image);
+        if (!size.width || !size.height) return;
+        if (canvas.width !== size.width || canvas.height !== size.height) {
+          canvas.width = size.width;
+          canvas.height = size.height;
+        } else {
+          ctx.clearRect(0, 0, canvas.width, canvas.height);
+        }
+        ctx.drawImage(image as CanvasImageSource, 0, 0, size.width, size.height);
+        lastSeqRef.current = 0;
+        setNatural((prev) =>
+          prev.width === size.width && prev.height === size.height ? prev : { width: size.width, height: size.height },
+        );
+        setHasFrame(true);
+        frameCountRef.current += 1;
+      } finally {
+        closeDecodedImage(image);
+      }
+    } catch {
+      /* 单帧损坏不应结束会话 */
+    }
+  };
+
   const start = async () => {
     const video = mode === "video";
     const blocked = video ? issue : padIssue;
@@ -579,11 +897,17 @@ export function LiveView({ device }: Props) {
       let ready = false;
 
       const openSocket = (): void => {
+        // 0.3.43：服务端只在观看端声明 delta=1 时协商分块增量；旧缓存前端不带
+        // 此参数仍走全量 JPEG，新前端也可兼容不发容器的旧受控端。
         const socket = new WebSocket(
-          `${origins[originIndex]}${grant.ws_path}?token=${encodeURIComponent(grant.token)}`,
+          `${origins[originIndex]}${grant.ws_path}?token=${encodeURIComponent(grant.token)}&delta=1`,
         );
         socket.binaryType = "blob";
         socketRef.current = socket;
+        const renderGeneration = ++renderGenRef.current;
+        renderChainRef.current = Promise.resolve();
+        lastSeqRef.current = 0;
+        lastKeyframeReqRef.current = 0;
         // 握手看的是服务端 ready 帧；9 秒没等到就视为该域名不可用。
         const handshakeTimeout = window.setTimeout(() => {
           if (!ready) socket.close();
@@ -610,12 +934,9 @@ export function LiveView({ device }: Props) {
             return;
           }
           const blob = event.data as Blob;
-          const nextUrl = URL.createObjectURL(blob);
-          const previous = lastUrlRef.current;
-          lastUrlRef.current = nextUrl;
-          setFrameUrl(nextUrl);
-          if (previous) window.setTimeout(() => URL.revokeObjectURL(previous), 1500);
-          frameCountRef.current += 1;
+          renderChainRef.current = renderChainRef.current
+            .then(() => applyFrameBlob(blob, socket, renderGeneration))
+            .catch(() => undefined);
         };
 
         socket.onclose = (event) => {
@@ -636,14 +957,13 @@ export function LiveView({ device }: Props) {
           // W4：断线后补发不了任何帧（send 是 no-op），但必须清空本地按下
           // 状态，否则重连后第一次按键会被当成 repeat 吞掉。
           releaseAllInputs();
+          renderGenRef.current += 1;
+          lastSeqRef.current = 0;
+          setHasFrame(false);
           setSession(null);
           setFps(0);
           setStatus(event.code === 4409 ? "error" : "closed");
-          setMessage(
-            event.code === 4409
-              ? "受控端当前没有实时通道，实时控制不可用（会显示为“仅轮询”）。"
-              : "控制会话已结束",
-          );
+          setMessage(closeMessage(event.code, event.reason || ""));
         };
 
         socket.onerror = () => {
@@ -1581,25 +1901,19 @@ export function LiveView({ device }: Props) {
             aria-label="实时画面与输入区域"
           >
             <FrameStage className="h-full w-full">
-              {frameUrl ? (
-                <img
-                  src={frameUrl}
-                  alt="实时画面"
-                  draggable={false}
-                  className="block h-full w-full object-contain"
-                  onLoad={(event) => {
-                    const image = event.currentTarget;
-                    setNatural({ width: image.naturalWidth, height: image.naturalHeight });
-                  }}
-                />
-              ) : (
+              <canvas
+                ref={canvasRef}
+                aria-label="实时画面"
+                className={cn("block h-full w-full object-contain", !hasFrame && "hidden")}
+              />
+              {!hasFrame ? (
                 <div className="flex h-full w-full flex-col items-center justify-center bg-muted px-3 text-center">
                   <MousePointer2 className={cn("shrink-0 text-faint", watch ? "size-5" : "size-6")} aria-hidden />
                   <p className="mt-2 break-words text-sm text-muted-foreground">
                     {status === "idle" ? "点击“开始实时控制”建立会话" : message || "等待画面…"}
                   </p>
                 </div>
-              )}
+              ) : null}
             </FrameStage>
           </div>
           )}

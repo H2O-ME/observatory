@@ -50,6 +50,7 @@ from .config import (
     Clock,
     new_boot_id,
 )
+from .control_frame import merge_containers
 from .envelope import (
     BATCH_MAX_ITEMS,
     Envelope,
@@ -79,7 +80,7 @@ HTTP_HOLD_S: Final[float] = 20.0
 HTTP_TIMEOUT_S: Final[float] = 30.0
 FRAME_TIMEOUT_S: Final[float] = 45.0
 ENROLL_TIMEOUT_S: Final[float] = 30.0
-CONNECT_TIMEOUT_S: Final[float] = 10.0
+CONNECT_TIMEOUT_S: Final[float] = 6.0
 
 #: 安装包下载（0.3.26 还 0.3.17 的账）：全线路轮换失败后整体重试的轮数与退避
 #: 基数（第 n 轮重试前退避 ``DOWNLOAD_BACKOFF_S * (n-1)`` 秒）。校园网差线路拉
@@ -91,7 +92,7 @@ DOWNLOAD_BACKOFF_S: Final[float] = 4.0
 #: 整体 timeout=300s，线路中途停摆要干等 5 分钟才知道失败。
 DOWNLOAD_READ_TIMEOUT_S: Final[float] = 30.0
 
-WS_OPEN_TIMEOUT_S: Final[float] = 12.0
+WS_OPEN_TIMEOUT_S: Final[float] = 6.0
 WS_MAX_MESSAGE_BYTES: Final[int] = 16 * 1024 * 1024
 
 #: WS 关闭码（W1 服务端语义）：4401 令牌失效需重注册；4410 设备已卸载（终态，
@@ -261,6 +262,14 @@ class CarrierChange:
         }
 
 
+@dataclass(frozen=True, slots=True)
+class _PendingControl:
+    """尚未写出的控制帧（0.3.43：存 payload 以便增量容器按 seq/base 合并）。"""
+
+    ts_ms: int
+    payload: bytes
+
+
 # ------------------------------------------------------ websockets 适配 ---
 def _ws_connect_factory() -> tuple[Callable[..., Any], str]:
     """返回 ``(connect, 头参数名)``；兼容 websockets 13/14/15 三种 API。"""
@@ -407,7 +416,7 @@ class Link:
         #: 会把 keepalive pong 堵在 TCP 队列里 >20s，服务端按 ping 超时踢掉整条
         #: WS（真机 1011 keepalive ping timeout → 控制流断 + 降级轮询）。改为
         #: 每会话单槽最新帧 + 独立写任务：拥塞时丢旧帧保新帧，发送带超时上限。
-        self._ctrl_pending: dict[str, bytes] = {}
+        self._ctrl_pending: dict[str, _PendingControl] = {}
         self._ctrl_tasks: dict[str, asyncio.Task[Any]] = {}
         #: 每会话最多一帧在途（0.3.28）。写缓冲未排空前绝不再写下一帧；否则
         #: 超时后继续写会让帧在 socket 缓冲里无界堆积，keepalive ping 被挤在
@@ -648,13 +657,18 @@ class Link:
             log.debug("当前载体 %s 不支持二进制控制帧，丢弃 session=%s", self._carrier, session)
             return False
         now_ms = int(ts_ms) if ts_ms is not None else self._clock.device_now_ms()
-        blob = encode_binary({"t": "ctrl", "session": str(session), "ts_ms": now_ms}, payload)
-        if session in self._ctrl_pending:
+        previous = self._ctrl_pending.get(session)
+        if previous is not None:
             # 上一帧还在路上：用最新帧替换陈旧帧（画面只该看到最后一帧）。
             self._ctrl_dropped += 1
             if self._ctrl_dropped % 40 == 1:
                 log.warning("控制流拥塞，丢弃过期帧累计 %s（保最新帧）", self._ctrl_dropped)
-        self._ctrl_pending[session] = blob
+            # 0.3.43：增量容器不能直接覆盖——把旧的未发补丁与新的合并成
+            # 一条等价容器（同时最多只压缩到一格新基底+最新补丁）。
+            merged = merge_containers(previous.payload, payload)
+            if merged is not None:
+                payload = merged
+        self._ctrl_pending[session] = _PendingControl(ts_ms=now_ms, payload=payload)
         task = self._ctrl_tasks.get(session)
         if task is None or task.done():
             task = asyncio.create_task(self._ctrl_writer(session), name=f"observatory-ctrl-{session[:8]}")
@@ -678,14 +692,18 @@ class Link:
                     # 排空后循环重取，永远只发最新一帧。
                     await asyncio.wait({inflight})
                     continue
-                blob = self._ctrl_pending.pop(session, None)
-                if blob is None:
+                pending = self._ctrl_pending.pop(session, None)
+                if pending is None:
                     return
                 ws = self._ws
                 if ws is None or self._carrier != "ws":
                     self._ctrl_dropped += 1
                     return
                 try:
+                    blob = encode_binary(
+                        {"t": "ctrl", "session": str(session), "ts_ms": pending.ts_ms},
+                        pending.payload,
+                    )
                     # 0.3.27：**绝不取消**底层 ws.send。websockets 在写缓冲已满
                     # 时被取消会把整条连接判死。超时只放弃等待，发送任务继续；
                     # 连接真死了由载体循环/keepalive 负责收尾。
@@ -1199,7 +1217,13 @@ class Link:
         )
 
     async def _open_ws(self) -> Any:
-        """连接 WS 载体；按线路列表轮换（连接层失败才轮换，401/410 不轮换）。"""
+        """连接 WS 载体；多线路并发尝试，首个成功者胜出（0.3.43）。
+
+        旧实现串行逐条等 open_timeout：一条 DNS 立即失败后，另一条校网不可达
+        要干等 12s，再加快速重试/降级 HTTP，恢复能拖到 47s。并发尝试让总耗时
+        从"各线路超时之和"降到"最慢线路超时/最快线路成功"，且超时降到 6s。
+        连接层失败才换线路，401/410 不轮换；单线路保持原有顺序语义。
+        """
 
         if not self._base_urls:
             raise LinkUnavailable("没有配置服务器线路，无法连接 WS")
@@ -1219,9 +1243,11 @@ class Link:
         }
         if self._ssl_context is not None:
             kwargs["ssl"] = self._ssl_context
-        last_error: BaseException | None = None
-        for _ in range(max(1, len(self._base_urls))):
-            url = self._ws_url(self._base_urls[self._base_index])
+        bases = list(self._base_urls)
+        ordered = [bases[(self._base_index + offset) % len(bases)] for offset in range(len(bases))]
+
+        if len(ordered) == 1:
+            url = self._ws_url(ordered[0])
             try:
                 log.info("连接 WebSocket 载体: %s", url)
                 return await factory(url, **kwargs)
@@ -1231,10 +1257,60 @@ class Link:
                 mapped = _map_ws_error(exc)
                 if not mapped.retryable:
                     raise mapped from exc
-                last_error = exc
                 log.warning("WS 线路 %s 不可用: %s", url, mapped)
-                self._rotate_base()
-        raise LinkUnavailable(f"WS 全部线路不可达: {last_error}")
+                raise LinkUnavailable(f"WS 全部线路不可达: {exc}") from exc
+
+        async def attempt(base: str) -> Any:
+            url = self._ws_url(base)
+            log.info("连接 WebSocket 载体（并发）: %s", url)
+            try:
+                return await factory(url, **kwargs)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001
+                mapped = _map_ws_error(exc)
+                if not mapped.retryable:
+                    raise mapped from exc
+                log.warning("WS 线路 %s 不可用: %s", url, mapped)
+                return exc
+
+        tasks = {
+            base: asyncio.create_task(attempt(base), name=f"observatory-ws-connect-{index}")
+            for index, base in enumerate(ordered)
+        }
+        pending: set[asyncio.Task[Any]] = set(tasks.values())
+        retryable_errors: list[BaseException] = []
+        try:
+            while pending:
+                done, pending = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
+                for base in ordered:
+                    task = tasks[base]
+                    if task not in done:
+                        continue
+                    error = task.exception()
+                    if error is None:
+                        ws = task.result()
+                        for other in pending:
+                            other.cancel()
+                        if pending:
+                            await asyncio.gather(*pending, return_exceptions=True)
+                        self._base_index = bases.index(base)
+                        return ws
+                    if isinstance(error, LinkError) and not error.retryable:
+                        for other in pending:
+                            other.cancel()
+                        if pending:
+                            await asyncio.gather(*pending, return_exceptions=True)
+                        raise error
+                    retryable_errors.append(error if error is not None else RuntimeError("WS 连接失败"))
+            last_error = retryable_errors[-1] if retryable_errors else RuntimeError("WS 连接失败")
+            raise LinkUnavailable(f"WS 全部线路不可达: {last_error}") from last_error
+        finally:
+            for task in tasks.values():
+                if not task.done():
+                    task.cancel()
+            if any(not task.done() for task in tasks.values()):
+                await asyncio.gather(*tasks.values(), return_exceptions=True)
 
     def _ws_url(self, base: str) -> str:
         if base.startswith("https://"):

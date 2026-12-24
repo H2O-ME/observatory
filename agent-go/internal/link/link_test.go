@@ -13,6 +13,7 @@ import (
 
 	"github.com/gorilla/websocket"
 
+	"github.com/H2O-ME/observatory/agent-go/internal/controlframe"
 	"github.com/H2O-ME/observatory/agent-go/internal/envelope"
 	"github.com/H2O-ME/observatory/agent-go/internal/state"
 )
@@ -448,4 +449,46 @@ func TestLinkSendControlFrameBinaryOverWS(t *testing.T) {
 	}
 	cancel()
 	link.Close()
+}
+
+func TestLinkControlSlotMergesDeltaFrames(t *testing.T) {
+	l := &Link{carrier: "ws", ctrlWake: newWake()}
+	full, err := controlframe.Encode(1, 0, 128, 64, 1, []byte("FULL"), nil)
+	if err != nil {
+		t.Fatalf("整帧编码失败: %v", err)
+	}
+	d2, err := controlframe.Encode(2, 1, 128, 64, 2, nil, []controlframe.Tile{{X: 0, Y: 0, W: 64, H: 64, Data: []byte("T2")}})
+	if err != nil {
+		t.Fatalf("补丁2编码失败: %v", err)
+	}
+	d3, err := controlframe.Encode(3, 2, 128, 64, 3, nil, []controlframe.Tile{
+		{X: 0, Y: 0, W: 64, H: 64, Data: []byte("T3")},
+		{X: 64, Y: 0, W: 64, H: 64, Data: []byte("X3")},
+	})
+	if err != nil {
+		t.Fatalf("补丁3编码失败: %v", err)
+	}
+	if !l.SendControlFrame("s1", full, 1) || !l.SendControlFrame("s1", d2, 2) || !l.SendControlFrame("s1", d3, 3) {
+		t.Fatal("SendControlFrame 应被接受")
+	}
+	l.ctrlMu.Lock()
+	frame := l.ctrlSlot
+	l.ctrlMu.Unlock()
+	if frame == nil {
+		t.Fatal("单槽为空")
+	}
+	merged, err := controlframe.Decode(frame.payload)
+	if err != nil {
+		t.Fatalf("合并后容器解析失败: %v", err)
+	}
+	if !merged.IsFull() || merged.Seq != 3 || merged.Base != 0 || len(merged.Tiles) != 2 {
+		t.Fatalf("合并结果不符: %+v", merged)
+	}
+	got := map[[2]int]string{}
+	for _, tile := range merged.Tiles {
+		got[[2]int{tile.X, tile.Y}] = string(tile.Data)
+	}
+	if got[[2]int{0, 0}] != "T3" || got[[2]int{64, 0}] != "X3" {
+		t.Fatalf("格子合并不符: %v", got)
+	}
 }

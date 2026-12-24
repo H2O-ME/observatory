@@ -51,6 +51,7 @@ func main() {
 	controlQuality := flag.Int("control-quality", 40, "（内部）控制帧 JPEG 质量")
 	controlMaxWidth := flag.Int("control-max-width", 1024, "（内部）控制帧最长边像素")
 	controlVideo := flag.Bool("control-video", true, "（内部）是否采集控制画面（触控板模式为 false）")
+	controlDelta := flag.Bool("control-delta", false, "（内部）是否输出分块增量控制帧")
 	controlLeaseMS := flag.Int64("control-lease-ms", 600000, "（内部）控制租约毫秒（兜底自动释放按键）")
 	// 更新/卸载 helper（内部参数；由 agent 自身 detached 拉起）。
 	updateHelper := flag.String("update-helper", "", "（内部）待应用的更新目录")
@@ -75,6 +76,7 @@ func main() {
 			MaxWidth: *controlMaxWidth,
 			Video:    *controlVideo,
 			LeaseMS:  *controlLeaseMS,
+			Delta:    *controlDelta,
 		}, os.Stdin, os.Stdout, os.Stderr)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "控制 helper 退出：%v\n", err)

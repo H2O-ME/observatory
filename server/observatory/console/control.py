@@ -502,11 +502,15 @@ async def control_socket(websocket: WebSocket, uid: str) -> None:
             )
     except Exception:  # noqa: BLE001 - 审计失败不能中断观看
         log.warning("control view_started audit failed")
+    # 0.3.43：观看端声明支持 OBSF 分块增量容器时才向受控端协商 delta，
+    # 旧缓存 WebUI / 旧受控端继续走全量 JPEG（互不破坏）。
+    want_delta = websocket.query_params.get("delta", "").strip().lower() in {"1", "true", "yes", "on"}
     await websocket.send_json(
         {
             "type": "ready",
             "fps": grant.fps,
             "quality": grant.quality,
+            "delta": bool(want_delta and grant.video),
             "expires_at_ms": grant.expires_at_ms,
             "server_time_ms": now_ms(),
         }
@@ -520,6 +524,7 @@ async def control_socket(websocket: WebSocket, uid: str) -> None:
             "fps": grant.fps,
             "quality": grant.quality,
             "video": grant.video,
+            "delta": bool(want_delta and grant.video),
             "ttl_s": max(1, (grant.expires_at_ms - now_ms()) // 1000),
         },
     )
@@ -591,6 +596,10 @@ async def control_socket(websocket: WebSocket, uid: str) -> None:
                 elif kind == "ping":
                     async with grant.send_lock:
                         await websocket.send_json({"type": "pong", "server_time_ms": now_ms()})
+                elif kind == "keyframe":
+                    # 0.3.43：增量链断裂（丢帧/解码失败）→ 受控端下一帧发整帧。
+                    if grant.video:
+                        await send_input({"session": grant.token, "action": "keyframe"})
             elif message.get("bytes"):
                 # Old browsers forwarded raw binary control frames; the legacy
                 # bridge must pass them through unchanged, the v3 session carries

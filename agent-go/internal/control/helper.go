@@ -17,12 +17,23 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"fmt"
+	"image"
 	"io"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/H2O-ME/observatory/agent-go/internal/capture"
+	"github.com/H2O-ME/observatory/agent-go/internal/controlframe"
+)
+
+// 0.3.43：分块增量参数（与 Python capture.py 对齐）。
+const (
+	controlTileDiffThreshold = 12
+	controlFullTileRatio     = 0.30
+	controlFullTileFloor     = 4
+	controlFullRefresh       = 20 * time.Second
 )
 
 // HelperOptions 控制 helper 的启动参数（全部经命令行从服务进程传入）。
@@ -32,6 +43,8 @@ type HelperOptions struct {
 	MaxWidth int
 	Video    bool
 	LeaseMS  int64
+	// Delta=true 时输出 OBSF 分块增量容器；false 保持旧版裸 JPEG。
+	Delta bool
 }
 
 // readerExitWait 收尾时等输入读取协程退出的上限：它正常情况下瞬间退出，
@@ -54,6 +67,7 @@ func RunHelper(opts HelperOptions, stdin io.Reader, stdout io.Writer, stderr io.
 		opts.Quality = 95
 	}
 	state := NewInputState()
+	var forceFull atomic.Bool
 	stopCh := make(chan struct{})
 	var stopOnce sync.Once
 	stop := func() {
@@ -85,8 +99,13 @@ func RunHelper(opts HelperOptions, stdin io.Reader, stdout io.Writer, stderr io.
 				fmt.Fprintf(stderr, "input json error: %v\n", err)
 				continue
 			}
-			if toString(ev["control"]) == "stop" {
+			switch toString(ev["control"]) {
+			case "stop":
 				return
+			case "keyframe":
+				// 0.3.43：浏览器要求整帧刷新（增量链断裂/解码失败）。
+				forceFull.Store(true)
+				continue
 			}
 			if !state.HandleEvent(ev) {
 				fmt.Fprintf(stderr, "input event not handled: kind=%v action=%v\n", ev["kind"], ev["action"])
@@ -120,7 +139,7 @@ func RunHelper(opts HelperOptions, stdin io.Reader, stdout io.Writer, stderr io.
 
 	var err error
 	if opts.Video {
-		err = captureLoop(opts, stopCh, stdout, stderr)
+		err = captureLoop(opts, stopCh, stdout, stderr, &forceFull)
 	} else {
 		<-stopCh
 	}
@@ -153,10 +172,127 @@ func releaseAllWithRetry(state *InputState, attempts int) {
 	}
 }
 
+// deltaEncoder 维护上一帧与序号，把连续帧编码成 OBSF 整帧/补丁容器。
+type deltaEncoder struct {
+	prev     *image.RGBA
+	seq      int
+	lastFull time.Time
+}
+
+// encodeFrame 返回 nil payload 表示画面无变化（调用方跳过发送、不推进序号）。
+func (d *deltaEncoder) encodeFrame(current *image.RGBA, quality int, force bool, now time.Time) ([]byte, error) {
+	bounds := current.Bounds()
+	width, height := bounds.Dx(), bounds.Dy()
+	needFull := force ||
+		d.prev == nil ||
+		d.seq <= 0 ||
+		d.prev.Bounds().Dx() != width ||
+		d.prev.Bounds().Dy() != height ||
+		(!d.lastFull.IsZero() && now.Sub(d.lastFull) >= controlFullRefresh)
+	var boxes []image.Rectangle
+	if !needFull {
+		boxes = dirtyTileRects(d.prev, current)
+		if len(boxes) == 0 {
+			return nil, nil
+		}
+		totalTiles := ((width + controlframe.TileSize - 1) / controlframe.TileSize) *
+			((height + controlframe.TileSize - 1) / controlframe.TileSize)
+		threshold := int(float64(totalTiles) * controlFullTileRatio)
+		if threshold < controlFullTileFloor {
+			threshold = controlFullTileFloor
+		}
+		if len(boxes) > threshold {
+			needFull = true
+		}
+	}
+	newSeq := d.seq + 1
+	tsMS := now.UnixMilli()
+	var payload []byte
+	if needFull {
+		full, err := capture.EncodeJPEG(current, quality)
+		if err != nil {
+			return nil, err
+		}
+		payload, err = controlframe.Encode(newSeq, 0, width, height, tsMS, full, nil)
+		if err != nil {
+			return nil, err
+		}
+		d.lastFull = now
+	} else {
+		tiles := make([]controlframe.Tile, 0, len(boxes))
+		for _, rect := range boxes {
+			data, err := capture.EncodeJPEG(current.SubImage(rect), quality)
+			if err != nil {
+				return nil, err
+			}
+			tiles = append(tiles, controlframe.Tile{
+				X:    rect.Min.X - bounds.Min.X,
+				Y:    rect.Min.Y - bounds.Min.Y,
+				W:    rect.Dx(),
+				H:    rect.Dy(),
+				Data: data,
+			})
+		}
+		var err error
+		payload, err = controlframe.Encode(newSeq, d.seq, width, height, tsMS, nil, tiles)
+		if err != nil {
+			return nil, err
+		}
+	}
+	d.prev = current
+	d.seq = newSeq
+	return payload, nil
+}
+
+func dirtyTileRects(previous, current *image.RGBA) []image.Rectangle {
+	bounds := current.Bounds()
+	width, height := bounds.Dx(), bounds.Dy()
+	var dirty []image.Rectangle
+	for top := 0; top < height; top += controlframe.TileSize {
+		bottom := top + controlframe.TileSize
+		if bottom > height {
+			bottom = height
+		}
+		for left := 0; left < width; left += controlframe.TileSize {
+			right := left + controlframe.TileSize
+			if right > width {
+				right = width
+			}
+			if tileDiffers(previous, current, left, top, right, bottom) {
+				dirty = append(dirty, image.Rect(left, top, right, bottom))
+			}
+		}
+	}
+	return dirty
+}
+
+func tileDiffers(previous, current *image.RGBA, left, top, right, bottom int) bool {
+	pOff := (top-current.Rect.Min.Y)*current.Stride + (left-current.Rect.Min.X)*4
+	cOff := pOff
+	rowBytes := (right - left) * 4
+	for y := top; y < bottom; y++ {
+		for i := 0; i < rowBytes; i += 4 {
+			for ch := 0; ch < 3; ch++ {
+				diff := int(previous.Pix[pOff+i+ch]) - int(current.Pix[cOff+i+ch])
+				if diff < 0 {
+					diff = -diff
+				}
+				if diff >= controlTileDiffThreshold {
+					return true
+				}
+			}
+		}
+		pOff += previous.Stride
+		cOff += current.Stride
+	}
+	return false
+}
+
 // captureLoop 按固定帧率采屏并写出到 stdout；stopCh 关闭即返回。
-func captureLoop(opts HelperOptions, stopCh <-chan struct{}, stdout io.Writer, stderr io.Writer) error {
+func captureLoop(opts HelperOptions, stopCh <-chan struct{}, stdout io.Writer, stderr io.Writer, forceFull *atomic.Bool) error {
 	interval := time.Second / time.Duration(opts.FPS)
 	var capturer *capture.ScreenCapturer
+	var delta deltaEncoder
 	defer func() {
 		if capturer != nil {
 			capturer.Close()
@@ -181,22 +317,53 @@ func captureLoop(opts HelperOptions, stopCh <-chan struct{}, stdout io.Writer, s
 			}
 			capturer = c
 		}
-		jpegData, _, _, err := capturer.CaptureJPEG(opts.Quality)
-		if err != nil {
-			fmt.Fprintf(stderr, "capture frame failed: %v\n", err)
-			capturer.Close()
-			capturer = nil
-			if !sleepOrStop(stopCh, 500*time.Millisecond) {
-				return nil
+		var frameData []byte
+		if opts.Delta {
+			imageData, err := capturer.CaptureImage()
+			if err != nil {
+				fmt.Fprintf(stderr, "capture frame failed: %v\n", err)
+				capturer.Close()
+				capturer = nil
+				if !sleepOrStop(stopCh, 500*time.Millisecond) {
+					return nil
+				}
+				continue
 			}
-			continue
+			force := forceFull != nil && forceFull.Swap(false)
+			frameData, err = delta.encodeFrame(imageData, opts.Quality, force, time.Now())
+			if err != nil {
+				fmt.Fprintf(stderr, "encode delta frame failed: %v\n", err)
+				if !sleepOrStop(stopCh, 500*time.Millisecond) {
+					return nil
+				}
+				continue
+			}
+			if frameData == nil {
+				// 静止画面不占上行带宽；不推进序号。
+				if !sleepOrStop(stopCh, frameWait(interval, started)) {
+					return nil
+				}
+				continue
+			}
+		} else {
+			jpegData, _, _, err := capturer.CaptureJPEG(opts.Quality)
+			if err != nil {
+				fmt.Fprintf(stderr, "capture frame failed: %v\n", err)
+				capturer.Close()
+				capturer = nil
+				if !sleepOrStop(stopCh, 500*time.Millisecond) {
+					return nil
+				}
+				continue
+			}
+			frameData = jpegData
 		}
-		binary.BigEndian.PutUint32(header[:], uint32(len(jpegData)))
+		binary.BigEndian.PutUint32(header[:], uint32(len(frameData)))
 		if err := writeFull(stdout, header[:]); err != nil {
 			fmt.Fprintf(stderr, "stdout header write failed: %v\n", err)
 			return err
 		}
-		if err := writeFull(stdout, jpegData); err != nil {
+		if err := writeFull(stdout, frameData); err != nil {
 			fmt.Fprintf(stderr, "stdout frame write failed: %v\n", err)
 			return err
 		}

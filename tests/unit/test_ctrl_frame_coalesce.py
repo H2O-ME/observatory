@@ -9,6 +9,8 @@ from __future__ import annotations
 import asyncio
 
 from observatory_agent.core import link as link_mod
+from observatory_agent.core.control_frame import Tile, decode_container, encode_container
+from observatory_agent.core.envelope import decode_binary
 from observatory_agent.core.link import Link
 
 
@@ -112,6 +114,41 @@ def test_send_timeout_drops_frame_not_link(monkeypatch) -> None:
         assert "s1" not in link._ctrl_tasks
         # 关键：底层发送仍在进行，没有被 wait_for 取消。
         assert ws.send_cancelled is False
+
+    asyncio.run(scenario())
+
+
+def test_delta_containers_merge_in_pending_slot() -> None:
+    """0.3.43：拥塞单槽里两个未发增量必须合并成等价容器（base 仍接得上）。"""
+
+    async def scenario() -> None:
+        link = _make_link()
+        ws = _RecordingWS(delay_s=0.05)
+        link._ws = ws
+        link._carrier = "ws"
+        full = encode_container(seq=1, base=0, width=128, height=64, ts_ms=1, full=b"FULL")
+        d2 = encode_container(
+            seq=2, base=1, width=128, height=64, ts_ms=2, tiles=[Tile(0, 0, 64, 64, b"T2")]
+        )
+        d3 = encode_container(
+            seq=3,
+            base=2,
+            width=128,
+            height=64,
+            ts_ms=3,
+            tiles=[Tile(0, 0, 64, 64, b"T3"), Tile(64, 0, 64, 64, b"X3")],
+        )
+        assert await link.send_control_frame("s1", full, ts_ms=1)
+        await asyncio.sleep(0.02)  # 写任务取走 full 并开始慢发送
+        assert await link.send_control_frame("s1", d2, ts_ms=2)
+        assert await link.send_control_frame("s1", d3, ts_ms=3)
+        await asyncio.wait_for(link._ctrl_tasks["s1"], 2.0)
+        assert len(ws.sent) == 2
+        _, payload = decode_binary(ws.sent[1])
+        merged = decode_container(payload)
+        assert merged.seq == 3 and merged.base == 1 and not merged.is_full
+        data_by_pos = {(tile.x, tile.y): tile.data for tile in merged.tiles}
+        assert data_by_pos == {(0, 0): b"T3", (64, 0): b"X3"}
 
     asyncio.run(scenario())
 

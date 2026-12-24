@@ -110,10 +110,20 @@ func (c *ScreenCapturer) init(maxWidth int) error {
 // Size 返回当前输出图尺寸。
 func (c *ScreenCapturer) Size() (int, int) { return c.dstW, c.dstH }
 
-// CaptureJPEG 抓一帧并编码 JPEG。
-func (c *ScreenCapturer) CaptureJPEG(quality int) ([]byte, int, int, error) {
+// EncodeJPEG 把任意图像（含 SubImage 裁剪块）编码成 JPEG。
+func EncodeJPEG(img image.Image, quality int) ([]byte, error) {
+	quality = clampInt(quality, MinJPEGQuality, MaxJPEGQuality)
+	var buf bytes.Buffer
+	if err := jpeg.Encode(&buf, img, &jpeg.Options{Quality: quality}); err != nil {
+		return nil, fmt.Errorf("JPEG 编码失败: %w", err)
+	}
+	return buf.Bytes(), nil
+}
+
+// CaptureImage 抓一帧到 RGBA（控制流增量比较与 JPEG 编码共用）。
+func (c *ScreenCapturer) CaptureImage() (*image.RGBA, error) {
 	if c.closed || c.memDC == 0 {
-		return nil, 0, 0, fmt.Errorf("采屏器已关闭")
+		return nil, fmt.Errorf("采屏器已关闭")
 	}
 	var ok uintptr
 	if c.dstW != c.srcW || c.dstH != c.srcH {
@@ -134,7 +144,7 @@ func (c *ScreenCapturer) CaptureJPEG(quality int) ([]byte, int, int, error) {
 		)
 	}
 	if ok == 0 {
-		return nil, 0, 0, fmt.Errorf("BitBlt/StretchBlt 失败（桌面可能处于锁屏或安全桌面）")
+		return nil, fmt.Errorf("BitBlt/StretchBlt 失败（桌面可能处于锁屏或安全桌面）")
 	}
 	raw := unsafe.Slice((*byte)(c.bits), c.dstW*c.dstH*4)
 	img := image.NewRGBA(image.Rect(0, 0, c.dstW, c.dstH))
@@ -145,12 +155,20 @@ func (c *ScreenCapturer) CaptureJPEG(quality int) ([]byte, int, int, error) {
 		img.Pix[off+2] = raw[off+0]
 		img.Pix[off+3] = 255
 	}
-	quality = clampInt(quality, MinJPEGQuality, MaxJPEGQuality)
-	var buf bytes.Buffer
-	if err := jpeg.Encode(&buf, img, &jpeg.Options{Quality: quality}); err != nil {
-		return nil, 0, 0, fmt.Errorf("JPEG 编码失败: %w", err)
+	return img, nil
+}
+
+// CaptureJPEG 抓一帧并编码 JPEG。
+func (c *ScreenCapturer) CaptureJPEG(quality int) ([]byte, int, int, error) {
+	img, err := c.CaptureImage()
+	if err != nil {
+		return nil, 0, 0, err
 	}
-	return buf.Bytes(), c.dstW, c.dstH, nil
+	data, err := EncodeJPEG(img, quality)
+	if err != nil {
+		return nil, 0, 0, err
+	}
+	return data, c.dstW, c.dstH, nil
 }
 
 // Close 释放 GDI 资源（幂等）。

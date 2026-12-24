@@ -129,3 +129,21 @@ def test_uplink_cursor_acks_downlink_over_ws() -> None:
     after_heartbeat, after_pong = asyncio.run(scenario())
     assert after_heartbeat == 0, "heartbeat 的 last_ack_id 必须推进下行游标"
     assert after_pong == 0, "pong 的 last_ack_id 必须推进下行游标"
+
+
+def test_orphan_control_frame_requests_agent_stop() -> None:
+    """0.3.43：无观看者的迟到控制帧触发一次 control stop，止住旧控制租约泄漏。"""
+
+    session = _session()
+
+    async def scenario() -> tuple[int, list[dict[str, object]], int]:
+        await session.on_binary({"t": "ctrl", "session": "leaked-token"}, b"frame1")
+        await session.on_binary({"t": "ctrl", "session": "leaked-token"}, b"frame2")
+        pending = [env.body for env in session.outbox.pending()]
+        return session.stats()["control_dropped"], pending, len(pending)
+
+    dropped, pending, count = asyncio.run(scenario())
+    assert dropped == 2
+    assert count == 1, "同一 token 5 秒内只回一条 stop，避免刷屏"
+    assert pending[0]["action"] == "stop"
+    assert pending[0]["session"] == "leaked-token"

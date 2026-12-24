@@ -88,7 +88,10 @@ func wsURL(base string) string {
 	}
 }
 
-// openWS 连接 WS 载体；按线路列表轮换（连接层失败才轮换，401/410 不轮换）。
+// openWS 并发连接所有候选线路，首个成功者胜出（0.3.43）。
+// 旧实现串行等每条线路 12s：一条 DNS 立即失败后，另一条校网不可达还要再等
+// 12s，加上快速重试/降级 HTTP 恢复可拖到 47s。并发后总耗时降到最快成功/最慢
+// 单线路超时；鉴权/终态错误不轮换。
 func (l *Link) openWS(ctx context.Context) (*websocket.Conn, error) {
 	bases := l.client.BaseURLs()
 	if len(bases) == 0 {
@@ -101,32 +104,59 @@ func (l *Link) openWS(ctx context.Context) (*websocket.Conn, error) {
 	if hb < 10 {
 		hb = 10
 	}
-	dialer := websocket.Dialer{
-		HandshakeTimeout:  WSOpenTimeS,
-		ReadBufferSize:    4096,
-		EnableCompression: false,
+	dialCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	type dialResult struct {
+		ws   *websocket.Conn
+		err  error
+		base string
+	}
+	results := make(chan dialResult, len(bases))
+	for _, base := range bases {
+		base := base
+		url := wsURL(base)
+		go func() {
+			dialer := websocket.Dialer{
+				HandshakeTimeout:  WSOpenTimeS,
+				ReadBufferSize:    4096,
+				EnableCompression: false,
+			}
+			log.Printf("连接 WebSocket 载体（并发）: %s", url)
+			hdr := http.Header{DeviceTokenHeader: []string{token}}
+			ws, resp, err := dialer.DialContext(dialCtx, url, hdr)
+			if err != nil {
+				if resp != nil {
+					mapped := mapWSHandshake(resp.StatusCode, err)
+					if mapped.Kind != KindUnavailable {
+						results <- dialResult{err: mapped, base: base}
+						return
+					}
+				}
+				results <- dialResult{err: err, base: base}
+				return
+			}
+			results <- dialResult{ws: ws, base: base}
+		}()
 	}
 	var lastErr error
-	for range max(1, len(bases)) {
-		base := l.client.currentBase()
-		url := wsURL(base)
-		log.Printf("连接 WebSocket 载体: %s", url)
-		hdr := http.Header{DeviceTokenHeader: []string{token}}
-		ws, resp, err := dialer.DialContext(ctx, url, hdr)
-		if err == nil {
-			return ws, nil
+	var fatal error
+	for range bases {
+		result := <-results
+		if result.ws != nil {
+			cancel()
+			l.client.preferBase(result.base)
+			return result.ws, nil
 		}
-		if resp != nil {
-			mapped := mapWSHandshake(resp.StatusCode, err)
-			if mapped.Kind != KindUnavailable {
-				return nil, mapped // 鉴权/终态不轮换
-			}
-			lastErr = err
-			l.client.rotateBase()
-			continue
+		if mapped, ok := result.err.(*Error); ok && mapped.Kind != KindUnavailable {
+			fatal = mapped
+			cancel()
+			break
 		}
-		lastErr = err
-		l.client.rotateBase()
+		lastErr = result.err
+	}
+	cancel()
+	if fatal != nil {
+		return nil, fatal
 	}
 	return nil, Unavailable("WS 全部线路不可达: %v", lastErr)
 }

@@ -142,7 +142,7 @@ func (m *Manager) Submit(body map[string]any) {
 	switch action {
 	case "start":
 		m.setIntent(&intent{start: true, token: token, body: body})
-	case "input":
+	case "input", "keyframe":
 		select {
 		case m.inputs <- body:
 		default:
@@ -230,6 +230,7 @@ type helperOptions struct {
 	MaxWidth int
 	Video    bool
 	LeaseMS  int64
+	Delta    bool
 }
 
 func parseStart(body map[string]any, maxWidth func() int) helperOptions {
@@ -238,6 +239,7 @@ func parseStart(body map[string]any, maxWidth func() int) helperOptions {
 		Quality: clampInt(toInt(body["quality"]), 40, 20, 95),
 		Video:   true,
 		LeaseMS: int64(toFloat(body["lease_ms"])),
+		Delta:   toBool(body["delta"]),
 	}
 	if raw, ok := body["video"]; ok {
 		opts.Video = toBool(raw)
@@ -269,6 +271,7 @@ func (o helperOptions) args() []string {
 		"--control-quality", strconv.Itoa(o.Quality),
 		"--control-max-width", strconv.Itoa(o.MaxWidth),
 		"--control-video=" + strconv.FormatBool(o.Video),
+		"--control-delta=" + strconv.FormatBool(o.Delta),
 		"--control-lease-ms", strconv.FormatInt(o.LeaseMS, 10),
 	}
 }
@@ -313,8 +316,8 @@ func (m *Manager) start(ctx context.Context, token string, body map[string]any) 
 		video:       opts.Video,
 	}
 	m.current = sess
-	log.Printf("实时控制流开始 fps=%d quality=%d video=%v session=%s 租约=%ds",
-		opts.FPS, opts.Quality, opts.Video, shortToken(token), opts.LeaseMS/1000)
+	log.Printf("实时控制流开始 fps=%d quality=%d video=%v delta=%v session=%s 租约=%ds",
+		opts.FPS, opts.Quality, opts.Video, opts.Delta, shortToken(token), opts.LeaseMS/1000)
 
 	go m.watchProcess(sess)
 	go m.drainStderr(sess)
@@ -385,6 +388,16 @@ func (m *Manager) handleInput(body map[string]any) {
 	}
 	if !time.Now().Before(sess.deadline) {
 		m.stopCurrent("lease_expired", true)
+		return
+	}
+	if toString(body["action"]) == "keyframe" {
+		// 0.3.43：转发给 helper 的 stdin，下一帧强制输出整帧。
+		line := []byte(`{"control":"keyframe"}`)
+		select {
+		case sess.inputs <- line:
+		default:
+			m.loopDrop.drop(time.Now(), "控制输入队列已满，丢弃关键帧请求（近 1 秒累计 %d 条）")
+		}
 		return
 	}
 	ev, ok := body["ev"].(map[string]any)
