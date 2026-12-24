@@ -64,9 +64,11 @@ func NewClient(baseURLs []string, token, agentVersion string) *Client {
 		agentVersion: agentVersion,
 		http: &http.Client{
 			Transport: &http.Transport{
-				DialContext:           (&net.Dialer{Timeout: ConnectTimeS, KeepAlive: 30 * time.Second}).DialContext,
-				TLSHandshakeTimeout:   ConnectTimeS,
-				ResponseHeaderTimeout: ConnectTimeS,
+				DialContext:         (&net.Dialer{Timeout: ConnectTimeS, KeepAlive: 30 * time.Second}).DialContext,
+				TLSHandshakeTimeout: ConnectTimeS,
+				// 等待响应头独立于连接超时：/link 长轮询服务端 hold 最长 20s，
+				// 不能跟着 ConnectTimeS(6s) 提前掐断。总体仍受 Request timeout 约束。
+				ResponseHeaderTimeout: HTTPTimeoutS,
 				MaxIdleConnsPerHost:   4,
 				IdleConnTimeout:       90 * time.Second,
 			},
