@@ -31,10 +31,10 @@ import (
 // 0.3.43：分块增量参数（与 Python capture.py 对齐）。
 const (
 	controlTileDiffThreshold = 12
-	// 0.3.46：对齐 Python——脏格超 65%（原 30%）才回退整帧，周期整帧拉长到 60s。
+	// 0.3.48：对齐 Python——脏格超 65% 才回退整帧，周期整帧 90s。
 	controlFullTileRatio = 0.65
 	controlFullTileFloor = 6
-	controlFullRefresh   = 60 * time.Second
+	controlFullRefresh   = 90 * time.Second
 )
 
 // HelperOptions 控制 helper 的启动参数（全部经命令行从服务进程传入）。
@@ -229,7 +229,8 @@ func (d *deltaEncoder) encodeFrame(current *image.RGBA, quality int, force bool,
 	if needFull {
 		// 0.3.46：整帧只作打底基底，低质量编码减小体积（200kbps 窄上行下大整帧
 		// 会堵死后续反馈），差分基准 d.prev 仍存原始像素。
-		full, err := capture.EncodeJPEG(current, 10)
+		// 0.3.48：恢复全清晰度整帧（与 Python 同步去掉模糊底图），周期整帧 90s。
+		full, err := capture.EncodeJPEG(current, quality)
 		if err != nil {
 			return nil, err
 		}

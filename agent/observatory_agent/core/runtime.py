@@ -99,13 +99,12 @@ CONTROL_LEASE_CHECK_S = 1.0
 #: 升降 JPEG 质量：快降慢升、只降不改分辨率，把"上行带宽吃紧"从卡顿转成画质
 #: 平滑回退。上限是 control start 下发的 quality（控制台 per-device 设置），
 #: 想要更清晰的画面调高设置即可，链路扛不住时 ABR 会自己退下来。
-CONTROL_ABR_FLOOR_Q = 16
-CONTROL_ABR_DOWN_STEP = 8
-CONTROL_ABR_UP_STEP = 4
-#: 降档阈值：发送/排空均值超过帧间隔的 1.15 倍（0.3.46 从 1.8 收紧：200kbps
-#: 窄上行下 450ms 才降档意味着每帧可积到 13KB，把小水管堵死；1.15× 让 ABR
-#: 在单帧延迟刚超帧间隔时就压质量，保持画面实时跟手）。丢帧/排空超时立即降。
-CONTROL_ABR_DOWN_FACTOR = 1.15
+#: 0.3.48：ABR 下限 30（画质优先，不再降到 16 的糊画质）；降档阈值 2.2× 帧间隔
+#: ——只在真正发生拥塞/积压时才降档保操作跟手，平时稳定在用户设置的高画质。
+CONTROL_ABR_FLOOR_Q = 30
+CONTROL_ABR_DOWN_STEP = 6
+CONTROL_ABR_UP_STEP = 6
+CONTROL_ABR_DOWN_FACTOR = 2.2
 #: 升档阈值：发送均值低于帧间隔的 0.6 倍，且连续 CONTROL_ABR_UP_STREAK 次健康。
 CONTROL_ABR_UP_FACTOR = 0.6
 CONTROL_ABR_UP_STREAK = 4

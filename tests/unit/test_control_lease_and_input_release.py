@@ -473,15 +473,15 @@ def test_control_abr_downshifts_on_slow_link_and_recovers_slowly() -> None:
 
     pipe = _FakePipe()
     runtime = _service_runtime_with_pipe(pipe)
-    # fps=4 → 帧间隔 250ms，降档阈值 450ms。
+    # fps=4 → 帧间隔 250ms，0.3.48 降档阈值 250*2.2=550ms，步长 6。
     link = _FakeLinkWithHealth(
         [
-            (500.0, 0),  # 慢发送 → 48→40
+            (700.0, 0),  # 慢发送 → 48→42
             (50.0, 0),   # 健康 1
             (50.0, 0),   # 健康 2
             (50.0, 0),   # 健康 3
-            (50.0, 0),   # 健康 4 → 40→44
-            (50.0, 2),   # 有丢帧 → 44→36
+            (50.0, 0),   # 健康 4 → 42→48
+            (50.0, 2),   # 有丢帧 → 48→42
         ]
     )
     runtime._link = link  # noqa: SLF001
@@ -496,23 +496,21 @@ def test_control_abr_downshifts_on_slow_link_and_recovers_slowly() -> None:
         assert abr.quality == 48
 
         await runtime._on_worker_ctrl({"session": "tok-abr"}, b"F1")  # noqa: SLF001
-        assert abr.quality == 40
+        assert abr.quality == 42
         quality_msgs = [m for m in pipe.sent if m["action"] == "quality"]
-        assert [m["quality"] for m in quality_msgs] == [40]
+        assert [m["quality"] for m in quality_msgs] == [42]
 
-        # 健康帧不足 4 次不升。
         for _ in range(3):
             clock[0] += 2.0
             await runtime._on_worker_ctrl({"session": "tok-abr"}, b"F")  # noqa: SLF001
-        assert abr.quality == 40
+        assert abr.quality == 42
         clock[0] += 2.0
         await runtime._on_worker_ctrl({"session": "tok-abr"}, b"F")  # noqa: SLF001
-        assert abr.quality == 44
+        assert abr.quality == 48
 
-        # 丢帧 >0 → 立即降回 36。
         clock[0] += 2.0
         await runtime._on_worker_ctrl({"session": "tok-abr"}, b"F")  # noqa: SLF001
-        assert abr.quality == 36
+        assert abr.quality == 42
 
         runtime._drop_control_lease("tok-abr", reason="stop")  # noqa: SLF001
         assert "tok-abr" not in runtime._control_abr  # noqa: SLF001
@@ -549,11 +547,11 @@ def test_worker_quality_action_applies_next_frame_and_checks_session() -> None:
     worker._handle_control({"action": "quality", "session": "tok-stale", "quality": 20})  # noqa: SLF001
     assert worker._control_quality_level == 48  # noqa: SLF001
 
-    worker._handle_control({"action": "quality", "session": "tok-live", "quality": 28})  # noqa: SLF001
-    assert worker._control_quality_level == 28  # noqa: SLF001
+    worker._handle_control({"action": "quality", "session": "tok-live", "quality": 38})  # noqa: SLF001
+    assert worker._control_quality_level == 38  # noqa: SLF001
 
     worker._handle_control({"action": "quality", "session": "tok-live", "quality": 5})  # noqa: SLF001
-    assert worker._control_quality_level == 16  # noqa: SLF001
+    assert worker._control_quality_level == 30  # noqa: SLF001
 
 
 def test_input_event_wakes_control_loop_immediately(monkeypatch) -> None:

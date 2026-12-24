@@ -147,19 +147,19 @@ def test_delta_control_frame_sends_only_changed_tiles() -> None:
     assert forced.is_full and forced.seq == 3
 
 
-def test_control_min_quality_allows_abr_down_to_16() -> None:
-    """0.3.46：控制流编码允许 quality=16（不再被时间线的 30 下限悄悄抬回去）。"""
+def test_control_min_quality_floors_at_30_for_clarity() -> None:
+    """0.3.48：控制流画质下限保持 30（即使 ABR 触发也不降到模糊画质）。"""
 
     engine = CaptureEngine(
         source=_MutableSource(),
         settings={"control_max_width": 640, "control_quality": 40},
         clock=lambda: 1_700_000_000_000,
     )
-    low = engine.capture_control_frame(quality=16, delta=False)
-    high = engine.capture_control_frame(quality=55, delta=False)
+    low = engine.capture_control_frame(quality=10, delta=False)
+    high = engine.capture_control_frame(quality=65, delta=False)
     assert low is not None and high is not None
-    assert low.quality == 16
-    assert len(low.payload) < len(high.payload), f"q16 整帧应小于 q55: {len(low.payload)} vs {len(high.payload)}"
+    assert low.quality == 30
+    assert len(low.payload) < len(high.payload)
 
 
 def test_merge_containers_keeps_full_base_and_overlays_tiles() -> None:

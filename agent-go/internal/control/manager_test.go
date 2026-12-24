@@ -358,7 +358,7 @@ func (s *fakeABRSender) ControlHealth() (float64, int, bool) {
 }
 
 func TestManagerAdaptQualityDownAndUp(t *testing.T) {
-	sender := &fakeABRSender{avgMS: 500, has: true}
+	sender := &fakeABRSender{avgMS: 700, has: true}
 	m := NewManager(Options{Sender: sender})
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -371,13 +371,13 @@ func TestManagerAdaptQualityDownAndUp(t *testing.T) {
 		abr:    &abrState{ceiling: 60, quality: 60},
 	}
 
-	// 1) 发送均值 500ms > 250*1.8=450 → 60→52。
+	// 1) 0.3.48 规则：发送均值 700ms > 250*2.2=550 → 降 6（60→54）。
 	m.adaptQuality(sess)
-	if sess.abr.quality != 52 || len(sess.inputs) != 1 {
-		t.Fatalf("应降到 52 并投递 quality 行: q=%d len=%d", sess.abr.quality, len(sess.inputs))
+	if sess.abr.quality != 54 || len(sess.inputs) != 1 {
+		t.Fatalf("应降到 54 并投递 quality 行: q=%d len=%d", sess.abr.quality, len(sess.inputs))
 	}
 	line := <-sess.inputs
-	if !strings.Contains(string(line), `"q":52`) {
+	if !strings.Contains(string(line), `"q":54`) {
 		t.Fatalf("quality 行内容不符: %s", line)
 	}
 
@@ -386,25 +386,25 @@ func TestManagerAdaptQualityDownAndUp(t *testing.T) {
 	for i := 0; i < 3; i++ {
 		m.adaptQuality(sess)
 	}
-	if sess.abr.quality != 52 {
+	if sess.abr.quality != 54 {
 		t.Fatalf("健康连胜不足不应升档: %d", sess.abr.quality)
 	}
 	// 3) 第 4 次健康但受 1s 最小间隔限制（不推墙钟）→ 仍不升。
 	m.adaptQuality(sess)
-	if sess.abr.quality != 52 {
+	if sess.abr.quality != 54 {
 		t.Fatalf("最小间隔未到不应升档: %d", sess.abr.quality)
 	}
-	// 4) 手动把 lastAdj 拨回 2s 前，升档 52→56。
+	// 4) 手动把 lastAdj 拨回 2s 前，升档 54→60。
 	sess.abr.lastAdj = time.Now().Add(-2 * time.Second)
 	m.adaptQuality(sess)
-	if sess.abr.quality != 56 {
-		t.Fatalf("应升到 56: %d", sess.abr.quality)
+	if sess.abr.quality != 60 {
+		t.Fatalf("应升到 60: %d", sess.abr.quality)
 	}
-	// 5) 丢帧立即触发降档。
+	// 5) 丢帧立即触发降档（60→54）。
 	sender.drops = 2
 	sess.abr.lastAdj = time.Now().Add(-2 * time.Second)
 	m.adaptQuality(sess)
-	if sess.abr.quality != 48 {
-		t.Fatalf("丢帧应立即降到 48: %d", sess.abr.quality)
+	if sess.abr.quality != 54 {
+		t.Fatalf("丢帧应立即降到 54: %d", sess.abr.quality)
 	}
 }

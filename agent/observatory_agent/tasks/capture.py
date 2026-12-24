@@ -69,15 +69,15 @@ DEFAULT_CONTROL_MAX_WIDTH: Final[int] = 1024
 #: 0.3.43：增量控制帧参数。tile 差异低于该峰值不重编码；超过 30% 格子变化
 #: （或至少 5 格）直接发整帧更划算；每 20s 或收到 keyframe 请求强制刷新整帧，
 #: 避免补丁链长期漂移。
-#: 控制流专用质量下限（时间线截图仍用 MIN_JPEG_QUALITY=30）。
-CONTROL_MIN_QUALITY: Final[int] = 16
+#: 控制流专用质量下限（0.3.48：30，保证即使 ABR 触发最低也不糊过 30）。
+CONTROL_MIN_QUALITY: Final[int] = 30
 CONTROL_TILE_DIFF_THRESHOLD: Final[int] = 12
 #: 0.3.46：脏格超过 65%（原来 30%）才回退整帧——窄上行（200kbps）下局部滚动/切窗口
 #: 用合并条带补丁只要几 KB，回退整帧却要几十 KB，会把后续增量全堵在后面。
 CONTROL_FULL_TILE_RATIO: Final[float] = 0.65
 CONTROL_FULL_TILE_FLOOR: Final[int] = 6
-#: 0.3.46：周期整帧从 20s 拉长到 60s（增量链本身不漂移，无需频繁整帧重置）。
-CONTROL_FULL_REFRESH_MS: Final[int] = 60_000
+#: 0.3.48：周期整帧 90s 一次（全清晰度下避免频繁整帧阻塞，平时靠增量维持）。
+CONTROL_FULL_REFRESH_MS: Final[int] = 90_000
 
 #: 采不到屏时健康状态每 N 次失败打一条 warning，避免桌面锁屏时刷爆日志
 #: （第一次失败与错误内容变化时总会立即记录，保证可观测）。
@@ -636,12 +636,10 @@ class CaptureEngine:
                     need_full = True
             new_seq = seq + 1
             if need_full:
-                # 0.3.46：整帧仅作「打底基底」，编码为轻量预览（低质量 + 0.6px 平滑，
-                # 800 宽从 ~47KB 降到 ~14KB）。在 25~30KB/s 上行下，一张 47KB 整帧
-                # 要独占管道 1.6~1.9s 挡住后续所有反馈；14KB 整帧约 0.45s 传完，
-                # 随后 0.2s 内高画质局部补丁就会把用户正在看的区域精修清晰。
-                # 注意：差分基准 self._control_prev 仍存**原始像素**，不受打底质量影响。
-                full_jpeg = self._encode_base_full_jpeg(image, quality)
+                # 0.3.48：恢复全清晰度整帧（去掉 0.3.46 的模糊底图——静止区域不会
+                # 被增量补丁覆盖，模糊底图会让全屏文字一直糊下去）。清晰度交给
+                # 更高的 control_max_width / quality 与低频整帧保证。
+                full_jpeg = self._encode_jpeg(image, quality, min_quality=CONTROL_MIN_QUALITY)
                 payload = encode_container(
                     seq=new_seq,
                     base=0,
@@ -798,25 +796,6 @@ class CaptureEngine:
             target_height = max(1, round(height * limit / width))
             image = image.resize((limit, target_height), Image.Resampling.BILINEAR)
         return image
-
-    def _encode_base_full_jpeg(self, image: Image.Image, quality: int) -> bytes:
-        """整帧打底专用编码：绕开 ``clamp_quality`` 的 20 下限，低质量 + 轻度平滑压体积。
-
-        浏览器画完这张打底帧后，后续 delta 补丁仍按会话 ``quality`` 编码，
-        改动的区域会立即被高清晰度补丁覆盖；未改动的文字在 14KB 打底图上
-        稍柔，换取上行不再被 47KB 整帧堵死。
-        """
-
-        from PIL import ImageFilter  # noqa: PLC0415 - 仅整帧路径使用
-
-        try:
-            softened = image.filter(ImageFilter.GaussianBlur(0.6))
-            base_q = max(6, min(12, quality // 4))
-            buffer = io.BytesIO()
-            softened.save(buffer, format="JPEG", quality=base_q, optimize=False)
-            return buffer.getvalue()
-        except Exception as exc:  # noqa: BLE001
-            raise CaptureError(f"整帧打底编码失败: {exc}") from exc
 
     def _encode_jpeg(self, image: Image.Image, quality: int, *, min_quality: int = MIN_JPEG_QUALITY) -> bytes:
         try:
