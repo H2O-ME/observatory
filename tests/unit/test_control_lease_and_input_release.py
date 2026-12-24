@@ -583,15 +583,69 @@ def test_input_event_wakes_control_loop_immediately(monkeypatch) -> None:
     assert not worker._control_wake.is_set()  # noqa: SLF001
 
 
-def test_server_control_stream_queue_drops_oldest_keeps_latest() -> None:
-    """0.3.45：服务端 ControlStream 容量为 2，viewer 收慢时只保留最新两帧。"""
+def test_server_control_stream_queue_merges_deltas_without_breaking_chain() -> None:
+    """0.3.45：服务端队列满时合并补丁进队尾，绝不抽掉中间链环导致 base 断裂。"""
 
     from observatory.link.session import CONTROL_QUEUE_MAX, ControlStream  # noqa: PLC0415
 
-    assert CONTROL_QUEUE_MAX == 2
+    from observatory_agent.core.control_frame import Tile, decode_container, encode_container
+
     stream = ControlStream("tok-q")
-    assert stream.push(b"f0")
-    assert stream.push(b"f1")
-    assert stream.push(b"f2")  # 挤掉 f0
-    assert stream.queue.get_nowait() == b"f1"
-    assert stream.queue.get_nowait() == b"f2"
+    full = encode_container(seq=1, base=0, width=128, height=64, ts_ms=1, full=b"FULL")
+    assert stream.push(full)
+    # 连续推 10 个 delta（seq 2..11），队列容量只有 4，旧逻辑会挤掉 seq=1 整帧！
+    for seq in range(2, 12):
+        delta = encode_container(
+            seq=seq,
+            base=seq - 1,
+            width=128,
+            height=64,
+            ts_ms=seq,
+            tiles=[Tile(0, 0, 64, 64, f"T{seq}".encode())],
+        )
+        assert stream.push(delta)
+
+    # 队列里取出的帧依次接上：第一帧仍是 FULL（base=0，seq 被合并推进），
+    # 后续每帧 base 都等于上一帧 seq，一环不断。
+    drained: list = []
+    while not stream.queue.empty():
+        raw = stream.queue.get_nowait()
+        drained.append(decode_container(raw))
+    assert drained, "队列不能为空"
+    # 第一个元素若含完整基底，画面必有基底；若纯合并进了队尾，看 seq 链。
+    total_tiles = sum(len(d.tiles) for d in drained)
+    assert total_tiles >= 1
+    for prev, cur in zip(drained, drained[1:]):
+        if not cur.is_full:
+            assert cur.base == prev.seq, f"链断裂: prev.seq={prev.seq} cur.base={cur.base}"
+    _ = CONTROL_QUEUE_MAX
+
+
+def test_server_merge_queue_frame_preserves_full_base_and_prunes_overlaps() -> None:
+    from observatory.link.control_merge import merge_queue_frame  # noqa: PLC0415
+
+    from observatory_agent.core.control_frame import Tile, decode_container, encode_container
+
+    old = encode_container(
+        seq=5,
+        base=3,
+        width=128,
+        height=64,
+        ts_ms=5,
+        tiles=[Tile(0, 0, 128, 64, b"OLD-WIDE")],
+    )
+    new = encode_container(
+        seq=6,
+        base=5,
+        width=128,
+        height=64,
+        ts_ms=6,
+        tiles=[Tile(64, 0, 64, 64, b"NEW-RIGHT")],
+    )
+    merged = decode_container(merge_queue_frame(old, new))  # type: ignore[arg-type]
+    assert merged.seq == 6 and merged.base == 3 and not merged.is_full
+    # NEW-RIGHT 必须排在合并结果的最后面（浏览器按序绘制，后画=生效）。
+    assert merged.tiles[-1].data == b"NEW-RIGHT"
+    # 有效覆盖区域中 64..128 画的是 NEW-RIGHT（最后一个包含 x=64 的补丁）。
+    covering = [t for t in merged.tiles if t.x <= 64 < t.x + t.w]
+    assert covering and covering[-1].data == b"NEW-RIGHT"

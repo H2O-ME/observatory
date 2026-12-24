@@ -20,6 +20,7 @@ from ..core.config import Settings, resolve_version
 from ..core.errors import AppError
 from ..core.log import log_event, redact
 from .agent_state import DeviceReporter
+from .control_merge import is_obsf, merge_queue_frame
 from .envelope import (
     PROTOCOL_VERSION,
     Envelope,
@@ -32,10 +33,12 @@ from .outbox import Outbox
 log = logging.getLogger(__name__)
 
 #: Bound queue between the agent's control frames and the browser viewer.
-# 0.3.45：控制流队列从 4 降到 2——旧容量允许在 viewer 收帧稍慢时积 4 帧
-# （4fps 下接近 1s 陈旧画面），配合前端串行解码链会把点击反馈拖成 1.5~2s。
-# 现在容量 2（1 在途 + 1 待发），push 满时丢最旧的，永远只留最新画面。
-CONTROL_QUEUE_MAX = 2
+# 0.3.45 热修：**绝不抽掉队列中间的增量链环**——增量帧环环相扣（seq+1 的 base
+# 依赖前一帧 seq），此前“满了就丢最旧帧”会把整帧基底 seq=1 挤掉、留下 seq=2，
+# 浏览器接到 base 不匹配的帧只能全丢并等关键帧（操作后固定卡 1.5~2s 的真相！）。
+# 现在队列满时把新补丁**合并进队尾尚未发出的帧**（保持队尾原 base 不变），
+# 只有队尾已经是 FULL 基底接不上时才丢弃链首重置基底（触发一次关键帧恢复）。
+CONTROL_QUEUE_MAX = 4
 
 CloseHook = Callable[[int, str], Awaitable[None]]
 #: ``envelope -> written?`` — the WS carrier's immediate writer. Transient
@@ -105,20 +108,55 @@ class ControlStream:
         self.closed = False
 
     def push(self, payload: bytes) -> bool:
-        """Queue a frame, dropping the oldest when the viewer is slow."""
+        """队列满时合并补丁而非抽断增量链（0.3.45 热修）。
+
+        - 新帧是 FULL（自含整帧基底）：保留现有队列（不破坏其前的链），直接把
+          新 FULL 作为队列最后一项——如果因此挤掉最旧帧，由于 FULL 自带完整
+          画面，排在 FULL **前面**的旧 delta 会被浏览器忽略，排在它后面没有帧。
+        - 新帧是 delta 且能按 ``base == 队尾.seq`` 合并进队尾：原地替换队尾
+          为合并结果（队列长度不变，链条完全不断）。
+        - 合并不了（例如队尾序号比新帧还新）：丢弃队首旧帧腾位，浏览器端
+          base 对不上会按既有逻辑请求一次关键帧自愈，绝不静默花屏。
+        """
 
         if self.closed:
             return False
-        while self.queue.full():
+        # 先尝试并入队尾（队尾是控制流里最后一个未被取走的帧）。
+        items: list[bytes | None] = []
+        while not self.queue.empty():
             try:
-                self.queue.get_nowait()
+                items.append(self.queue.get_nowait())
             except asyncio.QueueEmpty:
                 break
         try:
-            self.queue.put_nowait(payload)
-        except asyncio.QueueFull:
+            merged_into_tail = False
+            if items and items[-1] is not None:
+                merged = merge_queue_frame(items[-1], payload)  # type: ignore[arg-type]
+                if merged is not None:
+                    items[-1] = merged
+                    merged_into_tail = True
+            if not merged_into_tail:
+                # 新帧自带完整基底（FULL）时，可以直接清掉还没发的旧帧，避免
+                # 浏览器白白画一堆马上就要被整帧覆盖的旧补丁（省浏览器解码时间）。
+                if is_obsf(payload) and (payload[5] & 0x01):
+                    items = [payload]
+                else:
+                    items.append(payload)
+            while len(items) > CONTROL_QUEUE_MAX:
+                items.pop(0)
+            for item in items:
+                try:
+                    self.queue.put_nowait(item)
+                except asyncio.QueueFull:
+                    return False
+            return True
+        except Exception:  # noqa: BLE001 - 任何合并异常都不破坏队列可用性
+            try:
+                for item in items[:CONTROL_QUEUE_MAX]:
+                    self.queue.put_nowait(item)
+            except asyncio.QueueFull:
+                pass
             return False
-        return True
 
     def close(self) -> None:
         self.closed = True
