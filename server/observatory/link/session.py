@@ -150,12 +150,19 @@ class ControlStream:
                 except asyncio.QueueFull:
                     return False
             return True
-        except Exception:  # noqa: BLE001 - 任何合并异常都不破坏队列可用性
+        except Exception as exc:  # noqa: BLE001 - 任何合并异常都不破坏队列可用性
+            log_event(
+                log,
+                logging.DEBUG,
+                "control.queue_merge_fallback",
+                token=self.token,
+                error=str(exc),
+            )
             try:
                 for item in items[:CONTROL_QUEUE_MAX]:
                     self.queue.put_nowait(item)
             except asyncio.QueueFull:
-                pass
+                log.debug("control queue still full after merge fallback token=%s", self.token)
             return False
 
     def close(self) -> None:
