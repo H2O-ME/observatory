@@ -1272,7 +1272,7 @@ class Link:
                 if not mapped.retryable:
                     raise mapped from exc
                 log.warning("WS 线路 %s 不可用: %s", url, mapped)
-                return exc
+                raise mapped from exc
 
         tasks = {
             base: asyncio.create_task(attempt(base), name=f"observatory-ws-connect-{index}")

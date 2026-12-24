@@ -270,3 +270,54 @@ def test_carrier_switch_resets_senders() -> None:
         assert all(blob in (b"a", b"b") or b"ctrl" in str(blob) for blob in ws.sent)
 
     asyncio.run(scenario())
+
+
+def test_open_ws_races_bases_and_returns_first_success() -> None:
+    """0.3.43：多域名并发连接，慢/坏域名不拖住可用域名。"""
+
+    async def scenario() -> None:
+        link = Link(
+            token="tok",
+            base_urls=["https://slow.invalid", "https://ok.invalid"],
+            device_uid="OBS-T",
+        )
+
+        async def connector(url: str, **kwargs: object) -> str:
+            if "slow.invalid" in url:
+                await asyncio.sleep(5)
+                return "ws-slow"
+            return "ws-ok"
+
+        link._ws_connector = connector
+        result = await asyncio.wait_for(link._open_ws(), 1.0)
+        assert result == "ws-ok"
+        assert link._base_index == 1
+
+    asyncio.run(scenario())
+
+
+def test_open_ws_all_bases_retryable_failures_raise_unavailable() -> None:
+    """可重试失败必须抛 LinkUnavailable，不能被当成连接对象返回。"""
+
+    async def scenario() -> None:
+        link = Link(
+            token="tok",
+            base_urls=["https://a.invalid", "https://b.invalid"],
+            device_uid="OBS-T",
+        )
+        attempts: list[str] = []
+
+        async def connector(url: str, **kwargs: object) -> str:
+            attempts.append(url)
+            raise OSError("getaddrinfo failed")
+
+        link._ws_connector = connector
+        try:
+            await asyncio.wait_for(link._open_ws(), 1.0)
+        except link_mod.LinkUnavailable as exc:
+            assert "不可达" in str(exc)
+        else:
+            raise AssertionError("全部线路失败应抛 LinkUnavailable")
+        assert len(attempts) == 2
+
+    asyncio.run(scenario())
