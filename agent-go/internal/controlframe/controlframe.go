@@ -193,29 +193,43 @@ func Decode(payload []byte) (*Container, error) {
 	return container, nil
 }
 
-type tileKey struct{ x, y int }
+type rectKey struct{ x, y, w, h int }
 
+// overlayTiles 把旧补丁与新补丁合成一组，保持时间序（旧在前、新在后）。
+// 浏览器按列表顺序逐格绘制（后画的覆盖先画的），正确语义是"新补丁永远
+// 排在旧补丁之后"——0.3.43 的按 (x,y) 键覆盖在纯 64px 网格下恰好等价，
+// 0.3.44 引入横向条带后不再成立：旧格 (128,0) 与新条带 (64,0,128x64) 键
+// 不同但区域被后者完整覆盖，若旧格仍排后面就会把新条带用过期像素盖掉。
+// 因此：同矩形旧补丁丢弃；新补丁一律追加到末尾；被更晚补丁完整覆盖的
+// 旧补丁剪掉（只省字节，不影响画面）。与 Python 端 overlay_tiles 一致。
 func overlayTiles(base, patch []Tile) []Tile {
-	order := make([]tileKey, 0, len(base)+len(patch))
-	merged := make(map[tileKey]Tile, len(base)+len(patch))
-	add := func(tile Tile) {
-		key := tileKey{tile.X, tile.Y}
-		if _, exists := merged[key]; !exists {
-			order = append(order, key)
-		}
-		merged[key] = tile
-	}
-	for _, tile := range base {
-		add(tile)
-	}
+	patchRects := make(map[rectKey]bool, len(patch))
 	for _, tile := range patch {
-		add(tile)
+		patchRects[rectKey{tile.X, tile.Y, tile.W, tile.H}] = true
 	}
-	out := make([]Tile, 0, len(order))
-	for _, key := range order {
-		out = append(out, merged[key])
+	out := make([]Tile, 0, len(base)+len(patch))
+	for _, tile := range base {
+		if patchRects[rectKey{tile.X, tile.Y, tile.W, tile.H}] {
+			continue
+		}
+		out = append(out, tile)
 	}
-	return out
+	out = append(out, patch...)
+	kept := make([]Tile, 0, len(out))
+	for i, tile := range out {
+		covered := false
+		for _, later := range out[i+1:] {
+			if later.X <= tile.X && later.Y <= tile.Y &&
+				later.X+later.W >= tile.X+tile.W && later.Y+later.H >= tile.Y+tile.H {
+				covered = true
+				break
+			}
+		}
+		if !covered {
+			kept = append(kept, tile)
+		}
+	}
+	return kept
 }
 
 // Merge 合并尚未写出的旧容器与刚到的新容器；ok=false 表示不能合并，由调用方

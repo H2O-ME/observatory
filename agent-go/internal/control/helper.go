@@ -68,6 +68,10 @@ func RunHelper(opts HelperOptions, stdin io.Reader, stdout io.Writer, stderr io.
 	}
 	state := NewInputState()
 	var forceFull atomic.Bool
+	// 0.3.44：画质改为原子值——服务进程的 ABR 会经 stdin 动态调整，
+	// 采集循环每帧重读，帧间生效。
+	var quality atomic.Int32
+	quality.Store(int32(opts.Quality))
 	stopCh := make(chan struct{})
 	var stopOnce sync.Once
 	stop := func() {
@@ -106,6 +110,12 @@ func RunHelper(opts HelperOptions, stdin io.Reader, stdout io.Writer, stderr io.
 				// 0.3.43：浏览器要求整帧刷新（增量链断裂/解码失败）。
 				forceFull.Store(true)
 				continue
+			case "quality":
+				// 0.3.44：服务进程 ABR 调档（快降慢升，见 manager.go）。
+				if q := toInt(ev["q"]); q >= 20 && q <= 95 {
+					quality.Store(int32(q))
+				}
+				continue
 			}
 			if !state.HandleEvent(ev) {
 				fmt.Fprintf(stderr, "input event not handled: kind=%v action=%v\n", ev["kind"], ev["action"])
@@ -139,7 +149,7 @@ func RunHelper(opts HelperOptions, stdin io.Reader, stdout io.Writer, stderr io.
 
 	var err error
 	if opts.Video {
-		err = captureLoop(opts, stopCh, stdout, stderr, &forceFull)
+		err = captureLoop(opts, stopCh, stdout, stderr, &forceFull, &quality)
 	} else {
 		<-stopCh
 	}
@@ -220,7 +230,9 @@ func (d *deltaEncoder) encodeFrame(current *image.RGBA, quality int, force bool,
 		d.lastFull = now
 	} else {
 		tiles := make([]controlframe.Tile, 0, len(boxes))
-		for _, rect := range boxes {
+		// 0.3.44：横向连续脏格合并成条带——逐格 JPEG 每格都带一份表头
+		// （64×64 q40 下约占 1/3），整行滚动场景实测省 ~32% 字节。
+		for _, rect := range mergeDirtyRuns(boxes) {
 			data, err := capture.EncodeJPEG(current.SubImage(rect), quality)
 			if err != nil {
 				return nil, err
@@ -266,6 +278,24 @@ func dirtyTileRects(previous, current *image.RGBA) []image.Rectangle {
 	return dirty
 }
 
+// mergeDirtyRuns 把同一行里水平相邻的脏格合并成条带（0.3.44）。
+// dirtyTileRects 按行扫描顺序产出，同行相邻格在切片里必然紧挨着。只做
+// 水平合并：合并后 tile 的 W 可以远大于 64，高度仍是 64（或末行残高）。
+func mergeDirtyRuns(rects []image.Rectangle) []image.Rectangle {
+	merged := make([]image.Rectangle, 0, len(rects))
+	for _, rect := range rects {
+		if n := len(merged); n > 0 {
+			last := merged[n-1]
+			if last.Min.Y == rect.Min.Y && last.Max.Y == rect.Max.Y && last.Max.X == rect.Min.X {
+				merged[n-1] = image.Rect(last.Min.X, last.Min.Y, rect.Max.X, rect.Max.Y)
+				continue
+			}
+		}
+		merged = append(merged, rect)
+	}
+	return merged
+}
+
 func tileDiffers(previous, current *image.RGBA, left, top, right, bottom int) bool {
 	pOff := (top-current.Rect.Min.Y)*current.Stride + (left-current.Rect.Min.X)*4
 	cOff := pOff
@@ -289,7 +319,8 @@ func tileDiffers(previous, current *image.RGBA, left, top, right, bottom int) bo
 }
 
 // captureLoop 按固定帧率采屏并写出到 stdout；stopCh 关闭即返回。
-func captureLoop(opts HelperOptions, stopCh <-chan struct{}, stdout io.Writer, stderr io.Writer, forceFull *atomic.Bool) error {
+// quality 是 ABR 的动态画质（每帧重读，0.3.44）。
+func captureLoop(opts HelperOptions, stopCh <-chan struct{}, stdout io.Writer, stderr io.Writer, forceFull *atomic.Bool, quality *atomic.Int32) error {
 	interval := time.Second / time.Duration(opts.FPS)
 	var capturer *capture.ScreenCapturer
 	var delta deltaEncoder
@@ -318,6 +349,11 @@ func captureLoop(opts HelperOptions, stopCh <-chan struct{}, stdout io.Writer, s
 			capturer = c
 		}
 		var frameData []byte
+		// 0.3.44：ABR 可在帧间改画质；差分基准是源像素，切档不断增量链。
+		frameQuality := opts.Quality
+		if quality != nil {
+			frameQuality = int(quality.Load())
+		}
 		if opts.Delta {
 			imageData, err := capturer.CaptureImage()
 			if err != nil {
@@ -330,7 +366,7 @@ func captureLoop(opts HelperOptions, stopCh <-chan struct{}, stdout io.Writer, s
 				continue
 			}
 			force := forceFull != nil && forceFull.Swap(false)
-			frameData, err = delta.encodeFrame(imageData, opts.Quality, force, time.Now())
+			frameData, err = delta.encodeFrame(imageData, frameQuality, force, time.Now())
 			if err != nil {
 				fmt.Fprintf(stderr, "encode delta frame failed: %v\n", err)
 				if !sleepOrStop(stopCh, 500*time.Millisecond) {
@@ -346,7 +382,7 @@ func captureLoop(opts HelperOptions, stopCh <-chan struct{}, stdout io.Writer, s
 				continue
 			}
 		} else {
-			jpegData, _, _, err := capturer.CaptureJPEG(opts.Quality)
+			jpegData, _, _, err := capturer.CaptureJPEG(frameQuality)
 			if err != nil {
 				fmt.Fprintf(stderr, "capture frame failed: %v\n", err)
 				capturer.Close()

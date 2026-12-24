@@ -57,6 +57,34 @@ const (
 	maxFrameBytes = 8 * 1024 * 1024
 )
 
+// 0.3.44 ABR（自适应画质）：Link 上报控制帧实际发送耗时/丢帧，管理器据此
+// 升降 helper 的 JPEG 质量——快降慢升、只动质量不动分辨率。上限是 start
+// 下发的 quality（控制台 per-device 设置）；链路吃紧时画面从"卡"退成"糊"。
+const (
+	controlABRFloorQ = 20
+	controlABRDown   = 8
+	controlABRUp     = 4
+	// 降档：发送均值超过帧间隔 1.8 倍（或期间有丢帧）。
+	controlABRDownFactor = 1.8
+	// 升档：发送均值低于帧间隔 0.6 倍且连续 controlABRUpStreak 帧健康。
+	controlABRUpFactor = 0.6
+	controlABRUpStreak = 4
+	controlABRMinEvery = time.Second
+)
+
+// abrState 一个会话的 ABR 调档状态；只被 readFrames goroutine 读写。
+type abrState struct {
+	ceiling int
+	quality int
+	streak  int
+	lastAdj time.Time
+}
+
+// controlHealthSource Sender 可选实现的 ABR 信号（Link 已实现）。
+type controlHealthSource interface {
+	ControlHealth() (avgSendMS float64, newDrops int, ok bool)
+}
+
 // intent 控制意图。单槽信箱而非 FIFO 队列：同一时刻本机只有一个控制会话，
 // 中间态没有意义——循环忙时连续到达的 start(A)/stop(A)/start(B) 只需收敛到
 // 最后一个意图。start/stop 因此永远不会像输入事件那样被"队列满"挤掉
@@ -88,6 +116,10 @@ type activeSession struct {
 	stdinClosed chan struct{}
 	deadline    time.Time
 	video       bool
+	// fps/abr 0.3.44：ABR 用的帧率与调档状态；abr 为 nil 表示不启用
+	// （start 缺 quality/fps 时）。只被 readFrames goroutine 读写。
+	fps int
+	abr *abrState
 }
 
 // Manager 单设备控制会话管理器；一台设备任一时刻最多一个 helper/一个会话令牌。
@@ -314,6 +346,10 @@ func (m *Manager) start(ctx context.Context, token string, body map[string]any) 
 		stdinClosed: make(chan struct{}),
 		deadline:    time.Now().Add(time.Duration(opts.LeaseMS) * time.Millisecond),
 		video:       opts.Video,
+		fps:         opts.FPS,
+	}
+	if opts.Quality >= 20 && opts.Quality <= 95 && opts.FPS >= 1 {
+		sess.abr = &abrState{ceiling: opts.Quality, quality: opts.Quality}
 	}
 	m.current = sess
 	log.Printf("实时控制流开始 fps=%d quality=%d video=%v delta=%v session=%s 租约=%ds",
@@ -457,6 +493,66 @@ func (m *Manager) readFrames(sess *activeSession) {
 		if m.opts.Sender != nil {
 			m.opts.Sender.SendControlFrame(sess.token, payload, time.Now().UnixMilli())
 		}
+		// 0.3.44：每帧顺带做一次 ABR 评估（变更在方法内部限频）。
+		m.adaptQuality(sess)
+	}
+}
+
+// adaptQuality 按链路实测健康度调 helper 的 JPEG 质量（快降慢升）。
+// 只在 readFrames goroutine 上跑（abr 状态无并发写者）。
+func (m *Manager) adaptQuality(sess *activeSession) {
+	if sess == nil || sess.abr == nil || !sess.video || sess.fps < 1 {
+		return
+	}
+	src, ok := m.opts.Sender.(controlHealthSource)
+	if !ok {
+		return
+	}
+	avgMS, newDrops, has := src.ControlHealth()
+	if !has {
+		return
+	}
+	now := time.Now()
+	intervalMS := 1000.0 / float64(sess.fps)
+	abr := sess.abr
+	target := abr.quality
+	switch {
+	case newDrops > 0 || avgMS > intervalMS*controlABRDownFactor:
+		abr.streak = 0
+		target = abr.quality - controlABRDown
+		if target < controlABRFloorQ {
+			target = controlABRFloorQ
+		}
+	case avgMS < intervalMS*controlABRUpFactor:
+		// 已达连胜阈值就保持（不膨胀），被最小调档间隔拦下时下次窗口一过即可升档。
+		if abr.streak < controlABRUpStreak {
+			abr.streak++
+		}
+		if abr.streak >= controlABRUpStreak && abr.quality < abr.ceiling {
+			target = abr.quality + controlABRUp
+			if target > abr.ceiling {
+				target = abr.ceiling
+			}
+		}
+	default:
+		abr.streak = 0
+	}
+	if target == abr.quality || now.Sub(abr.lastAdj) < controlABRMinEvery {
+		return
+	}
+	old := abr.quality
+	abr.quality = target
+	abr.streak = 0
+	abr.lastAdj = now
+	log.Printf("控制画质自适应 %d→%d（发送均值 %.0fms，帧间隔 %.0fms）session=%s",
+		old, target, avgMS, intervalMS, shortToken(sess.token))
+	line, err := json.Marshal(map[string]any{"control": "quality", "q": target})
+	if err != nil {
+		return
+	}
+	select {
+	case sess.inputs <- line:
+	default: // 队列满就丢：下一帧评估会重发同值
 	}
 }
 

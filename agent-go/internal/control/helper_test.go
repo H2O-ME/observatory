@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/H2O-ME/observatory/agent-go/internal/capture"
 	"github.com/H2O-ME/observatory/agent-go/internal/controlframe"
 )
 
@@ -145,5 +146,48 @@ func TestDeltaEncoderSendsOnlyChangedTiles(t *testing.T) {
 	forced, err := controlframe.Decode(forcedPayload)
 	if err != nil || !forced.IsFull() || forced.Seq != 3 {
 		t.Fatalf("强制关键帧字段不符: %+v err=%v", forced, err)
+	}
+}
+
+func TestDeltaEncoderMergesHorizontalDirtyRun(t *testing.T) {
+	// 0.3.44：同一行水平相邻的脏格合成一条带——少 N-1 份 JPEG 表头。
+	enc := &deltaEncoder{}
+	now := time.Unix(1_700_000_000, 0)
+	img := newSolidRGBA(320, 64)
+	if _, err := enc.encodeFrame(img, 40, false, now); err != nil {
+		t.Fatalf("首帧编码失败: %v", err)
+	}
+	changed := cloneRGBA(img)
+	for y := 10; y < 60; y++ {
+		for x := 10; x < 200; x++ {
+			off := y*changed.Stride + x*4
+			changed.Pix[off], changed.Pix[off+1], changed.Pix[off+2] = 250, 250, 250
+		}
+	}
+	payload, err := enc.encodeFrame(changed, 40, false, now.Add(time.Second))
+	if err != nil || payload == nil {
+		t.Fatalf("补丁编码失败: err=%v", err)
+	}
+	container, err := controlframe.Decode(payload)
+	if err != nil {
+		t.Fatalf("补丁容器解析失败: %v", err)
+	}
+	if container.IsFull() || len(container.Tiles) != 1 {
+		t.Fatalf("相邻脏格应合并为 1 个条带，实际: %+v", container)
+	}
+	tile := container.Tiles[0]
+	if tile.X != 0 || tile.Y != 0 || tile.W != 256 || tile.H != 64 {
+		t.Fatalf("条带几何不符: %+v", tile)
+	}
+	perTileBytes := 0
+	for x := 0; x < 256; x += controlframe.TileSize {
+		part, err := capture.EncodeJPEG(changed.SubImage(image.Rect(x, 0, x+controlframe.TileSize, 64)), 40)
+		if err != nil {
+			t.Fatalf("逐格编码失败: %v", err)
+		}
+		perTileBytes += len(part)
+	}
+	if len(tile.Data) >= perTileBytes {
+		t.Fatalf("条带应小于逐格总和: strip=%d tiles=%d", len(tile.Data), perTileBytes)
 	}
 }

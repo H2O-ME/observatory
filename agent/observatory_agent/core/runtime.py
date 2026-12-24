@@ -95,6 +95,20 @@ CONTROL_TTL_MIN_S = 15.0
 CONTROL_TTL_MAX_S = 3600.0
 #: 租约到期检查的粒度（秒）：控制循环每一帧都查，空闲时也至少每这么多秒查一次。
 CONTROL_LEASE_CHECK_S = 1.0
+#: 0.3.44：控制流 ABR（自适应画质）。服务进程按链路实测的发送耗时/丢帧自动
+#: 升降 JPEG 质量：快降慢升、只降不改分辨率，把"上行带宽吃紧"从卡顿转成画质
+#: 平滑回退。上限是 control start 下发的 quality（控制台 per-device 设置），
+#: 想要更清晰的画面调高设置即可，链路扛不住时 ABR 会自己退下来。
+CONTROL_ABR_FLOOR_Q = 20
+CONTROL_ABR_DOWN_STEP = 8
+CONTROL_ABR_UP_STEP = 4
+#: 降档阈值：发送均值超过帧间隔的 1.8 倍（或期间有丢帧）。
+CONTROL_ABR_DOWN_FACTOR = 1.8
+#: 升档阈值：发送均值低于帧间隔的 0.6 倍，且连续 CONTROL_ABR_UP_STREAK 次健康。
+CONTROL_ABR_UP_FACTOR = 0.6
+CONTROL_ABR_UP_STREAK = 4
+#: 两次调档的最小间隔（秒）：每帧都评估，但变更限频。
+CONTROL_ABR_MIN_INTERVAL_S = 1.0
 #: 0.3.21：单条服务命令处理器的看门狗下限（秒）。exec 最长 600s、update 卸载
 #: 等也都是分钟级——看门狗只防"处理器永不返回"（真机事故：常驻 PS 孙进程握
 #: 住管道），不改变任何正常路径。命令自带更长预算时按预算放宽。
@@ -259,6 +273,26 @@ class CaptureHealthAggregator:
 
 
 # ------------------------------------------------------------ 控制租约 ---
+def _positive_int(value: Any) -> int:
+    """容错的正整数读取（ABR 起点），非法/非正返回 0。"""
+
+    try:
+        number = int(value)
+    except (TypeError, ValueError):
+        return 0
+    return number if number > 0 else 0
+
+
+def _positive_float(value: Any) -> float:
+    """容错的正浮点读取（ABR 起点），非法/非正返回 0。"""
+
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return 0.0
+    return number if number > 0 else 0.0
+
+
 @dataclass(frozen=True)
 class ControlLease:
     """一个控制会话的**本地**租约（A3）。
@@ -278,6 +312,22 @@ class ControlLease:
 
     def remaining_ms(self, now: float) -> int:
         return max(0, int((self.expires_at - now) * 1000))
+
+
+@dataclass
+class ControlABR:
+    """一个控制会话的 ABR 状态（0.3.44，服务进程内存量）。
+
+    ``ceiling`` 是 start 下发的画质（worker 的起始质量）；``quality`` 是当前
+    目标值，worker 侧由 ``action="quality"`` 覆盖。慢升快降：升档需要连续
+    多帧健康，降档一步 8。
+    """
+
+    ceiling: int
+    fps: float
+    quality: int
+    streak: int = 0
+    last_adjust_s: float = 0.0
 
 
 # ------------------------------------------------------------- 服务运行时 ---
@@ -319,6 +369,8 @@ class ServiceRuntime:
         self._session_state: dict[int, dict[str, Any]] = {}
         #: A3：控制会话租约表（token → 本地租约，单调时钟到期）。
         self._controls: dict[str, ControlLease] = {}
+        #: 0.3.44：控制会话 ABR 状态表（token → 目标画质/健康连胜）。
+        self._control_abr: dict[str, ControlABR] = {}
         self._health = CaptureHealthAggregator()
         self._updating = False
         self._update_running = False
@@ -942,6 +994,54 @@ class ServiceRuntime:
         sent = await link.send_control_frame(session, payload, ts_ms=int(header.get("ts_ms") or 0) or None)
         if not sent:
             log.debug("控制帧未发送（当前载体不支持或已断开）session=%s", session)
+            return
+        # 0.3.44：每帧顺带做一次 ABR 评估（限频在方法内部），上行吃紧时
+        # 降 JPEG 质量、持续健康时逐步升回，画面从"卡"退成"糊"再自愈。
+        await self._maybe_adjust_control_quality(session)
+
+    async def _maybe_adjust_control_quality(self, session: str) -> None:
+        """按链路实测健康度调整该会话的 JPEG 质量，并转发给 worker 生效。"""
+
+        abr = self._control_abr.get(session)
+        link = self._link
+        if abr is None or link is None:
+            return
+        avg_ms, new_drops = link.control_health(session)
+        if avg_ms is None:
+            return
+        now = self._control_clock()
+        interval_ms = 1000.0 / max(1.0, abr.fps)
+        target = abr.quality
+        if new_drops > 0 or avg_ms > interval_ms * CONTROL_ABR_DOWN_FACTOR:
+            abr.streak = 0
+            target = max(CONTROL_ABR_FLOOR_Q, abr.quality - CONTROL_ABR_DOWN_STEP)
+        elif avg_ms < interval_ms * CONTROL_ABR_UP_FACTOR:
+            # 已达连胜阈值就保持，被最小调档间隔拦下时窗口一过即可升档。
+            abr.streak = min(CONTROL_ABR_UP_STREAK, abr.streak + 1)
+            if abr.streak >= CONTROL_ABR_UP_STREAK and abr.quality < abr.ceiling:
+                target = min(abr.ceiling, abr.quality + CONTROL_ABR_UP_STEP)
+        else:
+            abr.streak = 0
+        if target == abr.quality or now - abr.last_adjust_s < CONTROL_ABR_MIN_INTERVAL_S:
+            return
+        old_quality = abr.quality
+        abr.quality = target
+        abr.streak = 0
+        abr.last_adjust_s = now
+        log.info(
+            "控制画质自适应 %s→%s（发送均值 %.0fms，帧间隔 %.0fms）session=%s",
+            old_quality,
+            target,
+            avg_ms,
+            interval_ms,
+            session[:8],
+        )
+        # 复用 _forward_control 的管道护栏与租约校验：quality 是新 action，
+        # worker 端按 body["quality"] 覆盖当前会话目标画质。
+        try:
+            await self._forward_control({"action": "quality", "session": session, "quality": target})
+        except Exception:  # noqa: BLE001 - 调档失败下一帧会重试，不影响画面
+            log.debug("控制画质调档转发失败 session=%s", session[:8])
 
     async def _on_worker_envelope(self, session_id: int, envelope: Any) -> None:
         link = self._link
@@ -1663,6 +1763,16 @@ class ServiceRuntime:
                     session_id=int(self._pick_session() or 0),
                     expires_at=now + self._lease_seconds(body.get("ttl_s")),
                 )
+                # 0.3.44：ABR 起点取 start 下发的 quality/fps（服务端必发）；
+                # 缺字段时关闭 ABR——不知道初始质量就没法安全升降。
+                start_quality = _positive_int(body.get("quality"))
+                start_fps = _positive_float(body.get("fps"))
+                if 20 <= start_quality <= 95 and start_fps >= 1.0:
+                    self._control_abr[session_token] = ControlABR(
+                        ceiling=start_quality, fps=start_fps, quality=start_quality
+                    )
+                else:
+                    self._control_abr.pop(session_token, None)
             elif lease is None:
                 log.warning(
                     "丢弃非当前控制会话的输入（session=%s，当前=%s）",
@@ -1757,6 +1867,7 @@ class ServiceRuntime:
             link = self._link
             if link is not None:
                 link.drop_control_frames(token)
+            self._control_abr.pop(token, None)
             log.info("控制租约结束 session=%s reason=%s", token, reason)
 
     def _expire_control_leases(self, now: float) -> list[str]:
@@ -1878,6 +1989,9 @@ class ServiceRuntime:
                 keep = dict(list(self._controls.items())[-16:])
                 log.warning("控制会话表异常增长（%s），保留最近 16 个", len(self._controls))
                 self._controls = keep
+                self._control_abr = {
+                    token: state for token, state in self._control_abr.items() if token in keep
+                }
 
     def _supervise_dispatch_loop(self) -> None:
         """分发循环停滞看门狗：停滞即重生（0.3.22）。"""
@@ -1937,6 +2051,8 @@ class WorkerRuntime:
         self._control_deadline = 0.0
         #: A3：已按下键/鼠标按钮的账本（控制结束时统一抬起）。
         self._input_state = InputState()
+        #: 0.3.44：当前控制会话的目标 JPEG 质量（ABR 动态覆盖；0=尚无会话）。
+        self._control_quality_level = 0
         self._control_thread: threading.Thread | None = None
         self._capture_thread: threading.Thread | None = None
         self._heartbeat_thread: threading.Thread | None = None
@@ -2292,6 +2408,18 @@ class WorkerRuntime:
                 if callable(force_keyframe):
                     force_keyframe()
             return
+        elif action == "quality":
+            # 0.3.44：服务进程 ABR 调档。只认当前会话；帧间生效（下一帧编码
+            # 即用新值），差分基准是源图像素、与编码质量无关，切档不断链。
+            if not self._control_session or session != self._control_session:
+                return
+            if self._control_expired():
+                self._cleanup_control(reason="lease_expired", notify=True)
+                return
+            value = _positive_int(body.get("quality"))
+            if value:
+                self._control_quality_level = max(20, min(95, value))
+            return
         elif action == "input":
             # A3（严格 session 匹配）：只接受**当前**控制会话的输入。旧实现
             # 不校验就注入，于是过期的控制台（或另一台机器）仍能把输入打到
@@ -2352,6 +2480,7 @@ class WorkerRuntime:
         settings = self._settings_snapshot()
         control_fps = max(1, min(15, fps or int(settings.get("control_fps", 8) or 8)))
         control_quality = max(20, min(95, quality or int(settings.get("control_quality", 40) or 40)))
+        self._control_quality_level = control_quality
         self._control_stop.clear()
         engine = self._engine
         reset_diff = getattr(engine, "reset_control_diff", None)
@@ -2437,8 +2566,11 @@ class WorkerRuntime:
                 continue
             started = time.monotonic()
             try:
+                # 0.3.44：质量每帧重读——ABR 的 quality 动作随时会覆盖。
+                # 差分基准存的是源图像素，切档不影响增量链。
+                target_quality = self._control_quality_level or quality
                 frame = self._engine.capture_control_frame(
-                    session_id=self.session_id, quality=quality, delta=delta
+                    session_id=self.session_id, quality=target_quality, delta=delta
                 )
             except Exception as exc:  # noqa: BLE001 - 控制流失败不能终止 worker
                 log.warning("控制帧采集失败：%s", exc)

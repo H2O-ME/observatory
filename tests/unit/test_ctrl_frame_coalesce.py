@@ -321,3 +321,26 @@ def test_open_ws_all_bases_retryable_failures_raise_unavailable() -> None:
         assert len(attempts) == 2
 
     asyncio.run(scenario())
+
+
+def test_control_health_reports_send_avg_and_consumes_drops() -> None:
+    """0.3.44：ABR 信号——发送均值可读、丢帧计数读后清零、租约/断链时清空。"""
+
+    link = _make_link()
+    assert link.control_health("s1") == (None, 0)
+
+    link._record_ctrl_send("s1", 100.0)
+    link._record_ctrl_send("s1", 300.0)
+    link._ctrl_drops_since["s1"] = 3
+
+    avg_ms, drops = link.control_health("s1")
+    assert avg_ms == 200.0 and drops == 3
+    # 再次查询没有新丢帧。
+    assert link.control_health("s1")[1] == 0
+
+    link.drop_control_frames("s1")
+    assert link.control_health("s1") == (None, 0)
+
+    link._record_ctrl_send("s1", 120.0)
+    link._reset_control_senders()
+    assert link.control_health("s1") == (None, 0)

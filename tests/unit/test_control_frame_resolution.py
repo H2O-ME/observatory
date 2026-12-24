@@ -165,3 +165,70 @@ def test_merge_containers_keeps_full_base_and_overlays_tiles() -> None:
     assert merged.seq == 2 and merged.base == 0
     assert merged.full == b"FULL"
     assert [tile.data for tile in merged.tiles] == [b"PATCH"]
+
+
+def test_delta_control_frame_merges_horizontal_dirty_run() -> None:
+    """0.3.44：同一行水平相邻的脏格合成一条带——少 N-1 份 JPEG 表头（实测省 ~32%）。"""
+
+    source = _MutableSource()
+    engine = CaptureEngine(
+        source=source,
+        settings={"control_max_width": 640, "control_quality": 40},
+        clock=lambda: 1_700_000_000_000,
+    )
+    assert engine.capture_control_frame(delta=True) is not None  # 首帧整帧
+    # 矩形横跨第 0 行的 0/64/128/192 四个格子列（x 10..200）。
+    source.draw_box((10, 10, 200, 60))
+    delta_frame = engine.capture_control_frame(delta=True)
+    assert delta_frame is not None
+    delta = decode_container(delta_frame.payload)
+    assert not delta.is_full
+    assert [(tile.x, tile.y, tile.w, tile.h) for tile in delta.tiles] == [(0, 0, 256, 64)]
+
+
+def test_merge_containers_orders_newer_tiles_last_and_prunes_contained() -> None:
+    """0.3.44：条带场景的合并必须保时间序——新补丁永远后画；被完整覆盖的旧格剪掉。"""
+
+    # 旧补丁是两个散格，新补丁是一条覆盖两者的条带：旧格被完整覆盖必须剪掉，
+    # 否则浏览器后画的旧格会把新条带用过期像素盖掉。
+    old = encode_container(
+        seq=2,
+        base=1,
+        width=192,
+        height=64,
+        ts_ms=2,
+        tiles=[Tile(64, 0, 64, 64, b"OLD-B"), Tile(128, 0, 64, 64, b"OLD-C")],
+    )
+    new = encode_container(
+        seq=3,
+        base=2,
+        width=192,
+        height=64,
+        ts_ms=3,
+        tiles=[Tile(64, 0, 128, 64, b"NEW-STRIP")],
+    )
+    merged = decode_container(merge_containers(old, new))
+    assert merged.seq == 3 and merged.base == 1
+    assert [(tile.x, tile.y, tile.w, tile.h, tile.data) for tile in merged.tiles] == [
+        (64, 0, 128, 64, b"NEW-STRIP")
+    ]
+
+    # 新补丁只盖住旧条带左半：两个都得发，且新的必须排在旧的后面（后画=生效）。
+    old2 = encode_container(
+        seq=2,
+        base=1,
+        width=192,
+        height=64,
+        ts_ms=2,
+        tiles=[Tile(0, 0, 128, 64, b"OLD-STRIP")],
+    )
+    new2 = encode_container(
+        seq=3,
+        base=2,
+        width=192,
+        height=64,
+        ts_ms=3,
+        tiles=[Tile(64, 0, 64, 64, b"NEW-CELL")],
+    )
+    merged2 = decode_container(merge_containers(old2, new2))
+    assert [tile.data for tile in merged2.tiles] == [b"OLD-STRIP", b"NEW-CELL"]

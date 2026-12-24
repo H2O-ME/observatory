@@ -21,6 +21,9 @@
 
 本模块是纯逻辑：不碰 IO/时钟/图像编码，方便 Python 与 Go 两端对照测试，
 也方便链路合并器按 ``seq/base`` 合并尚未写出的增量补丁。
+
+0.3.44：横向连续脏格会在编码端合并成条带（tile 的 ``w`` 不再恒等于 64），
+``overlay_tiles`` 相应改为时间序合并（见其 docstring）。
 """
 
 from __future__ import annotations
@@ -191,14 +194,37 @@ def decode_container(payload: bytes | bytearray) -> ControlContainer:
 
 
 def overlay_tiles(base_tiles: Iterable[Tile], patch: Iterable[Tile]) -> list[Tile]:
-    """按 ``(x, y)`` 合并补丁格子；后到的覆盖先到的，保持首次出现顺序。"""
+    """把旧补丁与新补丁合成一组，保持**时间序**（旧在前、新在后）。
 
-    merged: dict[tuple[int, int], Tile] = {}
-    for tile in base_tiles:
-        merged[(tile.x, tile.y)] = tile
-    for tile in patch:
-        merged[(tile.x, tile.y)] = tile
-    return list(merged.values())
+    浏览器按列表顺序逐格绘制（后画的覆盖先画的），所以正确语义是"新补丁永远
+    排在旧补丁之后"——0.3.43 的按 ``(x, y)`` 键覆盖在纯 64px 网格下恰好等价
+    （同键必同矩形），0.3.44 引入横向合并条带后不再成立：旧格 (128,0) 与新
+    条带 (64,0,128x64) 键不同但区域被后者完整覆盖，若旧格仍排后面就会把新
+    条带的右半用**过期像素**盖掉。因此这里改为：
+
+    1. 精确同矩形的旧补丁丢弃（新版本取代）；
+    2. 新补丁一律追加到末尾（后画 = 生效）；
+    3. 被任何一个**更晚**补丁完整覆盖的旧补丁剪掉（纯粹省字节，不影响画面）。
+    """
+
+    patch_list = list(patch)
+    patch_rects = {(tile.x, tile.y, tile.w, tile.h) for tile in patch_list}
+    out: list[Tile] = [
+        tile for tile in base_tiles if (tile.x, tile.y, tile.w, tile.h) not in patch_rects
+    ]
+    out.extend(patch_list)
+    kept: list[Tile] = []
+    for index, tile in enumerate(out):
+        covered = any(
+            later.x <= tile.x
+            and later.y <= tile.y
+            and later.x + later.w >= tile.x + tile.w
+            and later.y + later.h >= tile.y + tile.h
+            for later in out[index + 1 :]
+        )
+        if not covered:
+            kept.append(tile)
+    return kept
 
 
 def merge_containers(old_payload: bytes, new_payload: bytes) -> bytes | None:

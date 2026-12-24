@@ -343,3 +343,68 @@ var errFixture = &fixtureError{}
 type fixtureError struct{}
 
 func (*fixtureError) Error() string { return "fixture: must not launch" }
+
+type fakeABRSender struct {
+	fakeSender
+	avgMS float64
+	drops int
+	has   bool
+	calls int
+}
+
+func (s *fakeABRSender) ControlHealth() (float64, int, bool) {
+	s.calls++
+	return s.avgMS, s.drops, s.has
+}
+
+func TestManagerAdaptQualityDownAndUp(t *testing.T) {
+	sender := &fakeABRSender{avgMS: 500, has: true}
+	m := NewManager(Options{Sender: sender})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	sess := &activeSession{
+		ctx:    ctx,
+		token:  "tok-abr",
+		inputs: make(chan []byte, 16),
+		video:  true,
+		fps:    4,
+		abr:    &abrState{ceiling: 60, quality: 60},
+	}
+
+	// 1) 发送均值 500ms > 250*1.8=450 → 60→52。
+	m.adaptQuality(sess)
+	if sess.abr.quality != 52 || len(sess.inputs) != 1 {
+		t.Fatalf("应降到 52 并投递 quality 行: q=%d len=%d", sess.abr.quality, len(sess.inputs))
+	}
+	line := <-sess.inputs
+	if !strings.Contains(string(line), `"q":52`) {
+		t.Fatalf("quality 行内容不符: %s", line)
+	}
+
+	// 2) 健康但连胜不足 4 次不升。
+	sender.avgMS = 30
+	for i := 0; i < 3; i++ {
+		m.adaptQuality(sess)
+	}
+	if sess.abr.quality != 52 {
+		t.Fatalf("健康连胜不足不应升档: %d", sess.abr.quality)
+	}
+	// 3) 第 4 次健康但受 1s 最小间隔限制（不推墙钟）→ 仍不升。
+	m.adaptQuality(sess)
+	if sess.abr.quality != 52 {
+		t.Fatalf("最小间隔未到不应升档: %d", sess.abr.quality)
+	}
+	// 4) 手动把 lastAdj 拨回 2s 前，升档 52→56。
+	sess.abr.lastAdj = time.Now().Add(-2 * time.Second)
+	m.adaptQuality(sess)
+	if sess.abr.quality != 56 {
+		t.Fatalf("应升到 56: %d", sess.abr.quality)
+	}
+	// 5) 丢帧立即触发降档。
+	sender.drops = 2
+	sess.abr.lastAdj = time.Now().Add(-2 * time.Second)
+	m.adaptQuality(sess)
+	if sess.abr.quality != 48 {
+		t.Fatalf("丢帧应立即降到 48: %d", sess.abr.quality)
+	}
+}

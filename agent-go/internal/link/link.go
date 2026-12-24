@@ -73,6 +73,12 @@ type Link struct {
 	ctrlMu   sync.Mutex
 	ctrlSlot *controlFrame
 	ctrlWake wakeChan
+	// ctrlSendMS/ctrlDrops 0.3.44：ABR 信号——最近 8 次控制帧实际发送毫秒与
+	// 累计丢帧数（ctrlDropsSeen 是 ControlHealth 上次已报告的游标）。全部由
+	// ctrlMu 保护；载体断开时随 dropAllControlFrames 一起清零。
+	ctrlSendMS    []float64
+	ctrlDrops     int
+	ctrlDropsSeen int
 }
 
 // controlFrame 待写出的最新一帧控制画面（0.3.43：存载荷以便按 seq/base 合并增量）。
@@ -272,6 +278,9 @@ func (l *Link) SendControlFrame(session string, payload []byte, tsMS int64) bool
 	payloadCopy := append([]byte(nil), payload...)
 	l.ctrlMu.Lock()
 	if l.ctrlSlot != nil && l.ctrlSlot.session == session {
+		// 旧帧还没写出就被新帧覆盖（含合并成功的场景）：仍算拥塞信号——
+		// 帧产速度超过上行发送速度，ABR 据此降档。
+		l.ctrlDrops++
 		if merged, ok := controlframe.Merge(l.ctrlSlot.payload, payloadCopy); ok {
 			payloadCopy = merged
 		}
@@ -293,6 +302,42 @@ func (l *Link) DropControlFrames(session string) {
 
 func (l *Link) dropAllControlFrames() {
 	l.DropControlFrames("")
+	// 载体断开：ABR 样本全部作废，重连后从新样本重新评估，不把旧连接的
+	// 拥塞背到新连接上。
+	l.ctrlMu.Lock()
+	l.ctrlSendMS = l.ctrlSendMS[:0]
+	l.ctrlDrops = 0
+	l.ctrlDropsSeen = 0
+	l.ctrlMu.Unlock()
+}
+
+// ControlHealth 0.3.44 ABR 信号：最近 8 次控制帧发送的均值毫秒与自上次
+// 调用以来的新增丢帧数。没有任何已完成发送时 ok=false。
+func (l *Link) ControlHealth() (avgSendMS float64, newDrops int, ok bool) {
+	l.ctrlMu.Lock()
+	defer l.ctrlMu.Unlock()
+	if len(l.ctrlSendMS) == 0 {
+		return 0, 0, false
+	}
+	sum := 0.0
+	for _, v := range l.ctrlSendMS {
+		sum += v
+	}
+	newDrops = l.ctrlDrops - l.ctrlDropsSeen
+	l.ctrlDropsSeen = l.ctrlDrops
+	return sum / float64(len(l.ctrlSendMS)), newDrops, true
+}
+
+// recordCtrlSendLocked 记录一次完成的控制帧发送耗时（调用方持有 ctrlMu）。
+// 窗口 8：约 2 秒的 4fps 历史足够平滑瞬时抖动，又能跟上带宽变化。
+func (l *Link) recordCtrlSendLocked(elapsedMS float64) {
+	if elapsedMS < 0 {
+		elapsedMS = 0
+	}
+	l.ctrlSendMS = append(l.ctrlSendMS, elapsedMS)
+	if len(l.ctrlSendMS) > 8 {
+		l.ctrlSendMS = l.ctrlSendMS[1:]
+	}
 }
 
 // flushControlWS 写出最新的待发控制帧（调用方为 WS 主循环，天然单写者）。
@@ -311,11 +356,17 @@ func (l *Link) flushControlWS(ws *websocket.Conn) error {
 	}
 	// 慢上行/死连接不能无限阻塞心跳与上行文本信封（0.3.28 同语义）。
 	_ = ws.SetWriteDeadline(time.Now().Add(5 * time.Second))
+	sendStarted := time.Now()
 	err = ws.WriteMessage(websocket.BinaryMessage, blob)
 	_ = ws.SetWriteDeadline(time.Time{})
 	if err != nil {
 		return mapWSClose(err)
 	}
+	// 0.3.44：发送成功才计入 ABR 样本（失败意味着连接要重建，样本会随
+	// dropAllControlFrames 清零）。
+	l.ctrlMu.Lock()
+	l.recordCtrlSendLocked(float64(time.Since(sendStarted).Microseconds()) / 1000.0)
+	l.ctrlMu.Unlock()
 	return nil
 }
 

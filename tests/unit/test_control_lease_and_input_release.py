@@ -448,3 +448,109 @@ def test_relative_mouse_event_uses_delta_move() -> None:
     finally:
         input_module.mouse_move_relative = original_rel  # type: ignore[assignment]
         input_module.mouse_move = original_abs  # type: ignore[assignment]
+
+
+# ------------------------------------------------------- 0.3.44 控制 ABR ---
+class _FakeLinkWithHealth:
+    def __init__(self, samples: list[tuple[float | None, int]]) -> None:
+        self.samples = list(samples)
+        self.sent: list[bytes] = []
+        self.dropped: list[str] = []
+
+    async def send_control_frame(self, session: str, payload: bytes, *, ts_ms: int | None = None) -> bool:
+        self.sent.append(payload)
+        return True
+
+    def control_health(self, session: str) -> tuple[float | None, int]:
+        return self.samples.pop(0) if self.samples else (None, 0)
+
+    def drop_control_frames(self, session: str) -> None:
+        self.dropped.append(session)
+
+
+def test_control_abr_downshifts_on_slow_link_and_recovers_slowly() -> None:
+    """0.3.44：发送均值超帧间隔 1.8 倍或有丢帧 → 快降 8；连续 4 次健康 → 慢升 4（不超 ceiling）。"""
+
+    pipe = _FakePipe()
+    runtime = _service_runtime_with_pipe(pipe)
+    # fps=4 → 帧间隔 250ms，降档阈值 450ms。
+    link = _FakeLinkWithHealth(
+        [
+            (500.0, 0),  # 慢发送 → 48→40
+            (50.0, 0),   # 健康 1
+            (50.0, 0),   # 健康 2
+            (50.0, 0),   # 健康 3
+            (50.0, 0),   # 健康 4 → 40→44
+            (50.0, 2),   # 有丢帧 → 44→36
+        ]
+    )
+    runtime._link = link  # noqa: SLF001
+
+    async def scenario() -> None:
+        clock = [1000.0]
+        runtime._control_clock = lambda: clock[0]  # type: ignore[method-assign] # noqa: SLF001
+        await runtime._forward_control(  # noqa: SLF001
+            {"session": "tok-abr", "action": "start", "fps": 4, "quality": 48, "ttl_s": 60}
+        )
+        abr = runtime._control_abr["tok-abr"]  # noqa: SLF001
+        assert abr.quality == 48
+
+        await runtime._on_worker_ctrl({"session": "tok-abr"}, b"F1")  # noqa: SLF001
+        assert abr.quality == 40
+        quality_msgs = [m for m in pipe.sent if m["action"] == "quality"]
+        assert [m["quality"] for m in quality_msgs] == [40]
+
+        # 健康帧不足 4 次不升。
+        for _ in range(3):
+            clock[0] += 2.0
+            await runtime._on_worker_ctrl({"session": "tok-abr"}, b"F")  # noqa: SLF001
+        assert abr.quality == 40
+        clock[0] += 2.0
+        await runtime._on_worker_ctrl({"session": "tok-abr"}, b"F")  # noqa: SLF001
+        assert abr.quality == 44
+
+        # 丢帧 >0 → 立即降回 36。
+        clock[0] += 2.0
+        await runtime._on_worker_ctrl({"session": "tok-abr"}, b"F")  # noqa: SLF001
+        assert abr.quality == 36
+
+        runtime._drop_control_lease("tok-abr", reason="stop")  # noqa: SLF001
+        assert "tok-abr" not in runtime._control_abr  # noqa: SLF001
+        assert link.dropped == ["tok-abr"]
+
+    asyncio.run(scenario())
+
+
+def test_control_abr_disabled_without_start_quality() -> None:
+    """旧服务端 start 不带 quality 时不能猜初始画质，ABR 关闭。"""
+
+    pipe = _FakePipe()
+    runtime = _service_runtime_with_pipe(pipe)
+    link = _FakeLinkWithHealth([(500.0, 5)])
+    runtime._link = link  # noqa: SLF001
+
+    async def scenario() -> None:
+        await runtime._forward_control({"session": "tok-old", "action": "start", "fps": 4, "ttl_s": 60})  # noqa: SLF001
+        assert "tok-old" not in runtime._control_abr  # noqa: SLF001
+        await runtime._on_worker_ctrl({"session": "tok-old"}, b"F")  # noqa: SLF001
+        assert not [m for m in pipe.sent if m["action"] == "quality"]
+
+    asyncio.run(scenario())
+
+
+def test_worker_quality_action_applies_next_frame_and_checks_session() -> None:
+    """worker 的 quality 动作只认当前会话，帧间覆盖 _control_quality_level。"""
+
+    worker = _worker()
+    worker._control_session = "tok-live"  # noqa: SLF001
+    worker._control_deadline = 10**9  # noqa: SLF001
+    worker._control_quality_level = 48  # noqa: SLF001
+
+    worker._handle_control({"action": "quality", "session": "tok-stale", "quality": 20})  # noqa: SLF001
+    assert worker._control_quality_level == 48  # noqa: SLF001
+
+    worker._handle_control({"action": "quality", "session": "tok-live", "quality": 28})  # noqa: SLF001
+    assert worker._control_quality_level == 28  # noqa: SLF001
+
+    worker._handle_control({"action": "quality", "session": "tok-live", "quality": 5})  # noqa: SLF001
+    assert worker._control_quality_level == 20  # noqa: SLF001

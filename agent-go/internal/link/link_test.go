@@ -492,3 +492,73 @@ func TestLinkControlSlotMergesDeltaFrames(t *testing.T) {
 		t.Fatalf("格子合并不符: %v", got)
 	}
 }
+
+func TestControlFrameMergeOrdersNewStripsAfterOldAndPrunesCovered(t *testing.T) {
+	// 0.3.44 条带语义：新补丁必须后画；被新条带完整覆盖的旧格剪掉。
+	old, err := controlframe.Encode(2, 1, 192, 64, 2, nil, []controlframe.Tile{
+		{X: 64, Y: 0, W: 64, H: 64, Data: []byte("OLD-B")},
+		{X: 128, Y: 0, W: 64, H: 64, Data: []byte("OLD-C")},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	next, err := controlframe.Encode(3, 2, 192, 64, 3, nil, []controlframe.Tile{
+		{X: 64, Y: 0, W: 128, H: 64, Data: []byte("NEW-STRIP")},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mergedRaw, ok := controlframe.Merge(old, next)
+	if !ok {
+		t.Fatal("应能合并")
+	}
+	merged, err := controlframe.Decode(mergedRaw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if merged.Base != 1 || len(merged.Tiles) != 1 || string(merged.Tiles[0].Data) != "NEW-STRIP" {
+		t.Fatalf("被覆盖旧格应剪掉: %+v", merged)
+	}
+
+	old2, _ := controlframe.Encode(2, 1, 192, 64, 2, nil, []controlframe.Tile{
+		{X: 0, Y: 0, W: 128, H: 64, Data: []byte("OLD-STRIP")},
+	})
+	next2, _ := controlframe.Encode(3, 2, 192, 64, 3, nil, []controlframe.Tile{
+		{X: 64, Y: 0, W: 64, H: 64, Data: []byte("NEW-CELL")},
+	})
+	mergedRaw2, _ := controlframe.Merge(old2, next2)
+	merged2, _ := controlframe.Decode(mergedRaw2)
+	if len(merged2.Tiles) != 2 ||
+		string(merged2.Tiles[0].Data) != "OLD-STRIP" || string(merged2.Tiles[1].Data) != "NEW-CELL" {
+		t.Fatalf("时间序不符: %+v", merged2)
+	}
+}
+
+func TestLinkControlHealthTracksSendMSAndDrops(t *testing.T) {
+	l := &Link{carrier: "ws", ctrlWake: newWake()}
+	if _, _, ok := l.ControlHealth(); ok {
+		t.Fatal("无样本时 ok 应为 false")
+	}
+	l.ctrlMu.Lock()
+	l.recordCtrlSendLocked(100)
+	l.recordCtrlSendLocked(300)
+	l.ctrlMu.Unlock()
+
+	payload, _ := controlframe.Encode(1, 0, 128, 64, 1, []byte("F1"), nil)
+	l.SendControlFrame("s1", payload, 1)
+	l.SendControlFrame("s1", payload, 2)
+
+	avgMS, drops, ok := l.ControlHealth()
+	if !ok || avgMS != 200 || drops != 1 {
+		t.Fatalf("首次健康查询不符: avg=%.0f drops=%d ok=%v", avgMS, drops, ok)
+	}
+	_, dropsAgain, _ := l.ControlHealth()
+	if dropsAgain != 0 {
+		t.Fatalf("丢帧游标应已消费: %d", dropsAgain)
+	}
+
+	l.dropAllControlFrames()
+	if _, _, ok := l.ControlHealth(); ok {
+		t.Fatal("断链清样本后 ok 应为 false")
+	}
+}

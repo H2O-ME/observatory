@@ -36,6 +36,8 @@ import logging
 import os
 import re
 import ssl
+import time
+from collections import deque
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -113,6 +115,8 @@ WS_STABLE_S: Final[float] = 15.0
 #: 注意：超时只放弃**等待**，绝不取消底层 ws.send——websockets 在写缓冲满时
 #: 取消 send 会把整条连接弄坏（表现为 code=0 异常断开）。
 CTRL_SEND_TIMEOUT_S: Final[float] = 8.0
+#: ABR 发送耗时窗口：最近 8 次实际 ``ws.send`` 的毫秒均值（0.3.44）。
+CTRL_SEND_SAMPLE_WINDOW: Final[int] = 8
 #: HTTP 载体稳定后向上探测 WS 的间隔：120s 起 ×2，封顶 1800s。
 PROBE_BASE_S: Final[float] = 120.0
 PROBE_MAX_S: Final[float] = 1800.0
@@ -423,6 +427,11 @@ class Link:
         #: 队头，20s pong 超时后整条 WS 被判死。
         self._ctrl_inflight: dict[str, asyncio.Task[Any]] = {}
         self._ctrl_dropped = 0
+        #: 0.3.44：ABR（自适应画质）信号——每会话最近若干次控制帧**实际发送**
+        #: 毫秒数（8s 超时按上限计），以及自上次 ``control_health`` 查询以来的
+        #: 新增丢帧数。服务进程用它判断上行带宽是否吃紧，动态升降 JPEG 质量。
+        self._ctrl_send_ms: dict[str, deque[float]] = {}
+        self._ctrl_drops_since: dict[str, int] = {}
         self._last_error = ""
         self._server_version = ""
         self._unknown_messages = 0
@@ -661,6 +670,7 @@ class Link:
         if previous is not None:
             # 上一帧还在路上：用最新帧替换陈旧帧（画面只该看到最后一帧）。
             self._ctrl_dropped += 1
+            self._ctrl_drops_since[session] = self._ctrl_drops_since.get(session, 0) + 1
             if self._ctrl_dropped % 40 == 1:
                 log.warning("控制流拥塞，丢弃过期帧累计 %s（保最新帧）", self._ctrl_dropped)
             # 0.3.43：增量容器不能直接覆盖——把旧的未发补丁与新的合并成
@@ -710,12 +720,18 @@ class Link:
                     send_task = asyncio.ensure_future(ws.send(blob))
                     self._ctrl_inflight[session] = send_task
                     send_task.add_done_callback(lambda task: self._forget_ctrl_send(session, task))
+                    send_started = time.monotonic()
                     try:
                         await asyncio.wait_for(
                             asyncio.shield(send_task), timeout=CTRL_SEND_TIMEOUT_S
                         )
+                        # 0.3.44：ABR 用的真实发送耗时（含排队在写缓冲的时间）。
+                        self._record_ctrl_send(session, (time.monotonic() - send_started) * 1000.0)
                     except asyncio.TimeoutError:
                         self._ctrl_dropped += 1
+                        self._ctrl_drops_since[session] = self._ctrl_drops_since.get(session, 0) + 1
+                        # 超时按上限计入——这是最重的拥塞信号，ABR 会立刻降档。
+                        self._record_ctrl_send(session, CTRL_SEND_TIMEOUT_S * 1000.0)
                         log.warning(
                             "控制帧发送超过 %.0fs 未完成，暂停后续帧直到排空 session=%s",
                             CTRL_SEND_TIMEOUT_S,
@@ -726,6 +742,7 @@ class Link:
                     raise
                 except Exception as exc:  # noqa: BLE001 - 帧丢失只影响实时画面，链路会自愈
                     self._ctrl_dropped += 1
+                    self._ctrl_drops_since[session] = self._ctrl_drops_since.get(session, 0) + 1
                     log.warning("控制帧发送失败 session=%s: %s", session, exc)
                     return
         finally:
@@ -739,10 +756,34 @@ class Link:
         if not task.cancelled():
             task.exception()
 
+    def _record_ctrl_send(self, session: str, elapsed_ms: float) -> None:
+        """记录一次控制帧发送耗时（ABR 窗口，0.3.44）。"""
+
+        samples = self._ctrl_send_ms.get(session)
+        if samples is None:
+            samples = deque(maxlen=CTRL_SEND_SAMPLE_WINDOW)
+            self._ctrl_send_ms[session] = samples
+        samples.append(max(0.0, elapsed_ms))
+
+    def control_health(self, session: str) -> tuple[float | None, int]:
+        """该会话的 ABR 信号：``(最近发送耗时的均值毫秒, 自上次查询以来的新增丢帧)``。
+
+        没有任何已完成发送时均值返回 ``None``；丢帧计数读后清零（调用方是
+        服务进程的控制帧处理路径，单消费者）。载体断开/租约结束时窗口清空，
+        重连后从新样本重新评估，不把旧连接的拥塞背到新连接上。
+        """
+
+        samples = self._ctrl_send_ms.get(session)
+        avg_ms: float | None = sum(samples) / len(samples) if samples else None
+        drops = self._ctrl_drops_since.pop(session, 0)
+        return avg_ms, drops
+
     def drop_control_frames(self, session: str) -> None:
         """租约结束后丢弃尚未发出的控制帧（在途的那一帧无法撤回）。"""
 
         self._ctrl_pending.pop(session, None)
+        self._ctrl_send_ms.pop(session, None)
+        self._ctrl_drops_since.pop(session, None)
 
     def _reset_control_senders(self) -> None:
         """载体切换/断开时清掉在途控制帧与写任务（0.3.16）。"""
@@ -752,6 +793,8 @@ class Link:
         for task in list(self._ctrl_tasks.values()):
             task.cancel()
         self._ctrl_tasks.clear()
+        self._ctrl_send_ms.clear()
+        self._ctrl_drops_since.clear()
 
     def enqueue_frame(
         self,
