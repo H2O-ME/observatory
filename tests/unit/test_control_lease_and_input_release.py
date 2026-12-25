@@ -704,3 +704,67 @@ def test_link_dedups_retransmitted_control_envelopes() -> None:
             link._deliver = orig_deliver  # type: ignore[method-assign] # noqa: SLF001
 
     asyncio.run(scenario())
+
+
+def test_link_pong_receipt_does_not_trigger_instant_pong_storm() -> None:
+    """0.3.49：服务端的 pong 上行确认回执绝不再触发 agent 立即回 pong。
+
+    回归保护：0.3.47 的"游标推进即回 pong"打在服务端 pong 回执上会形成自激
+    循环（每 7ms 一条 pong，outbox 溢出数百万条、WS 堵死控制帧发不出去）。
+    """
+
+    from observatory_agent.core.envelope import new_envelope  # noqa: PLC0415
+    from observatory_agent.core.link import Link  # noqa: PLC0415
+
+    link = Link(token="tok", base_urls=["https://example.invalid"], device_uid="OBS-T")
+
+    class _FakeWS:
+        def __init__(self) -> None:
+            self.inbox: asyncio.Queue[str] = asyncio.Queue()
+            self.sent: list[str] = []
+
+        async def recv(self) -> str:
+            return await self.inbox.get()
+
+        async def send(self, msg: str) -> None:
+            self.sent.append(msg)
+
+    async def scenario() -> None:
+        ws = _FakeWS()
+        orig_flush = link._flush_ws  # noqa: SLF001
+
+        async def flush_and_drain(w) -> None:
+            await orig_flush(w)
+            while w.inbox.qsize() and len(w.sent) < 20:
+                await link._ws_receive_once(w)  # noqa: SLF001
+
+        link._flush_ws = flush_and_drain  # type: ignore[method-assign] # noqa: SLF001
+        # 1) 服务端 pong 回执：游标推进，但不得入队新的 pong。
+        pong_env = new_envelope("pong", {"ack_id": "up-1"}, ts_ms=1, msg_id="srv-pong-1")
+        await ws.inbox.put(pong_env.to_json())
+        await link._ws_receive_once(ws)  # noqa: SLF001
+        assert link._last_downlink_id == "srv-pong-1"  # noqa: SLF001
+        assert link._outbox.pending_count == 0, "pong 回执不应产生新的上行 pong"  # noqa: SLF001
+
+        # 2) 服务端 control 下行：游标推进且立即产生一条确认 pong（且只一条）。
+        ctrl_env = new_envelope(
+            "control", {"session": "s", "action": "start"}, ts_ms=2, msg_id="srv-ctrl-1"
+        )
+
+        async def noop_deliver(_e):
+            return True
+
+        link._deliver = noop_deliver  # type: ignore[method-assign] # noqa: SLF001
+        await ws.inbox.put(ctrl_env.to_json())
+        await link._ws_receive_once(ws)  # noqa: SLF001
+        assert link._last_downlink_id == "srv-ctrl-1"  # noqa: SLF001
+        sent_after_ctrl = list(ws.sent)
+        assert any('"t":"pong"' in m or '"t": "pong"' in m for m in sent_after_ctrl), sent_after_ctrl
+        # 模拟服务端收到 pong 后回发的 pong 回执再进循环：必须终止，不再产生新帧。
+        for i in range(20):
+            receipt = new_envelope("pong", {"ack_id": "up-x"}, ts_ms=3, msg_id=f"receipt-{i}")
+            await ws.inbox.put(receipt.to_json())
+            await link._ws_receive_once(ws)  # noqa: SLF001
+        assert len(ws.sent) == len(sent_after_ctrl), "pong 回执引发了自激循环"
+
+    asyncio.run(scenario())

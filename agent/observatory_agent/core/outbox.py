@@ -781,6 +781,24 @@ class Outbox:
             replayed.append(entry)
         return replayed
 
+    def purge_pong_backlog(self) -> int:
+        """启动时丢弃积压的 ``pong`` 上行确认包（0.3.49 防风暴残留重放）。
+
+        ``pong`` 只携带下行确认游标（``last_ack_id``），历史 pong 的游标早已
+        过期，重放它们没有任何价值，只会白白形成上行洪峰。静默期的最新游标
+        会随启动后的第一条 pong/心跳自然上报。
+        """
+
+        doomed = [entry.msg_id for entry in self._entries if entry.kind == "pong"]
+        if not doomed:
+            return 0
+        self._entries = [entry for entry in self._entries if entry.kind != "pong"]
+        self._bytes = sum(entry.size_bytes for entry in self._entries)
+        self._dropped += len(doomed)
+        self._store_call("purge_pong_backlog", lambda: self._store and self._store.delete_many(doomed))
+        self._log.warning("启动清理 outbox 中 %s 条积压的过期 pong 确认包", len(doomed))
+        return len(doomed)
+
     def clear(self) -> int:
         """清空队列（仅用于关闭/测试）；返回丢弃条数。"""
 

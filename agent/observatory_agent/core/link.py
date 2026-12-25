@@ -554,6 +554,11 @@ class Link:
             return
         if self._closing:
             raise LinkClosed("链路已关闭，不能重新启动")
+        # 0.3.49：清理历史 pong 风暴在 sqlite outbox 里留下的未确认积压，
+        # 防止升级重启后先把几千条过期确认包回灌给服务端。
+        purge = getattr(self._outbox, "purge_pong_backlog", None)
+        if callable(purge):
+            purge()
         loop = asyncio.get_running_loop()
         self._tasks = [
             loop.create_task(self._carrier_loop(), name="observatory-link-carrier"),
@@ -1279,14 +1284,16 @@ class Link:
                     log.warning("收到无法解析的下行信封（忽略）: %s", exc)
                     return
                 ack_before = self._last_downlink_id
+                # 0.3.49：**绝不回 ack 服务端的 pong/ping**——服务端对每条上行
+                # 都回一个 pong 确认（carrier_ws ack_envelope），若我们再把
+                # pong 的下行游标推进当作"新下行"立刻回 pong，就形成自激死循环
+                # （agent 每 7ms 塞一条 pong，outbox 溢出游标刷出数百万条丢弃日志，
+                # WS 被占满导致控制帧完全发不出去，且服务端 keepalive 超时踢线）。
+                # 下行游标本就随下一次真实上行（心跳/result/pong 回复）自然捎带，
+                # 只有非 ping/pong 的**下行业务信封**才值得为它单独发一次 pong。
+                ackable = envelope.type not in {"ping", "pong"}
                 await self._on_downlink(envelope)
-                # 0.3.47：**下行游标一旦推进立即回 pong 确认**。此前游标只在
-                # 下一次文本上行（心跳 20s 一次）才捎带 ``last_ack_id`` 给服务端，
-                # 控制画面走二进制通道不带游标——服务端把未确认的 control start
-                # 每 13~23 秒重传一次，worker 每次收到重复 start 都把采集线程杀掉
-                # 重启（画面每 15s 卡一下、seq 归 1 重发整帧）。现在即时确认，
-                # 服务端几百毫秒内收到 ack 就不再重传。
-                if self._last_downlink_id != ack_before:
+                if ackable and self._last_downlink_id != ack_before:
                     try:
                         await self.send(
                             "pong",
