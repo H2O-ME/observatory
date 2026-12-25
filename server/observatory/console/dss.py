@@ -48,6 +48,9 @@ router = APIRouter(prefix="/dss", tags=["dss"], dependencies=[Depends(require_ad
 
 CHANNEL_ID_RE = re.compile(r"^[0-9]+\$[0-9]+\$[0-9]+\$[0-9]+$")
 CHANNEL_TYPES = "1,2,3,4,5,6,7,8,10,11,12,14,15,33"
+# Cloudflare Browser Integrity Check rejects Python-urllib's default User-Agent
+# with error 1010; send a standard browser UA through CF tunnels.
+HTTP_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
 MAX_STREAM_SECONDS = 600.0
 START_VIDEO_TIMEOUT_S = 20.0
 
@@ -129,7 +132,7 @@ class DssClient:
             req = urllib.request.Request(
                 self.base + "/admin/API/accounts/authorize",
                 data=json.dumps(body).encode("utf-8"),
-                headers={"Content-Type": "application/json"},
+                headers={"Content-Type": "application/json", "User-Agent": HTTP_UA},
                 method="POST",
             )
             try:
@@ -168,7 +171,7 @@ class DssClient:
         req = urllib.request.Request(
             self.base + path,
             data=data,
-            headers={"Content-Type": "application/json", "X-Subject-Token": tok},
+            headers={"Content-Type": "application/json", "User-Agent": HTTP_UA, "X-Subject-Token": tok},
             method=method,
         )
         ctx = ssl._create_unverified_context()

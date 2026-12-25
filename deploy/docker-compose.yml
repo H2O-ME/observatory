@@ -45,7 +45,7 @@ services:
     cap_drop:
       - ALL
     # 16G 机器与 mysql/new-api 等共居，给 2G/4 核裕量（构建不受此限制）
-    mem_limit: ${OBS_MEM_LIMIT:-2g}
+    mem_limit: ${OBS_MEM_LIMIT:-4g}
     cpus: ${OBS_CPUS:-4.0}
     pids_limit: ${OBS_PIDS_LIMIT:-256}
     # F45: 20s 长轮询 hold + 优雅关闭窗口顶死会 SIGKILL 在途连接；30s + 进程内
