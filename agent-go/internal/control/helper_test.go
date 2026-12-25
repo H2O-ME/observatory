@@ -3,6 +3,7 @@ package control
 import (
 	"bytes"
 	"image"
+	"image/color"
 	"io"
 	"testing"
 	"time"
@@ -189,5 +190,37 @@ func TestDeltaEncoderMergesHorizontalDirtyRun(t *testing.T) {
 	}
 	if len(tile.Data) >= perTileBytes {
 		t.Fatalf("条带应小于逐格总和: strip=%d tiles=%d", len(tile.Data), perTileBytes)
+	}
+}
+
+func TestControlQualityFloorMatchesPythonAndABR(t *testing.T) {
+	if controlMinQuality != 30 || controlABRFloorQ != controlMinQuality {
+		t.Fatalf("画质下限应与 Python/ABR 一致为 30: min=%d floor=%d", controlMinQuality, controlABRFloorQ)
+	}
+	img := image.NewRGBA(image.Rect(0, 0, 320, 180))
+	for y := 0; y < 180; y++ {
+		for x := 0; x < 320; x++ {
+			v := uint8((x*7 + y*13) % 251)
+			img.SetRGBA(x, y, color.RGBA{R: v, G: (v * 3) % 255, B: (v * 7) % 255, A: 255})
+		}
+	}
+	low, err := (&deltaEncoder{}).encodeFrame(img, 5, true, time.UnixMilli(1_700_000_000_000))
+	if err != nil {
+		t.Fatalf("low encode: %v", err)
+	}
+	floor, err := (&deltaEncoder{}).encodeFrame(img, 30, true, time.UnixMilli(1_700_000_000_000))
+	if err != nil {
+		t.Fatalf("floor encode: %v", err)
+	}
+	lowC, err := controlframe.Decode(low)
+	if err != nil {
+		t.Fatalf("decode low: %v", err)
+	}
+	floorC, err := controlframe.Decode(floor)
+	if err != nil {
+		t.Fatalf("decode floor: %v", err)
+	}
+	if !bytes.Equal(lowC.Full, floorC.Full) {
+		t.Fatalf("低于 30 的入参必须钳制到 30，整帧 JPEG 应完全一致: low=%d floor=%d", len(lowC.Full), len(floorC.Full))
 	}
 }

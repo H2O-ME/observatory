@@ -35,6 +35,9 @@ const (
 	controlFullTileRatio = 0.65
 	controlFullTileFloor = 6
 	controlFullRefresh   = 90 * time.Second
+	// controlMinQuality 0.3.50：控制流 JPEG 质量硬下限，与 Python
+	// CONTROL_MIN_QUALITY / ABR floor 一致（防止 0.3.46 的 16 残留压糊画面）。
+	controlMinQuality = 30
 )
 
 // HelperOptions 控制 helper 的启动参数（全部经命令行从服务进程传入）。
@@ -61,8 +64,10 @@ func RunHelper(opts HelperOptions, stdin io.Reader, stdout io.Writer, stderr io.
 	if opts.FPS > 15 {
 		opts.FPS = 15
 	}
-	if opts.Quality < 16 {
-		opts.Quality = 16
+	// 0.3.50：与 Python CONTROL_MIN_QUALITY 对齐——控制流画质下限固定 30，
+	// 即使 ABR/调用方传入更低值也不退回 0.3.46 的模糊画质区间。
+	if opts.Quality < controlMinQuality {
+		opts.Quality = controlMinQuality
 	}
 	if opts.Quality > 95 {
 		opts.Quality = 95
@@ -113,12 +118,13 @@ func RunHelper(opts HelperOptions, stdin io.Reader, stdout io.Writer, stderr io.
 				// 0.3.43：浏览器要求整帧刷新（增量链断裂/解码失败）。
 				forceFull.Store(true)
 				continue
-			case "quality":
-				// 0.3.44：服务进程 ABR 调档（快降慢升，见 manager.go）。
-				if q := toInt(ev["q"]); q >= 16 && q <= 95 {
-					quality.Store(int32(q))
-				}
-				continue
+				case "quality":
+					// 0.3.44：服务进程 ABR 调档（快降慢升，见 manager.go）。
+					// 0.3.50：下限对齐 30（与 manager controlABRFloorQ 一致）。
+					if q := toInt(ev["q"]); q >= controlMinQuality && q <= 95 {
+						quality.Store(int32(q))
+					}
+					continue
 			}
 			if !state.HandleEvent(ev) {
 				fmt.Fprintf(stderr, "input event not handled: kind=%v action=%v\n", ev["kind"], ev["action"])
@@ -199,6 +205,9 @@ type deltaEncoder struct {
 
 // encodeFrame 返回 nil payload 表示画面无变化（调用方跳过发送、不推进序号）。
 func (d *deltaEncoder) encodeFrame(current *image.RGBA, quality int, force bool, now time.Time) ([]byte, error) {
+	if quality < controlMinQuality {
+		quality = controlMinQuality
+	}
 	bounds := current.Bounds()
 	width, height := bounds.Dx(), bounds.Dy()
 	needFull := force ||
@@ -364,6 +373,9 @@ func captureLoop(opts HelperOptions, stopCh <-chan struct{}, inputWake <-chan st
 		frameQuality := opts.Quality
 		if quality != nil {
 			frameQuality = int(quality.Load())
+		}
+		if frameQuality < controlMinQuality {
+			frameQuality = controlMinQuality
 		}
 		if opts.Delta {
 			imageData, err := capturer.CaptureImage()
