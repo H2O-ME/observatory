@@ -4,8 +4,8 @@
 1. 点下载后取回由**服务端**执行，浏览器关掉/换页不影响；
 2. 完成后从服务器下载，字节与设备源文件一致（sha256 可核对）；
 3. 固定 24h 保留，到期/删除都先删行再删文件；
-4. 设备中途失败必须如实标 failed 并清掉 ``.part``，不留半截文件；
-5. 服务重启后残留的 running 行转 failed（内存任务已随进程消失）。
+4. 0.3.52 起设备中途失败如实标 failed 但**保留 ``.part`` 供 ``/resume`` 断点续传**（24h 到期仍由清理器回收）；
+5. 服务重启后残留的 running 行转 failed（内存任务随进程消失，``.part`` 保留可续传）。
 
 设备侧用假 session 直接返回 base64 分片，不经过真实链路；``ensure_reachable``
 被替换成 no-op（它的"在线才可操作"语义由 files 测试覆盖，本文件测的是取回生命周期）。
@@ -48,8 +48,16 @@ class FakeReadSession:
     carrier: str = "http"
     last_seen_ms: int = field(default_factory=lambda: int(time.time() * 1000))
 
-    async def request(self, kind: str, body: dict[str, Any], *, timeout_s: float | None = None) -> FakeResult:
+    async def request(
+        self,
+        kind: str,
+        body: dict[str, Any],
+        *,
+        timeout_s: float | None = None,
+        deadline_ms: int | None = None,
+    ) -> FakeResult:
         assert kind == "files"
+        _ = (timeout_s, deadline_ms)
         assert body.get("op") == "read"
         self.calls += 1
         if self.block:
@@ -205,31 +213,57 @@ def test_transfer_completes_and_content_matches(app_client, monkeypatch) -> None
     assert ready["device_uid"] == uid
 
 
-def test_device_failure_marks_failed_and_cleans_part(app_client, monkeypatch) -> None:
+def test_device_failure_keeps_part_and_resume_completes(app_client, monkeypatch) -> None:
+    """0.3.52：中途失败保留 .part；换健康链路后 /resume 从断点续传且字节与哈希一致。"""
+
+    import observatory.console.transfers as mod  # noqa: PLC0415
+
     client = app_client
     _patch_reachable(monkeypatch)
     headers = _admin(client)
     uid = "OBS-TRANSFER-FAIL"
     _enrol(client, uid)
-    payload = b"x" * (2 * 1024 * 1024)
+    payload = bytes(i % 251 for i in range(2 * 1024 * 1024 + 12345))
     session = FakeReadSession(payload=payload, fail_at=2)
     monkeypatch.setattr(client.app.state, "links", FakeLinks(session))
 
-    response = client.post(
-        f"/api/v1/devices/{uid}/files/transfers",
-        json={"path": "C:\\big.bin", "size": len(payload)},
-        headers=headers,
-    )
-    assert response.status_code == 200, response.text
-    transfer_id = response.json()["data"]["id"]
+    async def no_sleep(_s):
+        return None
 
-    failed = _wait_status(client, headers, transfer_id, {"ready", "failed"})
-    assert failed["status"] == "failed"
-    assert "设备离线" in failed["error"]
-    assert failed["expires_at_ms"] is None, "失败的任务没有保留倒计时"
-    assert _spool_files() == [], "失败必须删掉半截 .part"
+    orig_sleep = mod.asyncio.sleep
+    mod.asyncio.sleep = no_sleep
+    try:
+        response = client.post(
+            f"/api/v1/devices/{uid}/files/transfers",
+            json={"path": "C:\\big.bin", "size": len(payload)},
+            headers=headers,
+        )
+        assert response.status_code == 200, response.text
+        transfer_id = response.json()["data"]["id"]
 
-    assert client.get(f"/api/v1/file-transfers/{transfer_id}/content", headers=headers).status_code == 422
+        failed = _wait_status(client, headers, transfer_id, {"ready", "failed"})
+        assert failed["status"] == "failed"
+        assert "设备离线" in failed["error"]
+        assert failed["expires_at_ms"] is None, "失败的任务没有保留倒计时"
+        assert failed["received_bytes"] > 0, "失败前已下载的分片进度必须保留"
+        assert _spool_files(), "失败应保留 .part 供断点续传"
+
+        # 换掉断掉的链路，从断点续传
+        healthy = FakeReadSession(payload=payload)
+        monkeypatch.setattr(client.app.state, "links", FakeLinks(healthy))
+        resumed = client.post(f"/api/v1/file-transfers/{transfer_id}/resume", headers=headers)
+        assert resumed.status_code == 200, resumed.text
+        assert resumed.json()["data"]["resume_offset"] == failed["received_bytes"]
+
+        ready = _wait_status(client, headers, transfer_id, {"ready", "failed"})
+        assert ready["status"] == "ready", ready
+        assert ready["received_bytes"] == len(payload)
+        download = client.get(ready["content_url"], headers=headers)
+        assert download.status_code == 200
+        assert download.content == payload
+        assert download.headers["x-sha256"] == hashlib.sha256(payload).hexdigest()
+    finally:
+        mod.asyncio.sleep = orig_sleep
 
 
 def test_delete_cancels_running_and_removes_bytes(app_client, monkeypatch) -> None:
@@ -328,7 +362,7 @@ def test_restart_recovery_fails_interrupted_rows(app_client) -> None:
         part = client.app.state.settings.transfers_dir / "deadbeef.bin.part"
         part.write_bytes(b"partial")
         await recover_interrupted_transfers(client.app)
-        assert not part.exists(), "中断任务的 .part 必须清掉"
+        assert part.exists(), "0.3.52：服务重启中断保留 .part 供断点续传"
         return transfer_id
 
     transfer_id = client.portal.call(seed_interrupted)
