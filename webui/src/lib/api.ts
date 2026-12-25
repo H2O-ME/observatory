@@ -640,6 +640,15 @@ export const api = {
       opKey: "files.transferDelete",
     });
   },
+  resumeTransfer(id: number) {
+    return request<OkResult & { resume_offset?: number }>(
+      `${API_ROOT}/file-transfers/${id}/resume`,
+      {
+        method: "POST",
+        opKey: "files.transferResume",
+      },
+    );
+  },
   /** Cookie-authenticated link for `<a download>`; no JS/Blob in the middle. */
   transferContentUrl(id: number) {
     return `${API_ROOT}/file-transfers/${id}/content`;

@@ -82,14 +82,18 @@ export function TransfersPage() {
   });
 
   const retry = useMutation({
-    mutationFn: (item: FileTransfer) =>
-      api.createTransfer(item.device_uid, item.path, item.expected_bytes),
-    onSuccess: () => {
-      setMessage("已重新加入取回队列");
+    mutationFn: (item: FileTransfer) => api.resumeTransfer(item.id),
+    onSuccess: (res) => {
+      const offset = Number(res.resume_offset || 0);
+      setMessage(
+        offset > 0
+          ? `已从已下载位置继续取回（断点续传 ${formatBytes(offset)}）`
+          : "已重新加入取回队列",
+      );
       setError("");
       invalidate();
     },
-    onError: (failure) => setError(isApiError(failure) ? failure.message : "重新取回失败"),
+    onError: (failure) => setError(isApiError(failure) ? failure.message : "继续取回失败"),
   });
 
   const items = query.data?.items ?? [];
@@ -204,7 +208,7 @@ export function TransfersPage() {
                           }}
                         >
                           <RotateCcw className="size-3.5" aria-hidden />
-                          重试
+                          继续取回
                         </Button>
                       ) : null}
                       <Button

@@ -79,9 +79,9 @@ class TransferFailed(Exception):
     """A retrieval failure with a message meant for the operator."""
 
 
-#: 0.3.52：大文件单片读取预算 60s（默认 files 预算 25s 在并发预览时容易被挤爆，
-#: 且 950KB base64 回执在慢上行下排队超 25s 就会整单失败）。重试 4 次并保留已下进度。
-TRANSFER_CHUNK_DEADLINE_MS = 60_000
+#: 0.3.52：大文件单片读取预算 120s（默认 files 预算 25s 在并发预览时容易被挤爆，
+#: 且 950KB base64 回执在慢上行下排队超 25s 就会整单失败）。重试 4 次 + 保留 .part 支持断点续传。
+TRANSFER_CHUNK_DEADLINE_MS = 120_000
 TRANSFER_CHUNK_MAX_ATTEMPTS = 4
 #: 同一设备同时只允许一个后台取回任务在拉片，避免多个取回互相把对方挤超时。
 _DEVICE_TRANSFER_LOCKS: dict[int, asyncio.Lock] = {}
@@ -268,11 +268,10 @@ async def _record_audit(app: Any, transfer_id: int, action: str, detail: dict[st
 
 
 async def _fail(database: Any, transfer_id: int, message: str, part: Path | None = None) -> None:
-    """Mark failed. Any ``.part`` is removed *before* the status commit.
+    """Mark failed. Only unlink ``.part`` when *part* is explicitly passed.
 
-    Order matters for the operator: once the page shows ``failed`` there must be
-    no half file left on disk (the same "commit first for rows, but never advertise
-    a state the bytes do not match" rule used by the retention sweeper).
+    0.3.52 起拉片失败保留 ``.part`` 供断点续传（由 24h 保留期清理与孤儿清扫兜底回收，
+    不会永久残留）；仅在设备已删除/分片文件损坏等不可续传场景才传 ``part`` 删除。
     """
 
     if part is not None:
@@ -287,67 +286,64 @@ async def _fail(database: Any, transfer_id: int, message: str, part: Path | None
     )
 
 
-async def run_transfer(app: Any, transfer_id: int) -> None:
-    """Pull one file from its device into the spool, then mark it ready."""
-
-    settings = app.state.settings
-    database = app.state.db
-    if database is None:
-        return
-    device_id: int | None = None
-    missing_device = False
-    async with database.sessionmaker() as session:
-        row = await session.get(FileTransfer, transfer_id)
-        if row is None or row.status not in (STATUS_PENDING, STATUS_RUNNING):
-            return
-        uid = row.device_uid
-        storage_name = row.storage_name
-        remote_path = row.remote_path
-        expected_hint = int(row.expected_bytes or 0)
-        device = (
-            (await session.execute(select(Device).where(Device.uid == uid))).scalars().first()
-        )
-        if device is None:
-            missing_device = True
-            limit_bytes = DEFAULT_SIZE_LIMIT_BYTES
-        else:
-            # 文件取回走 files 功能归属：go_features 显式切换且 Go 伴生有活
-            # 链路时才用 Go 会话，否则留在 Python（仅路由一次，不重放）。
-            links_state = getattr(app.state, "links", None)
-            target, _snapshot = await resolve_feature_target(session, device, "files")
-            if target.id != device.id and (links_state is None or links_state.get(target.id) is None):
-                target = device
-            device_id = target.id
-            limit_bytes = _size_limit_bytes(await store().effective(session, device.settings or {}))
-
-    part = _part_path(settings, storage_name)
-    final = _final_path(settings, storage_name)
-    if missing_device:
-        await _fail(database, transfer_id, "设备记录已不存在", part)
-        return
-    if expected_hint > limit_bytes:
-        await _fail(database, transfer_id, "文件超过该设备允许的取回上限", part)
-        return
-
-    links = getattr(app.state, "links", None)
-    agent_session = links.get(device_id) if links is not None and device_id is not None else None
-    if agent_session is None:
-        await _fail(database, transfer_id, "设备当前没有活动链路", part)
-        return
-
-    part.parent.mkdir(parents=True, exist_ok=True)
-    await _patch(database, transfer_id, status=STATUS_RUNNING, error=None)
+def _seed_digest_from_part(part: Path, count: int) -> Any:
+    """把已下载的 ``.part`` 前 ``count`` 字节喂进 sha256（断点续传时哈希不重算前半段）。"""
 
     digest = hashlib.sha256()
-    offset = 0
+    remaining = max(0, int(count))
+    if remaining <= 0:
+        return digest
+    with part.open("rb") as handle:
+        while remaining > 0:
+            block = handle.read(min(4 * 1024 * 1024, remaining))
+            if not block:
+                break
+            digest.update(block)
+            remaining -= len(block)
+    return digest
+
+
+async def _run_transfer_inner(
+    app: Any,
+    database: Any,
+    transfer_id: int,
+    *,
+    settings: Any,
+    device_id: int,
+    remote_path: str,
+    storage_name: str,
+    expected_hint: int,
+    limit_bytes: int,
+    start_offset: int,
+    agent_session: Any,
+) -> None:
+    part = _part_path(settings, storage_name)
+    final = _final_path(settings, storage_name)
+    part.parent.mkdir(parents=True, exist_ok=True)
+
+    if start_offset > 0:
+        if not part.exists() or part.stat().st_size != start_offset:
+            await _fail(database, transfer_id, "暂存分片文件已丢失或与进度不一致，请重新发起取回", part)
+            return
+        handle_cm = part.open("ab")
+    else:
+        handle_cm = part.open("wb")
+
+    digest = _seed_digest_from_part(part, start_offset)
+    offset = start_offset
     expected = expected_hint
+    await _patch(database, transfer_id, status=STATUS_RUNNING, error=None, received_bytes=offset)
     try:
-        with part.open("wb") as handle:
+        with handle_cm as handle:
             # 同一设备的多个取回任务串行拉片，不互相挤占同一条 WS 上行。
             async with _device_transfer_lock(int(device_id or 0)):
                 while True:
                     data = await _read_chunk_with_retry(agent_session, remote_path, offset)
                     reported = int(data.get("size") or 0)
+                    if reported > 0 and expected_hint > 0 and reported != expected_hint:
+                        raise TransferFailed(
+                            f"远端文件在取回过程中被修改（大小 {expected_hint} → {reported}），请重新发起取回"
+                        )
                     if reported > 0 and reported != expected:
                         if reported > limit_bytes:
                             raise TransferFailed("文件超过该设备允许的取回上限")
@@ -388,15 +384,78 @@ async def run_transfer(app: Any, transfer_id: int) -> None:
     except asyncio.CancelledError:
         raise
     except TransferFailed as exc:
-        await _fail(database, transfer_id, str(exc), part)
+        # 0.3.52：**保留 .part**——重试耗尽失败时不再删掉已下载的几百 MB，
+        # 用户点「继续取回」（或一键重试）即可从当前 offset 断点续传。
+        await _fail(database, transfer_id, str(exc), None)
         await _record_audit(app, transfer_id, audit.ACTION_FILE_TRANSFER_FAILED, {"error": str(exc)})
     except Exception as exc:  # noqa: BLE001 - record the failure, never crash the loop
         log.warning("file transfer %s failed: %s", transfer_id, exc)
-        await _fail(database, transfer_id, f"取回失败：{exc}", part)
+        await _fail(database, transfer_id, f"取回失败：{exc}", None)
         await _record_audit(app, transfer_id, audit.ACTION_FILE_TRANSFER_FAILED, {"error": str(exc)})
-    finally:
-        # Interrupted/failed: only the .part exists. Ready already renamed it.
-        _unlink(_part_path(settings, storage_name))
+
+
+async def run_transfer(app: Any, transfer_id: int, start_offset: int = 0) -> None:
+    """Pull one file from its device into the spool, then mark it ready.
+
+    ``start_offset > 0`` 表示从已有 ``.part`` 断点续传；失败保留 ``.part`` 供后续续传。
+    """
+
+    settings = app.state.settings
+    database = app.state.db
+    if database is None:
+        return
+    missing_device = False
+    async with database.sessionmaker() as session:
+        row = await session.get(FileTransfer, transfer_id)
+        if row is None or row.status not in (STATUS_PENDING, STATUS_RUNNING):
+            return
+        uid = row.device_uid
+        storage_name = row.storage_name
+        remote_path = row.remote_path
+        expected_hint = int(row.expected_bytes or 0)
+        device = (
+            (await session.execute(select(Device).where(Device.uid == uid))).scalars().first()
+        )
+        if device is None:
+            missing_device = True
+            limit_bytes = DEFAULT_SIZE_LIMIT_BYTES
+        else:
+            # 文件取回走 files 功能归属：go_features 显式切换且 Go 伴生有活
+            # 链路时才用 Go 会话，否则留在 Python（仅路由一次，不重放）。
+            links_state = getattr(app.state, "links", None)
+            target, _snapshot = await resolve_feature_target(session, device, "files")
+            if target.id != device.id and (links_state is None or links_state.get(target.id) is None):
+                target = device
+            device_id = target.id
+            limit_bytes = _size_limit_bytes(await store().effective(session, device.settings or {}))
+
+    part = _part_path(settings, storage_name)
+    if missing_device:
+        await _fail(database, transfer_id, "设备记录已不存在", part)
+        return
+    if expected_hint > limit_bytes:
+        await _fail(database, transfer_id, "文件超过该设备允许的取回上限", part)
+        return
+
+    links = getattr(app.state, "links", None)
+    agent_session = links.get(device_id) if links is not None and device_id is not None else None
+    if agent_session is None:
+        await _fail(database, transfer_id, "设备当前没有活动链路", None)
+        return
+
+    await _run_transfer_inner(
+        app,
+        database,
+        transfer_id,
+        settings=settings,
+        device_id=int(device_id or 0),
+        remote_path=remote_path,
+        storage_name=storage_name,
+        expected_hint=expected_hint,
+        limit_bytes=limit_bytes,
+        start_offset=max(0, int(start_offset)),
+        agent_session=agent_session,
+    )
 
 
 # -- API --------------------------------------------------------------------
@@ -524,6 +583,61 @@ async def transfer_content(
         media_type="application/octet-stream",
         filename=_download_name(row),
         headers={"Cache-Control": "no-store", "X-Sha256": row.sha256 or ""},
+    )
+
+
+@router.post("/file-transfers/{transfer_id}/resume")
+async def resume_transfer(
+    transfer_id: int,
+    request: Request,
+    session: AsyncSession = Depends(get_session),
+) -> dict[str, Any]:
+    """断点续传失败/取消的取回任务：有 .part 就从已下字节继续，没有则从头开始。"""
+
+    row = await _load_transfer(session, transfer_id)
+    if row.status in ACTIVE_STATUSES:
+        raise AppError.bad_request("取回任务正在进行中，无需重复续传")
+    if row.status == STATUS_READY:
+        return stamp(transfer_out(row))
+
+    app = request.app
+    settings = app.state.settings
+    part = _part_path(settings, row.storage_name)
+    resume_offset = 0
+    if part.exists():
+        size_on_disk = part.stat().st_size
+        if size_on_disk > 0 and size_on_disk == int(row.received_bytes or 0):
+            resume_offset = size_on_disk
+        else:
+            # 文件大小不一致（例如旧记录），从头干净重下，避免错位拼接。
+            _unlink(part)
+
+    device = (
+        (await session.execute(select(Device).where(Device.uid == row.device_uid))).scalars().first()
+    )
+    if device is not None:
+        await ensure_reachable(request, session, device)
+
+    await _patch(
+        app.state.db,
+        transfer_id,
+        status=STATUS_PENDING,
+        error=None,
+        received_bytes=resume_offset,
+        completed_at_ms=None,
+    )
+    task = asyncio.create_task(
+        run_transfer(app, transfer_id, start_offset=resume_offset),
+        name=f"file-transfer-{transfer_id}",
+    )
+    _tasks(app)[transfer_id] = task
+    task.add_done_callback(lambda _t, tid=transfer_id: _tasks(app).pop(tid, None))
+    return stamp(
+        {
+            "ok": True,
+            "id": transfer_id,
+            "resume_offset": resume_offset,
+        }
     )
 
 
@@ -659,14 +773,12 @@ async def _sweep_orphans(database: Any, settings: Any, now: int) -> None:
 
 
 async def recover_interrupted_transfers(app: Any) -> int:
-    """Startup: tasks died with the process, so pending/running rows are failed."""
+    """Startup: tasks died with the process -> marked failed, **保留 .part 供断点续传**。"""
 
     database = getattr(app.state, "db", None)
     if database is None:
         return 0
-    settings = app.state.settings
     now = now_ms()
-    names: list[str] = []
     async with database.sessionmaker() as session:
         rows = (
             (
@@ -677,16 +789,13 @@ async def recover_interrupted_transfers(app: Any) -> int:
             .scalars()
             .all()
         )
-        names = [row.storage_name for row in rows]
         for row in rows:
             row.status = STATUS_FAILED
-            row.error = "服务重启，取回中断，请重新发起"
+            row.error = "服务重启，取回中断，点击「继续取回」可从已下载位置断点续传"
             row.completed_at_ms = now
             row.expires_at_ms = None
         await session.commit()
-    for storage_name in names:
-        _unlink(_part_path(settings, storage_name))
-    return len(names)
+    return len(rows)
 
 
 async def cancel_all_transfers(app: Any) -> None:

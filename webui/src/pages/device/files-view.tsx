@@ -235,6 +235,17 @@ export function FilesView({ device }: { device: Device }) {
     onError: (failure) => setError(isApiError(failure) ? failure.message : "取消取回失败"),
   });
 
+  const resumeTransfer = useMutation({
+    mutationFn: (id: number) => api.resumeTransfer(id),
+    onSuccess: (res) => {
+      const offset = Number(res.resume_offset || 0);
+      setMessage(offset > 0 ? `已从断点继续取回（已下 ${formatBytes(offset)}）` : "已重新加入取回队列");
+      setError("");
+      void queryClient.invalidateQueries({ queryKey: ["file-transfers"] });
+    },
+    onError: (failure) => setError(isApiError(failure) ? failure.message : "继续取回失败"),
+  });
+
   useEffect(() => {
     // Leaving the tab (unmount) cancels an in-flight *upload*. Retrieval is a
     // server-side task now, so it deliberately survives this.
@@ -595,6 +606,16 @@ export function FilesView({ device }: { device: Device }) {
                         onClick={() => deleteTransfer.mutate(item.id)}
                       >
                         取消
+                      </Button>
+                    ) : item.status === "failed" ? (
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        className="shrink-0"
+                        disabled={resumeTransfer.isPending}
+                        onClick={() => resumeTransfer.mutate(item.id)}
+                      >
+                        继续取回
                       </Button>
                     ) : null}
                   </div>

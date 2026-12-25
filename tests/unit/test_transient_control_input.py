@@ -198,7 +198,7 @@ def test_transfer_chunk_retries_timeout_and_preserves_offset() -> None:
     assert data["eof"] is True
     assert len(calls) == 3
     assert all(off == 27238400 for off, _ in calls), "重试必须保持原 offset 不丢已下进度"
-    assert all(dl == TRANSFER_CHUNK_DEADLINE_MS == 60000 for _, dl in calls)
+    assert all(dl == TRANSFER_CHUNK_DEADLINE_MS == 120000 for _, dl in calls)
 
 
 def test_transfer_chunk_non_retryable_error_fails_immediately() -> None:
@@ -223,3 +223,95 @@ def test_transfer_chunk_non_retryable_error_fails_immediately() -> None:
     with _pytest.raises(TransferFailed, match="找不到文件"):
         asyncio.run(_read_chunk_with_retry(_FakeSession(), "C:/missing", 0))
     assert calls == 1
+
+
+def test_transfer_resume_from_part_matches_full_sha256(tmp_path) -> None:
+    """0.3.52：断点续传后最终 sha256 与整文件一致，且不会重复拼接前半段。"""
+
+    import base64  # noqa: PLC0415
+    import hashlib  # noqa: PLC0415
+    from types import SimpleNamespace  # noqa: PLC0415
+
+    import observatory.console.transfers as mod  # noqa: PLC0415
+    from observatory.console.transfers import _run_transfer_inner  # noqa: PLC0415
+
+    full = b"0123456789abcdef" * 100
+    part_dir = tmp_path
+    part = part_dir / "abc.part"
+    part.write_bytes(full[:800])
+    final = part_dir / "abc"
+
+    settings = SimpleNamespace()
+    settings_path = {"part": str(part), "final": str(final)}
+
+    orig_part_fn = mod._part_path
+    orig_final_fn = mod._final_path
+    mod._part_path = lambda _s, _n: __import__("pathlib").Path(settings_path["part"])
+    mod._final_path = lambda _s, _n: __import__("pathlib").Path(settings_path["final"])
+
+    patches: dict[str, object] = {}
+    chunk = 256
+
+    class _FakeSession:
+        async def request(self, kind, body, *, timeout_s=None, deadline_ms=None):
+            off = int(body["offset"])
+            seg = full[off : off + chunk]
+            return SimpleNamespace(
+                ok=True,
+                status="ok",
+                result={
+                    "data": base64.b64encode(seg).decode(),
+                    "eof": off + len(seg) >= len(full),
+                    "size": len(full),
+                },
+            )
+
+    class _FakeDB:
+        class sessionmaker:
+            def __init__(self):
+                pass
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *_a):
+                pass
+
+    orig_patch = mod._patch
+
+    async def fake_patch(_db, _tid, **fields):
+        patches.update(fields)
+        return True
+
+    mod._patch = fake_patch
+
+    async def fake_audit(*_a, **_kw):
+        return None
+
+    orig_audit = mod._record_audit
+    mod._record_audit = fake_audit
+    try:
+        asyncio.run(
+            _run_transfer_inner(
+                None,
+                _FakeDB(),
+                1,
+                settings=settings,
+                device_id=1,
+                remote_path="C:/f.bin",
+                storage_name="abc",
+                expected_hint=len(full),
+                limit_bytes=len(full),
+                start_offset=800,
+                agent_session=_FakeSession(),
+            )
+        )
+    finally:
+        mod._part_path = orig_part_fn
+        mod._final_path = orig_final_fn
+        mod._patch = orig_patch
+        mod._record_audit = orig_audit
+
+    assert final.read_bytes() == full
+    assert patches["status"] == "ready"
+    assert patches["sha256"] == hashlib.sha256(full).hexdigest()
