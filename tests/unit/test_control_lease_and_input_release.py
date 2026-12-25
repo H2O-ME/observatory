@@ -768,3 +768,120 @@ def test_link_pong_receipt_does_not_trigger_instant_pong_storm() -> None:
         assert len(ws.sent) == len(sent_after_ctrl), "pong 回执引发了自激循环"
 
     asyncio.run(scenario())
+
+
+def test_real_server_session_and_agent_link_exchange_converges() -> None:
+    """0.3.49：用真实服务端 ``AgentSession`` + 真实 agent ``Link`` 跑完整收发闭环。
+
+    复刻 ``carrier_ws.handle_text`` 的真实行为：每收一条上行信封都回
+    ``handle_uplink`` 的回复 + ``ack_envelope()``（pong 确认）。任何自激环路
+    都会在有限步数内无法静默而失败。
+    """
+
+    import json as _json  # noqa: PLC0415
+
+    from observatory.core.config import Settings as ServerSettings  # noqa: PLC0415
+    from observatory.link.envelope import decode_envelope  # noqa: PLC0415
+    from observatory.link.session import AgentSession  # noqa: PLC0415
+    from observatory_agent.core.envelope import new_envelope  # noqa: PLC0415
+    from observatory_agent.core.link import Link  # noqa: PLC0415
+
+    session = AgentSession(
+        device_id=1,
+        uid="OBS-LOOP",
+        journal=None,  # type: ignore[arg-type] - 闭环内不触 journal
+        settings=ServerSettings(outbox_max_messages=64),
+    )
+    link = Link(token="tok", base_urls=["https://example.invalid"], device_uid="OBS-LOOP")
+
+    class _WireWS:
+        def __init__(self) -> None:
+            self.from_server: asyncio.Queue[str] = asyncio.Queue()
+            self.to_server: list[str] = []
+            self.all_wire: list[str] = []
+
+        async def recv(self) -> str:
+            return await self.from_server.get()
+
+        async def send(self, msg: str) -> None:
+            self.to_server.append(msg)
+            self.all_wire.append(msg)
+
+    ws = _WireWS()
+
+    async def server_handle_one(text: str) -> None:
+        raw = _json.loads(text)
+        env = decode_envelope(raw)
+        assert session.accept_message(env.id)
+        for reply in await session.handle_uplink(env):
+            raw_out = _json.dumps(reply.to_dict())
+            await ws.from_server.put(raw_out)
+        # carrier_ws.handle_text 末尾：每条上行都回一个 pong（ack_id）
+        ack = session.ack_envelope()
+        if ack is not None:
+            await ws.from_server.put(_json.dumps(ack.to_dict()))
+
+    async def server_flush_outbox() -> int:
+        pending = session.outbox.pending()
+        sent = 0
+        for env in pending:
+            await ws.from_server.put(_json.dumps(env.to_dict()))
+            session.outbox.ack(env.id)
+            sent += 1
+        return sent
+
+    async def noop_deliver(_e) -> bool:
+        return True
+
+    link._deliver = noop_deliver  # type: ignore[method-assign] # noqa: SLF001
+
+    async def scenario() -> None:
+        # 预置服务端下行：control start 入 outbox（模拟用户开控制），随后开始收发。
+        await session.send("control", {"session": "s1", "action": "start"}, deadline_ms=30_000)
+        steps = 0
+        for step in range(80):
+            steps = step + 1
+            # 服务端 -> 客户端：把所有未投递的下行送给 agent
+            await server_flush_outbox()
+            if ws.from_server.empty() and not ws.to_server:
+                break
+            # 客户端每收到一条文本就按 _ws_receive_once 处理（非 ping/pong 立即回 pong）
+            while not ws.from_server.empty():
+                await link._ws_receive_once(ws)  # noqa: SLF001
+            # 服务端 -> 客户端 本轮新产生的文本回包继续喂给 agent 直到静默
+            inner = 0
+            while True:
+                inner += 1
+                assert inner < 50, "agent 单轮内响应不回吐（自激环路未收敛）"
+                if ws.from_server.empty():
+                    break
+                await link._ws_receive_once(ws)  # noqa: SLF001
+            # 客户端 -> 服务端：逐条交给服务端 handle_uplink + ack_envelope
+            outgoing, ws.to_server = list(ws.to_server), []
+            assert len(outgoing) < 20, f"单轮上行突增异常: {len(outgoing)} 条"
+            for text in outgoing:
+                await server_handle_one(text)
+                await link._ws_receive_once(ws)  # noqa: SLF001 消费服务端回的 pong 回执
+                # 上面 _ws_receive_once 可能已 flush 新 pong 到 to_server，全部收走
+            assert link.outbox_stats()["dropped"] == 0, "闭环中出现 outbox 丢弃"
+        else:
+            raise AssertionError(f"80 轮后仍未静默，疑似自激环路: steps={steps}")
+
+        # 额外确认：静默后服务端再发一次业务下行（config）只产生一轮确认即停。
+        ws.all_wire.clear()
+        ctrl2 = new_envelope("control", {"session": "s2", "action": "keyframe"}, ts_ms=1, msg_id="srv-kf-1")
+        await ws.from_server.put(ctrl2.to_json())
+        for _ in range(10):
+            if ws.from_server.empty():
+                break
+            await link._ws_receive_once(ws)  # noqa: SLF001
+        outgoing = list(ws.to_server)
+        ws.to_server.clear()
+        for text in outgoing:
+            await server_handle_one(text)
+            while not ws.from_server.empty():
+                await link._ws_receive_once(ws)  # noqa: SLF001
+        # 链路回到完全静默：双方队列均空
+        assert ws.from_server.empty() and not ws.to_server, "最终未回到静默状态"
+
+    asyncio.run(scenario())
