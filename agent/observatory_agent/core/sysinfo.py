@@ -74,8 +74,15 @@ def _cpu_memory() -> dict[str, Any]:
     except ImportError as exc:  # pragma: no cover - psutil 是部署依赖
         log.warning("psutil 不可用，CPU/内存字段缺失: %s", exc)
         return result
+    # 0.3.52：CPU 与内存分别采样。DM 等机器 Windows PDH 计数器库损坏时 CPU
+    # 读数抛 PdhAddEnglishCounterW——若整块跳过会丢掉内存字段，若沿用旧值/
+    # 默认 0% 又误导用户。CPU 失败显式给 None（前端显示 —），内存照常返回。
     try:
         result["cpu_percent"] = float(psutil.cpu_percent(interval=None))
+    except Exception as exc:  # noqa: BLE001 - 计数器损坏时降级为未知（None）
+        log.warning("CPU 占用采样失败（PDH 计数器可能不可用）: %s", exc)
+        result["cpu_percent"] = None
+    try:
         result["cpu_count"] = int(psutil.cpu_count(logical=True) or 0)
         result["cpu_physical"] = int(psutil.cpu_count(logical=False) or 0)
         try:
@@ -85,15 +92,21 @@ def _cpu_memory() -> dict[str, Any]:
             log.debug("读取 CPU 频率失败: %s", exc)
             result["cpu_mhz"] = 0
         result["cpu_model"] = _cpu_model()
+    except Exception as exc:  # noqa: BLE001
+        log.debug("CPU 静态信息采集失败: %s", exc)
+    try:
         memory = psutil.virtual_memory()
         result["mem_total"] = int(memory.total)
         result["mem_available"] = int(memory.available)
         result["mem_percent"] = float(memory.percent)
+    except Exception as exc:  # noqa: BLE001
+        log.warning("内存采样失败: %s", exc)
+    try:
         swap = psutil.swap_memory()
         result["swap_total"] = int(swap.total)
         result["swap_percent"] = float(swap.percent)
-    except Exception as exc:  # noqa: BLE001 - 采样异常降级为缺字段
-        log.warning("CPU/内存采样失败: %s", exc)
+    except Exception as exc:  # noqa: BLE001
+        log.debug("swap 采样失败: %s", exc)
     return result
 
 

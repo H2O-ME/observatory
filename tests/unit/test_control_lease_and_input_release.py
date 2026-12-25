@@ -885,3 +885,83 @@ def test_real_server_session_and_agent_link_exchange_converges() -> None:
         assert ws.from_server.empty() and not ws.to_server, "最终未回到静默状态"
 
     asyncio.run(scenario())
+
+
+def test_control_start_waits_for_pipe_connecting_after_restart() -> None:
+    """0.3.52：服务重启后管道尚未 connected 时，start 短暂等待而非立即报错。"""
+    import threading  # noqa: PLC0415
+
+    pipe = _FakePipe()
+    runtime = _service_runtime_with_pipe(pipe)
+    pipe.connected = threading.Event()  # type: ignore[attr-defined]  # 初始未连上
+
+    events: list[tuple[str, dict]] = []
+
+    async def fake_send_event(name: str, data: dict | None = None) -> None:
+        events.append((name, data or {}))
+
+    runtime._send_event = fake_send_event  # type: ignore[method-assign] # noqa: SLF001
+
+    async def scenario() -> None:
+        task = asyncio.create_task(
+            runtime._forward_control({"session": "tok-wait", "action": "start", "fps": 5, "quality": 65})  # noqa: SLF001
+        )
+        await asyncio.sleep(0.25)
+        assert not task.done(), "管道未就绪前不应提前返回失败"
+        pipe.connected.set()  # type: ignore[attr-defined]
+        await asyncio.wait_for(task, timeout=2.0)
+
+    asyncio.run(scenario())
+    assert not [e for e in events if e[0] == "control_failed"], f"不应报 control_failed: {events}"
+    assert len(pipe.sent) == 1, f"管道连上后必须下发 start: {pipe.sent}"  # noqa: SLF001
+    assert "tok-wait" in runtime._controls  # noqa: SLF001
+
+
+def test_control_start_pipe_timeout_cleans_lease() -> None:
+    """0.3.52：等待超时仍未连接时清掉预登记租约并上报 control_failed。"""
+    import threading  # noqa: PLC0415
+
+    from observatory_agent.core import runtime as runtime_module  # noqa: PLC0415
+
+    pipe = _FakePipe()
+    runtime = _service_runtime_with_pipe(pipe)
+    pipe.connected = threading.Event()  # type: ignore[attr-defined]
+    events: list[str] = []
+
+    async def fake_send_event(name: str, data: dict | None = None) -> None:
+        events.append(name)
+
+    runtime._send_event = fake_send_event  # type: ignore[method-assign] # noqa: SLF001
+
+    async def scenario() -> None:
+        orig_wait = runtime_module.CONTROL_PIPE_READY_WAIT_S  # noqa: SLF001
+        runtime_module.CONTROL_PIPE_READY_WAIT_S = 0.3
+        try:
+            await runtime._forward_control({"session": "tok-late", "action": "start"})  # noqa: SLF001
+        finally:
+            runtime_module.CONTROL_PIPE_READY_WAIT_S = orig_wait
+
+    asyncio.run(scenario())
+    assert "tok-late" not in runtime._controls, "未送达 worker 的租约必须清理"  # noqa: SLF001
+    assert events == ["control_failed"]
+
+
+def test_sysinfo_cpu_failure_returns_none_and_keeps_memory(monkeypatch) -> None:
+    """0.3.52：PDH 损坏时 cpu_percent=None 且内存字段仍正常返回。"""
+    from types import SimpleNamespace  # noqa: PLC0415
+
+    from observatory_agent.core import sysinfo as sysinfo_mod  # noqa: PLC0415
+
+    fake = SimpleNamespace(
+        cpu_percent=lambda interval=None: (_ for _ in ()).throw(RuntimeError("PDH")),
+        cpu_count=lambda logical=True: 12 if logical else 6,
+        cpu_freq=lambda: SimpleNamespace(current=3600),
+        virtual_memory=lambda: SimpleNamespace(total=8_000_000_000, available=1_000_000_000, percent=87.5),
+        swap_memory=lambda: SimpleNamespace(total=2_000_000_000, percent=10.0),
+    )
+    import sys  # noqa: PLC0415
+
+    monkeypatch.setitem(sys.modules, "psutil", fake)
+    out = sysinfo_mod._cpu_memory()  # noqa: SLF001
+    assert out["cpu_percent"] is None
+    assert out["mem_percent"] == 87.5

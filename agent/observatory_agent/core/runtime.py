@@ -121,6 +121,11 @@ COMMAND_HANDLER_WATCHDOG_S = 660.0
 #: WriteFile 出错返回——否则每次超时都泄漏一个执行器线程，耗尽后所有
 #: to_thread 永久排队（佐证：该设备 sysinfo 停更）。
 PIPE_SEND_TIMEOUT_S = 10.0
+#: 0.3.52：服务重启后命名管道建立最多约 15s（旧实例句柄释放期间 CreateNamedPipe
+#: 会报 winerror=231 每 2s 重试）。start / 一次性 worker 命令短暂非阻塞等待，避免
+#: 用户在升级后立刻点控制就被误弹「没有可用的交互式会话」。高频 input/stop 不等。
+CONTROL_PIPE_READY_WAIT_S = 16.0
+WORKER_PIPE_READY_WAIT_S = 16.0
 #: 0.3.22：分发循环停滞看门狗（秒）。分发循环是下行命令的**唯一**消费者，
 #: 它挂死/退出后设备"在线但永聋"——心跳与截帧都活着，服务端无从察觉。
 #: 监督器按 _maintenance_loop 的节律检查：超过该秒数没有消费任何下行信封
@@ -1684,9 +1689,26 @@ class ServiceRuntime:
                     )
             raise
 
+    async def _wait_pipe_ready(self, max_wait_s: float) -> tuple[int | None, Any | None]:
+        """非阻塞等待一个已连接的 worker 管道（0.3.52：抗服务重启后建管窗口）。
+
+        用 ``await asyncio.sleep`` 小步让出事件循环，绝不阻塞 Link 收发；
+        目标会话有 worker 进程或管道对象但尚未 connected 时才等待，若连
+        worker 都没被拉起也照旧等短窗口让会话扫描先跑。
+        """
+
+        deadline = time.monotonic() + max(0.0, max_wait_s)
+        while True:
+            session_id = self._pick_session()
+            pipe = self._pipes.get(session_id) if session_id is not None else None
+            if session_id is not None and pipe is not None and pipe.connected.is_set():
+                return session_id, pipe
+            if time.monotonic() >= deadline or self._stop_flag.is_set():
+                return None, None
+            await asyncio.sleep(min(0.2, max(0.0, deadline - time.monotonic())))
+
     async def _forward_to_worker(self, command: Command) -> None:
-        session_id = self._pick_session()
-        pipe = self._pipes.get(session_id) if session_id is not None else None
+        session_id, pipe = await self._wait_pipe_ready(WORKER_PIPE_READY_WAIT_S)
         if session_id is None or pipe is None or not pipe.connected.is_set():
             await self._send_result(
                 command.id,
@@ -1805,10 +1827,26 @@ class ServiceRuntime:
         # （用户切换登录/RDP 重连），重新 ``_pick_session`` 会把同一个控制流
         # 的帧与输入拆到两个不同的桌面上（画面在 A、输入进 B）。
         lease = self._controls.get(session_token) if session_token else None
-        session_id = lease.session_id if lease is not None and lease.session_id else self._pick_session()
-        pipe = self._pipes.get(session_id) if session_id is not None else None
+        pipe = None
+        if lease is not None and lease.session_id:
+            session_id = lease.session_id
+            pipe = self._pipes.get(session_id)
+        else:
+            session_id = self._pick_session()
+            pipe = self._pipes.get(session_id) if session_id is not None else None
+        if (
+            action in ("start",)
+            and (session_id is None or pipe is None or not pipe.connected.is_set())
+            and not self._stop_flag.is_set()
+        ):
+            # 0.3.52：服务重启后管道尚在建立（worker 连上前的十几秒），短暂等待
+            # 而不是立刻把用户的控制会话弹成「没有可用的交互式会话」。
+            session_id, pipe = await self._wait_pipe_ready(CONTROL_PIPE_READY_WAIT_S)
         if session_id is None or pipe is None or not pipe.connected.is_set():
             log.warning("没有可用会话，控制指令 %s 丢弃 (session=%s)", action, session_token)
+            if action == "start" and session_token:
+                # 清掉上面刚登记但未能交付给 worker 的租约，避免残留 TTL。
+                self._drop_control_lease(session_token, reason="pipe_not_ready")
             await self._send_event("control_failed", {"reason": "没有可用的交互式会话", "session": session_token})
             return
         try:
