@@ -766,6 +766,10 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
             await cancel_all_transfers(app)
         except Exception as exc:  # noqa: BLE001 - shutdown must still close the DB
             log.warning("could not cancel file transfers (%s)", exc)
+        with contextlib.suppress(Exception):
+            from .console.dss import close_dss
+
+            await close_dss(app)
         await _stop_media(app)
         closed = await registry.close_all()
         presence.reset()

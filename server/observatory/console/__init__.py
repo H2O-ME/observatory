@@ -18,6 +18,7 @@ from . import (
     backup,
     control,
     devices,
+    dss,
     enroll,
     events,
     files,
@@ -49,6 +50,7 @@ console_router.include_router(system.router)
 console_router.include_router(install.router)
 console_router.include_router(install.public_router)
 console_router.include_router(events.router)
+console_router.include_router(dss.router)
 
 router = console_router
 api_router = console_router

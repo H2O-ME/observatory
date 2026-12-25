@@ -61,6 +61,15 @@ class Settings(BaseSettings):
     db_filename: str = "observatory.db"
     max_frame_bytes: int = Field(default=6 * 1024 * 1024, ge=64 * 1024)
 
+    # ---- Dahua DSS live video (credentials only via OBS_DSS_* env) -----------
+    dss_api_base: str = ""
+    dss_username: str = ""
+    dss_password: str = ""
+    dss_rtsp_tunnel_host: str = ""
+    dss_local_bridge_port: int = Field(default=19100, ge=1024, le=65535)
+    dss_stream_fps: int = Field(default=2, ge=1, le=10)
+    dss_stream_width: int = Field(default=640, ge=160, le=1920)
+
     # ---- domains (A11/A23) --------------------------------------------------
     console_host: str = DEFAULT_CONSOLE_HOST
     agent_hosts: str = DEFAULT_AGENT_HOSTS

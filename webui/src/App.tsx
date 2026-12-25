@@ -18,6 +18,7 @@ import { AgentAccessPage } from "@/pages/agent-access";
 import { AuditPage } from "@/pages/audit";
 import { BackupPage } from "@/pages/backup";
 import { DevicePage } from "@/pages/device";
+import { DssPage } from "@/pages/dss";
 import { LoginPage } from "@/pages/login";
 import { SettingsPage } from "@/pages/settings";
 import { SystemPage } from "@/pages/system";
@@ -88,6 +89,7 @@ export function App() {
         <Route element={<AppShell />}>
           <Route index element={<Navigate to="/wall" replace />} />
           <Route path="wall" element={<WallPage />} />
+          <Route path="dss" element={<DssPage />} />
           <Route path="device/:uid/*" element={<DevicePage />} />
           {/* 0.2.x bookmark compatibility: same page, no redirect. */}
           <Route path="devices/:uid/*" element={<DevicePage />} />

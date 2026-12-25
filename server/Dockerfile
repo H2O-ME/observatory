@@ -24,6 +24,12 @@ RUN --mount=type=cache,id=pnpm,target=/root/.local/share/pnpm/store \
 COPY webui/ ./
 RUN pnpm run build
 
+# cloudflared 二进制（DSS RTSP 本地桥接用，免运行时安装）
+FROM cloudflare/cloudflared:latest AS cloudflared-bin
+
+# 静态 ffmpeg 二进制（DSS 拉流转 MJPEG 用）
+FROM mwader/static-ffmpeg:6.1.1 AS ffmpeg-bin
+
 
 FROM python:3.12-slim
 
@@ -44,8 +50,12 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 # tzdata so log timestamps match the host; the application itself stores epoch
 # milliseconds and is timezone-agnostic.
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends tzdata \
+    && apt-get install -y --no-install-recommends tzdata ca-certificates \
     && rm -rf /var/lib/apt/lists/*
+
+COPY --from=cloudflared-bin /usr/local/bin/cloudflared /usr/local/bin/cloudflared
+COPY --from=ffmpeg-bin /ffmpeg /usr/local/bin/ffmpeg
+RUN chmod 0755 /usr/local/bin/cloudflared /usr/local/bin/ffmpeg
 
 # 非 root 运行用户；/data 的所有权会被复制到命名卷初始内容里。
 RUN groupadd --gid "${OBS_UID}" observatory \
