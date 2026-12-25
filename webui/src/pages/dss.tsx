@@ -201,7 +201,7 @@ function StreamViewer({
       } else if (e.touches.length === 1) {
         const t = e.touches[0];
         panRef.current = { x: t.clientX, y: t.clientY, tx: viewRef.current.tx, ty: viewRef.current.ty };
-        const now = Date.now();
+        const now = performance.now();
         if (now - lastTapRef.current < 300) {
           const cur = viewRef.current;
           apply(cur.scale > 1 ? 1 : 2, 0, 0);

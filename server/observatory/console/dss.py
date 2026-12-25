@@ -87,14 +87,12 @@ def _validated_api_base(raw: str) -> str:
     host = parsed.hostname.lower()
     if host == "localhost" or host.endswith(".local"):
         raise AppError.internal("DSS API 地址不能指向本地主机")
-    try:
-        import ipaddress
+    import ipaddress
 
+    with contextlib.suppress(ValueError):
         ip = ipaddress.ip_address(host)
         if ip.is_loopback or ip.is_private or ip.is_link_local or ip.is_reserved or ip.is_multicast:
             raise AppError.internal("DSS API 地址不能指向私有或环回地址")
-    except ValueError:
-        pass
     return raw.strip().rstrip("/")
 
 
@@ -431,7 +429,7 @@ async def dss_stream(
                     del buf[: e_idx + 2]
                     yield b"--frame\r\nContent-Type: image/jpeg\r\n\r\n" + jpg + b"\r\n"
         except (asyncio.TimeoutError, asyncio.CancelledError, GeneratorExit, ConnectionError):
-            pass
+            log.debug('dss stream closed for channel %s', cid)
         except Exception as exc:  # noqa: BLE001 - stream end must kill ffmpeg
             log.info("dss stream ended for channel %s: %s", cid, exc)
         finally:
@@ -441,9 +439,6 @@ async def dss_stream(
             with contextlib.suppress(Exception):
                 await asyncio.wait_for(proc.wait(), timeout=5)
             # Drain stderr to avoid warnings, non-blocking on already-exited child.
-            if proc.stderr is not None:
-                with contextlib.suppress(Exception):
-                    await asyncio.wait_for(proc.stderr.read(), timeout=2)
 
     headers = {
         "Content-Type": "multipart/x-mixed-replace; boundary=frame",
