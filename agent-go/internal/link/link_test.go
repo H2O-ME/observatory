@@ -562,3 +562,29 @@ func TestLinkControlHealthTracksSendMSAndDrops(t *testing.T) {
 		t.Fatal("断链清样本后 ok 应为 false")
 	}
 }
+
+
+func TestLinkOnDownlinkDedupsRetransmittedCommandEnvelope(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+	link, store := newTestLink(t, &fakeServer{srv: srv})
+	raw, err := json.Marshal(downEnv("srv-exec-1", "command", map[string]any{"command_id": "cmd-1", "type": "exec", "command": "whoami"}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 3; i++ {
+		env, err := envelope.Decode(raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := link.onDownlink(env); err != nil {
+			t.Fatal(err)
+		}
+	}
+	snap := store.Snapshot()
+	if len(snap.PendingCommands) != 1 || snap.DownCursor != "srv-exec-1" {
+		t.Fatalf("重传命令必须去重且游标推进: pending=%d cursor=%s", len(snap.PendingCommands), snap.DownCursor)
+	}
+}

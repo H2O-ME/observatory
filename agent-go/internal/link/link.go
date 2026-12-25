@@ -66,6 +66,9 @@ type Link struct {
 	lastError         string
 	downCursor        string // 内存态游标；持久化在 state.DownCursor
 	lastCursorPersist time.Time
+	// recentCmdIDs 0.3.50：近 15 分钟已接收的命令信封 id（防服务端 outbox 重传双执行；
+	// 重启后由持久化 pending + Store.ReceiveCommand 去重兜底）。由 mu 保护。
+	recentCmdIDs      map[string]time.Time
 	wake              wakeChan
 
 	// 实时控制帧单槽：本机同一时刻只有一个控制会话，新帧覆盖尚未写出的旧帧
@@ -567,6 +570,25 @@ func (l *Link) onDownlink(env *envelope.Envelope) error {
 	}
 	// 命令类下行：pending 入列 + 游标推进 = 同一次提交（COMPATIBILITY §7）。
 	// 提交失败即未接收：游标保持旧值，服务端会按 id 幂等重投。
+	// 0.3.50：已接收过的命令信封重传（同 id）只推进游标，绝不重复入 pending——
+	// 否则 60s 的 exec 执行期间第 20s 的重传会让命令被执行第二次。
+	l.mu.Lock()
+	if l.recentCmdIDs == nil {
+		l.recentCmdIDs = make(map[string]time.Time)
+	}
+	now := time.Now()
+	for id, seenAt := range l.recentCmdIDs {
+		if now.Sub(seenAt) > 15*time.Minute || len(l.recentCmdIDs) > 512 {
+			delete(l.recentCmdIDs, id)
+		}
+	}
+	if _, seen := l.recentCmdIDs[env.ID]; seen {
+		l.mu.Unlock()
+		log.Printf("忽略重复下行命令信封 id=%s（游标推进防重传）", env.ID)
+		return l.advance(env.ID)
+	}
+	l.recentCmdIDs[env.ID] = now
+	l.mu.Unlock()
 	payload, _ := json.Marshal(env.Body)
 	pc := state.PendingCommand{
 		EnvelopeID: env.ID,
@@ -575,6 +597,9 @@ func (l *Link) onDownlink(env *envelope.Envelope) error {
 		Payload:    payload,
 	}
 	if err := l.store.ReceiveCommand(pc, env.ID); err != nil {
+		l.mu.Lock()
+		delete(l.recentCmdIDs, env.ID)
+		l.mu.Unlock()
 		log.Printf("下行 %s 持久化失败，游标停在 %s（等待重投）: %v", env.ID, previous, err)
 		return err
 	}

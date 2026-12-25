@@ -167,7 +167,18 @@ func (s *Store) Snapshot() State {
 // ReceiveCommand 接收一条命令：pending 入列 + 游标推进，同一提交。
 func (s *Store) ReceiveCommand(pc PendingCommand, newCursor string) error {
 	return s.Update(func(st *State) error {
-		st.PendingCommands = append(st.PendingCommands, pc)
+		// 0.3.50：按 EnvelopeID 去重——服务端对未 ack 的下行会每 20s 重传同一信封，
+		// 若长命令执行期间重传再次 append，会导致 exec/文件写/restart_agent 双执行。
+		duplicate := false
+		for _, existing := range st.PendingCommands {
+			if existing.EnvelopeID == pc.EnvelopeID {
+				duplicate = true
+				break
+			}
+		}
+		if !duplicate {
+			st.PendingCommands = append(st.PendingCommands, pc)
+		}
 		st.DownCursor = newCursor
 		return nil
 	})

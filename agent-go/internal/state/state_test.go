@@ -209,3 +209,26 @@ func TestRollbackCursor(t *testing.T) {
 		t.Fatalf("回滚未落盘: %s", s2.Snapshot().DownCursor)
 	}
 }
+
+
+func TestReceiveCommandDeduplicatesSameEnvelopeID(t *testing.T) {
+	s, path := openTemp(t)
+	pc := PendingCommand{EnvelopeID: "cmd-1", CommandID: "cmd-1", Type: "exec"}
+	for i := 0; i < 3; i++ {
+		if err := s.ReceiveCommand(pc, "cmd-1"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := len(s.Snapshot().PendingCommands); got != 1 {
+		t.Fatalf("同一信封重传不得重复入 pending: got=%d", got)
+	}
+	// 重启后同样去重
+	s2, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = s2.ReceiveCommand(pc, "cmd-1")
+	if got := len(s2.Snapshot().PendingCommands); got != 1 {
+		t.Fatalf("重启后重传仍不得重复入 pending: got=%d", got)
+	}
+}
