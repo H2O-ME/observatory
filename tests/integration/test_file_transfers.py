@@ -172,6 +172,12 @@ def _patch_reachable(monkeypatch) -> None:
     monkeypatch.setattr(transfers, "ensure_reachable", noop)
 
 
+def _set_links(client: Any, links: Any) -> None:
+    """直接写 app.state.links（不用 monkeypatch，避免 running_app 清理后再恢复 delattr KeyError）。"""
+
+    client.app.state.links = links
+
+
 def test_transfer_completes_and_content_matches(app_client, monkeypatch) -> None:
     client = app_client
     _patch_reachable(monkeypatch)
@@ -180,7 +186,7 @@ def test_transfer_completes_and_content_matches(app_client, monkeypatch) -> None
     _enrol(client, uid)
     payload = bytes(range(256)) * 10_000  # 2.5 MiB，强制多片
     session = FakeReadSession(payload=payload)
-    monkeypatch.setattr(client.app.state, "links", FakeLinks(session))
+    _set_links(client, FakeLinks(session))
 
     response = client.post(
         f"/api/v1/devices/{uid}/files/transfers",
@@ -225,7 +231,7 @@ def test_device_failure_keeps_part_and_resume_completes(app_client, monkeypatch)
     _enrol(client, uid)
     payload = bytes(i % 251 for i in range(2 * 1024 * 1024 + 12345))
     session = FakeReadSession(payload=payload, fail_at=2)
-    monkeypatch.setattr(client.app.state, "links", FakeLinks(session))
+    _set_links(client, FakeLinks(session))
 
     async def no_sleep(_s):
         return None
@@ -250,7 +256,7 @@ def test_device_failure_keeps_part_and_resume_completes(app_client, monkeypatch)
 
         # 换掉断掉的链路，从断点续传
         healthy = FakeReadSession(payload=payload)
-        monkeypatch.setattr(client.app.state, "links", FakeLinks(healthy))
+        _set_links(client, FakeLinks(healthy))
         resumed = client.post(f"/api/v1/file-transfers/{transfer_id}/resume", headers=headers)
         assert resumed.status_code == 200, resumed.text
         assert resumed.json()["data"]["resume_offset"] == failed["received_bytes"]
@@ -273,7 +279,7 @@ def test_delete_cancels_running_and_removes_bytes(app_client, monkeypatch) -> No
     uid = "OBS-TRANSFER-DELETE"
     _enrol(client, uid)
     session = FakeReadSession(payload=b"y" * 4096, block=True)
-    monkeypatch.setattr(client.app.state, "links", FakeLinks(session))
+    _set_links(client, FakeLinks(session))
 
     response = client.post(
         f"/api/v1/devices/{uid}/files/transfers",
@@ -304,7 +310,7 @@ def test_expiry_sweeps_row_before_file(app_client, monkeypatch) -> None:
     uid = "OBS-TRANSFER-EXPIRE"
     _enrol(client, uid)
     payload = b"z" * 2048
-    monkeypatch.setattr(client.app.state, "links", FakeLinks(FakeReadSession(payload=payload)))
+    _set_links(client, FakeLinks(FakeReadSession(payload=payload)))
 
     response = client.post(
         f"/api/v1/devices/{uid}/files/transfers",

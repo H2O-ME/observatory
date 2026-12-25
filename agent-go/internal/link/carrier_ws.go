@@ -138,18 +138,40 @@ func (l *Link) openWS(ctx context.Context) (*websocket.Conn, error) {
 			results <- dialResult{ws: ws, base: base}
 		}()
 	}
+	// drainLosers 取消剩余拨号并后台排空尚未消费的结果：
+	// 对任何已完成/迟到的落选 ws 立即 Close——否则第二条连接若在胜者之后
+	// 才在服务端完成握手，会把正主顶成 "replaced by newer connection"（code=4000），
+	// 造成自踢/重连环（真机 0.3.52 mr 实测 6 秒内 6 次 registry.replaced）。
+	drainLosers := func(consumed int) {
+		remaining := len(bases) - consumed
+		if remaining <= 0 {
+			return
+		}
+		go func() {
+			for range remaining {
+				r := <-results
+				if r.ws != nil {
+					_ = r.ws.Close()
+				}
+			}
+		}()
+	}
 	var lastErr error
 	var fatal error
+	consumed := 0
 	for range bases {
 		result := <-results
+		consumed++
 		if result.ws != nil {
 			cancel()
+			drainLosers(consumed)
 			l.client.preferBase(result.base)
 			return result.ws, nil
 		}
 		if mapped, ok := result.err.(*Error); ok && mapped.Kind != KindUnavailable {
 			fatal = mapped
 			cancel()
+			drainLosers(consumed)
 			break
 		}
 		lastErr = result.err
