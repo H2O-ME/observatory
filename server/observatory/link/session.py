@@ -88,6 +88,7 @@ class SessionProtocol(Protocol):
         body: dict[str, Any],
         *,
         timeout_s: float | None = None,
+        deadline_ms: int | None = None,
     ) -> Result: ...
 
     async def replay_pending(self, limit: int = 50) -> int: ...
@@ -385,16 +386,26 @@ class AgentSession:
         body: dict[str, Any],
         *,
         timeout_s: float | None = None,
+        deadline_ms: int | None = None,
     ) -> Result:
         """Create a command, send it and wait for the correlated result.
 
         The waiter lives in an ``async with`` scope, so timeout, cancellation or
         an exception all remove it (A9). Timeout is a normal ``Result``, not an
         exception.
+
+        ``deadline_ms``（0.3.52 追加）供大文件分片读取显式放大单片预算（默认仍取
+        ``server_deadline_ms`` 的 25s 上限）。此前调用方即使传了更大的 ``timeout_s``，
+        下发给 agent 的 ``deadline_ms`` 仍是 25s，agent 执行前检查超预算会直接回 TIMEOUT。
         """
 
-        budget = server_deadline_ms(kind, self.settings)
-        wait_for = float(timeout_s if timeout_s is not None else client_timeout_s(kind, self.settings))
+        default_budget = server_deadline_ms(kind, self.settings)
+        budget = max(1_000, int(deadline_ms)) if deadline_ms is not None else default_budget
+        wait_for = (
+            float(timeout_s)
+            if timeout_s is not None
+            else (budget / 1000.0 + 2.0 if deadline_ms is not None else client_timeout_s(kind, self.settings))
+        )
         record = await self.journal.create(
             self.device_id,
             kind,

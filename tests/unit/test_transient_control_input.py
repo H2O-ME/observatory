@@ -147,3 +147,79 @@ def test_orphan_control_frame_requests_agent_stop() -> None:
     assert count == 1, "同一 token 5 秒内只回一条 stop，避免刷屏"
     assert pending[0]["action"] == "stop"
     assert pending[0]["session"] == "leaked-token"
+
+
+def test_transfer_chunk_retries_timeout_and_preserves_offset() -> None:
+    """0.3.52：分片前两次超时重试、第三次成功；每次请求都用 60s deadline 且 offset 不变。"""
+
+    from types import SimpleNamespace  # noqa: PLC0415
+
+    from observatory.console.transfers import (  # noqa: PLC0415
+        TRANSFER_CHUNK_DEADLINE_MS,
+        _read_chunk_with_retry,
+    )
+
+    calls: list[tuple[int, int]] = []
+
+    class _FakeSession:
+        async def request(self, kind, body, *, timeout_s=None, deadline_ms=None):
+            assert kind == "files"
+            calls.append((int(body["offset"]), int(deadline_ms or 0)))
+            n = len(calls)
+            if n < 3:
+                return SimpleNamespace(ok=False, status="timeout", error_code="TIMEOUT", error="25 秒内没有响应", retryable=True)
+            import base64  # noqa: PLC0415
+
+            return SimpleNamespace(
+                ok=True,
+                status="ok",
+                result={"data": base64.b64encode(b"abc").decode(), "eof": True, "size": 3},
+            )
+
+    async def scenario():
+        # 把重试退避压到零加速测试
+        import asyncio as _asyncio  # noqa: PLC0415
+
+        orig_sleep = _asyncio.sleep
+
+        async def fast_sleep(_s):
+            await orig_sleep(0)
+
+        import observatory.console.transfers as mod  # noqa: PLC0415
+
+        orig_mod_sleep = mod.asyncio.sleep
+        mod.asyncio.sleep = fast_sleep
+        try:
+            return await _read_chunk_with_retry(_FakeSession(), "C:/a.bin", 27238400)
+        finally:
+            mod.asyncio.sleep = orig_mod_sleep
+
+    data = asyncio.run(scenario())
+    assert data["eof"] is True
+    assert len(calls) == 3
+    assert all(off == 27238400 for off, _ in calls), "重试必须保持原 offset 不丢已下进度"
+    assert all(dl == TRANSFER_CHUNK_DEADLINE_MS == 60000 for _, dl in calls)
+
+
+def test_transfer_chunk_non_retryable_error_fails_immediately() -> None:
+    """0.3.52：文件不存在/无权限等非重试错误不重试，立即抛出带原始原因的失败。"""
+
+    from types import SimpleNamespace  # noqa: PLC0415
+
+    import pytest as _pytest  # noqa: PLC0415
+
+    from observatory.console.transfers import TransferFailed, _read_chunk_with_retry  # noqa: PLC0415
+
+    calls = 0
+
+    class _FakeSession:
+        async def request(self, kind, body, *, timeout_s=None, deadline_ms=None):
+            nonlocal calls
+            calls += 1
+            return SimpleNamespace(
+                ok=False, status="error", error_code="BAD_REQUEST", error="找不到文件", retryable=False
+            )
+
+    with _pytest.raises(TransferFailed, match="找不到文件"):
+        asyncio.run(_read_chunk_with_retry(_FakeSession(), "C:/missing", 0))
+    assert calls == 1

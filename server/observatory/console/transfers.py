@@ -45,7 +45,7 @@ from ..core.models import Device, FileTransfer
 from . import audit
 from .deps import client_ip, require_admin, store
 from .devices import load_device, resolve_feature_target
-from .dto import budget_ms, stamp
+from .dto import stamp
 from .envelope import ConsoleRoute
 from .files import MAX_CHUNK_BYTES, _unwrap_agent_payload, ensure_reachable
 
@@ -77,6 +77,22 @@ QUOTA_STATUSES = (STATUS_PENDING, STATUS_RUNNING, STATUS_READY)
 
 class TransferFailed(Exception):
     """A retrieval failure with a message meant for the operator."""
+
+
+#: 0.3.52：大文件单片读取预算 60s（默认 files 预算 25s 在并发预览时容易被挤爆，
+#: 且 950KB base64 回执在慢上行下排队超 25s 就会整单失败）。重试 4 次并保留已下进度。
+TRANSFER_CHUNK_DEADLINE_MS = 60_000
+TRANSFER_CHUNK_MAX_ATTEMPTS = 4
+#: 同一设备同时只允许一个后台取回任务在拉片，避免多个取回互相把对方挤超时。
+_DEVICE_TRANSFER_LOCKS: dict[int, asyncio.Lock] = {}
+
+
+def _device_transfer_lock(device_id: int) -> asyncio.Lock:
+    lock = _DEVICE_TRANSFER_LOCKS.get(device_id)
+    if lock is None:
+        lock = asyncio.Lock()
+        _DEVICE_TRANSFER_LOCKS[device_id] = lock
+    return lock
 
 
 def _tasks(app: Any) -> dict[int, asyncio.Task[Any]]:
@@ -167,6 +183,67 @@ def _result_error_message(result: Any) -> str:
     message = str(getattr(result, "error", "") or "受控端读取失败")
     code = str(getattr(result, "error_code", "") or "")
     return f"{message}（{code}）" if code else message
+
+
+def _decode_chunk_bytes(data: dict[str, Any]) -> bytes:
+    try:
+        return base64.b64decode(str(data.get("data") or ""))
+    except (ValueError, TypeError) as exc:
+        raise TransferFailed("受控端返回的数据无法解码") from exc
+
+
+def _is_retryable_read(result: Any) -> bool:
+    code = str(getattr(result, "error_code", "") or "").upper()
+    status = str(getattr(result, "status", "") or "").lower()
+    return bool(getattr(result, "retryable", False)) or status == "timeout" or code in {
+        "TIMEOUT",
+        "INTERNAL",
+        "LINK_UNAVAILABLE",
+        "UNAVAILABLE",
+    }
+
+
+async def _read_chunk_with_retry(agent_session: Any, remote_path: str, offset: int) -> dict[str, Any]:
+    """读取一个分片；超时/链路抖动自动重试，不把已下载的进度整单作废。
+
+    非重试类业务错误（如文件被删/无权限/目录）立即失败并如实返回原因；
+    超时类错误指数退避（1s/2s/4s）重试，最后一次失败仍抛 ``TransferFailed``。
+    """
+
+    last_message = "受控端读取失败"
+    for attempt in range(1, TRANSFER_CHUNK_MAX_ATTEMPTS + 1):
+        result = await agent_session.request(
+            "files",
+            {
+                "op": "read",
+                "path": remote_path,
+                "offset": offset,
+                "length": MAX_CHUNK_BYTES,
+            },
+            timeout_s=TRANSFER_CHUNK_DEADLINE_MS / 1000.0,
+            deadline_ms=TRANSFER_CHUNK_DEADLINE_MS,
+        )
+        if getattr(result, "ok", False):
+            data = _unwrap_agent_payload(getattr(result, "result", None))
+            if not isinstance(data, dict):
+                raise TransferFailed("受控端返回的数据结构异常")
+            _decode_chunk_bytes(data)  # 提前校验 base64，解码失败不进入写盘阶段
+            return data
+
+        last_message = _result_error_message(result)
+        if not _is_retryable_read(result) or attempt >= TRANSFER_CHUNK_MAX_ATTEMPTS:
+            break
+        delay_s = 2 ** (attempt - 1)
+        log.warning(
+            "文件取回分片读取失败将重试 offset=%s attempt=%s/%s delay=%ss error=%s",
+            offset,
+            attempt,
+            TRANSFER_CHUNK_MAX_ATTEMPTS,
+            delay_s,
+            last_message,
+        )
+        await asyncio.sleep(delay_s)
+    raise TransferFailed(f"{last_message}（offset={offset} 重试 {TRANSFER_CHUNK_MAX_ATTEMPTS} 次仍失败）")
 
 
 async def _record_audit(app: Any, transfer_id: int, action: str, detail: dict[str, Any]) -> None:
@@ -266,42 +343,26 @@ async def run_transfer(app: Any, transfer_id: int) -> None:
     expected = expected_hint
     try:
         with part.open("wb") as handle:
-            while True:
-                result = await agent_session.request(
-                    "files",
-                    {
-                        "op": "read",
-                        "path": remote_path,
-                        "offset": offset,
-                        "length": MAX_CHUNK_BYTES,
-                    },
-                    timeout_s=budget_ms("files") / 1000,
-                )
-                if not getattr(result, "ok", False):
-                    raise TransferFailed(_result_error_message(result))
-                data = _unwrap_agent_payload(getattr(result, "result", None))
-                if not isinstance(data, dict):
-                    raise TransferFailed("受控端返回的数据结构异常")
-                try:
-                    chunk = base64.b64decode(str(data.get("data") or ""))
-                except (ValueError, TypeError) as exc:
-                    raise TransferFailed("受控端返回的数据无法解码") from exc
+            # 同一设备的多个取回任务串行拉片，不互相挤占同一条 WS 上行。
+            async with _device_transfer_lock(int(device_id or 0)):
+                while True:
+                    data = await _read_chunk_with_retry(agent_session, remote_path, offset)
+                    reported = int(data.get("size") or 0)
+                    if reported > 0 and reported != expected:
+                        if reported > limit_bytes:
+                            raise TransferFailed("文件超过该设备允许的取回上限")
+                        expected = reported
+                    raw_chunk = _decode_chunk_bytes(data)
+                    if raw_chunk:
+                        if offset + len(raw_chunk) > limit_bytes:
+                            raise TransferFailed("文件超过该设备允许的取回上限")
+                        handle.write(raw_chunk)
+                        digest.update(raw_chunk)
+                        offset += len(raw_chunk)
+                        await _patch(database, transfer_id, received_bytes=offset, expected_bytes=expected)
 
-                reported = int(data.get("size") or 0)
-                if reported > 0 and reported != expected:
-                    if reported > limit_bytes:
-                        raise TransferFailed("文件超过该设备允许的取回上限")
-                    expected = reported
-                if chunk:
-                    if offset + len(chunk) > limit_bytes:
-                        raise TransferFailed("文件超过该设备允许的取回上限")
-                    handle.write(chunk)
-                    digest.update(chunk)
-                    offset += len(chunk)
-                    await _patch(database, transfer_id, received_bytes=offset, expected_bytes=expected)
-
-                if data.get("eof") or not chunk:
-                    break
+                    if data.get("eof") or not raw_chunk:
+                        break
             handle.flush()
             os.fsync(handle.fileno())
 

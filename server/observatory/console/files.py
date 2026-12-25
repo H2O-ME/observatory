@@ -8,6 +8,7 @@ the top-level ``server_time_ms`` always comes from the server clock.
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import logging
 from pathlib import Path
@@ -35,6 +36,19 @@ router = APIRouter(
 )
 
 MAX_CHUNK_BYTES = 1024 * 1024
+#: 0.3.52：每台设备同时最多 4 个并发文件读取，超出排队。浏览器预览/批量读取若
+#: 瞬间发出十几个 700KiB 请求，会把 950KB base64 回执全挤进 WS 上行导致成片 25s 超时。
+_FILE_READ_SEMAPHORES: dict[int, asyncio.Semaphore] = {}
+
+
+def _file_read_semaphore(device_id: int) -> asyncio.Semaphore:
+    sem = _FILE_READ_SEMAPHORES.get(device_id)
+    if sem is None:
+        sem = asyncio.Semaphore(4)
+        _FILE_READ_SEMAPHORES[device_id] = sem
+    return sem
+
+
 MUTATING_OPS = frozenset({"mkdir", "delete", "rename", "copy", "move", "write"})
 ALLOWED_OPS = frozenset(
     {"list", "stat", "mkdir", "delete", "rename", "copy", "move", "search", "drives", "read", "write", "hash"}
@@ -97,7 +111,13 @@ async def run_file_op(
     agent_session = get_links(request).get(target.id)
     if agent_session is None:
         raise AppError.unsupported("设备当前没有活动链路")
-    result = await agent_session.request("files", body, timeout_s=deadline / 1000)
+    if body.get("op") == "read":
+        async with _file_read_semaphore(int(getattr(target, "id", 0) or 0)):
+            result = await agent_session.request(
+                "files", body, timeout_s=deadline / 1000, deadline_ms=deadline
+            )
+    else:
+        result = await agent_session.request("files", body, timeout_s=deadline / 1000)
     if not getattr(result, "ok", False):
         if getattr(result, "status", "") == "cancelled":
             raise AppError.internal(str(getattr(result, "error", "") or "命令已取消"))
