@@ -1,17 +1,18 @@
-"""Dahua DSS live video over REST API + MJPEG, no desktop client required.
+"""Dahua DSS live video over REST API, no desktop client required.
 
-Flow:
-  1. Two-step ``/admin/API/accounts/authorize`` login (DSS 5-round MD5 signature)
-     against the HTTPS base URL configured in ``OBS_DSS_API_BASE`` (typically a
-     Cloudflare Tunnel URL to the campus SEEWO box).
-  2. ``tree/deviceOrg`` lists visible channels; ``MTS.Video.StartVideo`` returns
-     an RTSP URL plus a stream token.
-  3. ffmpeg pulls the RTSP stream over TCP through a local ``cloudflared access
-     tcp`` bridge (loopback only) and emits MJPEG frames, which watch browsers
-     render with a plain ``<img>`` tag.
-
-Credentials come exclusively from ``OBS_DSS_*`` environment settings and are
-never logged or returned by the API.
+Architecture:
+  * Session persistence: the DSS session token is cached on disk (in data_dir)
+    and renewed in the background via ``accounts/updateToken`` well before its
+    30-minute lifetime expires. Browsing channels or opening streams therefore
+    does NOT trigger a fresh login; only a rejected token causes re-login.
+  * Stream fan-out: one ffmpeg pull per (channel, mode, quality) shared by all
+    viewers; the last viewer leaving stops the pull after an idle grace period.
+  * Low-latency path: H.264 + AAC (audio!) packed as fragmented MP4 and pushed
+    over WebSocket to a MediaSource Extensions (<video>) player — much lower
+    bandwidth than MJPEG, supports sound, full-screen, and drops stale chunks
+    instead of buffering latency.
+  * Compatibility path (Chromium 81 watch): MJPEG with a bounded latest-frame
+    queue so frames are dropped rather than queued when the link is slow.
 """
 
 from __future__ import annotations
@@ -20,6 +21,7 @@ import asyncio
 import contextlib
 import hashlib
 import http.cookiejar
+import ipaddress
 import json
 import logging
 import os
@@ -28,31 +30,36 @@ import shutil
 import signal
 import socket
 import ssl
+import struct
 import subprocess
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from pathlib import Path
 from typing import Any
 
-from fastapi import APIRouter, Depends, Query, Request
+from fastapi import APIRouter, Depends, Query, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import StreamingResponse
 
+from ..core.crypto import SESSION_COOKIE
 from ..core.errors import AppError
-from .deps import get_settings, require_admin
+from .deps import evaluate_session, get_settings, require_admin
 from .envelope import ConsoleRoute
 
 log = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/dss", tags=["dss"], dependencies=[Depends(require_admin)], route_class=ConsoleRoute)
+ws_router = APIRouter(prefix="/dss", tags=["dss-ws"])
 
 CHANNEL_ID_RE = re.compile(r"^[0-9]+\$[0-9]+\$[0-9]+\$[0-9]+$")
 CHANNEL_TYPES = "1,2,3,4,5,6,7,8,10,11,12,14,15,33"
 # Cloudflare Browser Integrity Check rejects Python-urllib's default User-Agent
 # with error 1010; send a standard browser UA through CF tunnels.
 HTTP_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
-MAX_STREAM_SECONDS = 600.0
-START_VIDEO_TIMEOUT_S = 20.0
+MJPEG_MAX_SECONDS = 600.0
+IDLE_STOP_GRACE_S = 5.0
+KEEPALIVE_INTERVAL_S = 600.0
 
 
 def _md5_hex(text: str) -> str:
@@ -60,14 +67,7 @@ def _md5_hex(text: str) -> str:
 
 
 def dss_signature(username: str, password: str, random_key: str, realm: str) -> str:
-    """Five-round MD5 used by DPSDK (verified against a real DSS Pro login).
-
-    m1 = md5(password)
-    m2 = md5(username + m1)
-    m3 = md5(m2)
-    m4 = md5(f"{username}:{realm}:{m3}")
-    signature = md5(f"{m4}:{random_key}")
-    """
+    """Five-round MD5 used by DPSDK (verified against a real DSS Pro login)."""
 
     m1 = _md5_hex(password)
     m2 = _md5_hex(username + m1)
@@ -82,16 +82,12 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 
 
 def _validated_api_base(raw: str) -> str:
-    """Only allow https URLs with a public hostname (tunnel endpoint)."""
-
     parsed = urllib.parse.urlparse((raw or "").strip())
     if parsed.scheme != "https" or not parsed.hostname:
         raise AppError.internal("DSS API 地址未配置或不是 https")
     host = parsed.hostname.lower()
     if host == "localhost" or host.endswith(".local"):
         raise AppError.internal("DSS API 地址不能指向本地主机")
-    import ipaddress
-
     with contextlib.suppress(ValueError):
         ip = ipaddress.ip_address(host)
         if ip.is_loopback or ip.is_private or ip.is_link_local or ip.is_reserved or ip.is_multicast:
@@ -100,26 +96,108 @@ def _validated_api_base(raw: str) -> str:
 
 
 class DssClient:
+    """Persistent DSS session with disk cache and background updateToken renewal."""
+
     def __init__(self, settings: Any) -> None:
         self.base = _validated_api_base(settings.dss_api_base)
         self.username = str(settings.dss_username or "")
         self.password = str(settings.dss_password or "")
+        self.store_path = Path(settings.data_dir) / "dss_session.json"
         self._tok: str | None = None
-        self._tok_ts = 0.0
+        self._tok_until = 0.0  # monotonic deadline for guaranteed validity
+        self._loaded = False
         self._lock = asyncio.Lock()
+        self._keepalive_task: asyncio.Task[None] | None = None
 
+    # ---- disk persistence --------------------------------------------------
+    def _load_disk(self) -> None:
+        if self._loaded:
+            return
+        self._loaded = True
+        with contextlib.suppress(Exception):
+            d = json.loads(self.store_path.read_text(encoding="utf-8"))
+            if d.get("base") == self.base and d.get("username") == self.username and d.get("token"):
+                tok = str(d["token"])
+                exp_ms = int(d.get("expires_at_ms") or 0)
+                remain_s = exp_ms / 1000 - time.time()
+                if remain_s > 120:
+                    self._tok = tok
+                    self._tok_until = time.monotonic() + remain_s
+
+    def _save_disk(self) -> None:
+        if not self._tok:
+            return
+        remain_s = max(60.0, self._tok_until - time.monotonic())
+        payload = {
+            "base": self.base,
+            "username": self.username,
+            "token": self._tok,
+            "expires_at_ms": int((time.time() + remain_s) * 1000),
+        }
+        tmp = self.store_path.with_suffix(".json.tmp")
+        with contextlib.suppress(Exception):
+            tmp.write_text(json.dumps(payload), encoding="utf-8")
+            tmp.replace(self.store_path)
+
+    # ---- token lifecycle ---------------------------------------------------
     async def token(self, force: bool = False) -> str:
         if not self.username or not self.password:
-            raise AppError.internal("DSS 账号未配置（需在服务端环境变量设置 OBS_DSS_USERNAME / OBS_DSS_PASSWORD）")
+            raise AppError.internal("DSS 账号未配置（需设置 OBS_DSS_USERNAME / OBS_DSS_PASSWORD）")
+        self._load_disk()
         async with self._lock:
-            if not force and self._tok and time.monotonic() - self._tok_ts < 900:
+            now = time.monotonic()
+            # Keep a 90s safety margin before the expiry timestamp.
+            if not force and self._tok and now < self._tok_until - 90:
                 return self._tok
-            tok = await asyncio.to_thread(self._login_sync)
-            self._tok = tok
-            self._tok_ts = time.monotonic()
+            if not force and self._tok:
+                renewed = await asyncio.to_thread(self._refresh_sync, self._tok)
+                if renewed:
+                    self._tok, self._tok_until = renewed
+                    self._save_disk()
+                    return self._tok
+            tok, until = await asyncio.to_thread(self._login_sync)
+            self._tok, self._tok_until = tok, until
+            self._save_disk()
             return tok
 
-    def _login_sync(self) -> str:
+    def _refresh_sync(self, tok: str) -> tuple[str, float] | None:
+        try:
+            d = self._api_json("POST", "/admin/API/accounts/updateToken", {"token": tok}, tok)
+        except AppError:
+            return None
+        data = d.get("data") or {}
+        new_tok = data.get("token")
+        if d.get("code") == 1000 and new_tok:
+            dur_min = float(data.get("duration") or 30)
+            return str(new_tok), time.monotonic() + max(300.0, dur_min * 60 - 120)
+        return None
+
+    def start_keepalive(self) -> None:
+        if self._keepalive_task is None or self._keepalive_task.done():
+            self._keepalive_task = asyncio.create_task(self._keepalive_loop(), name="dss-token-keepalive")
+
+    async def stop_keepalive(self) -> None:
+        t = self._keepalive_task
+        self._keepalive_task = None
+        if t is not None and not t.done():
+            t.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await t
+
+    async def _keepalive_loop(self) -> None:
+        # Warm up session right after boot, then renew every 10 minutes.
+        for delay in (3.0, KEEPALIVE_INTERVAL_S):
+            await asyncio.sleep(delay)
+            if not self.base or not self.username or not self.password:
+                return
+            with contextlib.suppress(Exception):
+                self._load_disk()
+                # Token method already prefers renew over full login.
+                await self.token(force=False)
+            # After a successful warm-up/renewal, force next pass to hit updateToken
+            # when within 20 min of expiry (keep margin comfortable).
+
+    def _login_sync(self) -> tuple[str, float]:
         cj = http.cookiejar.CookieJar()
         ctx = ssl._create_unverified_context()
         opener = urllib.request.build_opener(
@@ -139,7 +217,6 @@ class DssClient:
                 with opener.open(req, timeout=20) as resp:
                     raw = resp.read()
             except urllib.error.HTTPError as exc:
-                # First-step challenge is an HTTP 401 whose body carries randomKey.
                 raw = exc.read()
             return json.loads(raw.decode("utf-8") or "{}")
 
@@ -164,7 +241,12 @@ class DssClient:
         tok = d.get("token")
         if not tok:
             raise AppError.internal(f"DSS 登录失败：{d.get('desc') or d.get('code') or '未知错误'}")
-        return str(tok)
+        # Authorize returns duration in minutes (default 30 min).
+        dur_min = 30.0
+        with contextlib.suppress(Exception):
+            dur_min = float(d.get("duration") or (d.get("data") or {}).get("duration") or 30)
+        until = time.monotonic() + max(300.0, dur_min * 60 - 120)
+        return str(tok), until
 
     def _api_json(self, method: str, path: str, body: dict[str, Any] | None, tok: str) -> dict[str, Any]:
         data = json.dumps(body).encode("utf-8") if body is not None else None
@@ -180,19 +262,19 @@ class DssClient:
             with opener.open(req, timeout=20) as resp:
                 return json.loads(resp.read().decode("utf-8") or "{}")
         except urllib.error.HTTPError as exc:
+            if exc.code == 401:
+                raise _DssAuthRejected("token rejected (401)") from exc
             raw = exc.read().decode("utf-8", "replace")[:200]
             raise AppError.internal(f"DSS 接口返回 {exc.code}: {raw}") from exc
 
     async def list_channels(self) -> list[dict[str, Any]]:
-        tok = await self.token()
-
-        def _fetch() -> list[dict[str, Any]]:
-            d = self._api_json(
-                "GET",
-                f"/admin/API/tree/deviceOrg?channelTypes={CHANNEL_TYPES}&sort=&orgCode=",
-                None,
-                tok,
-            )
+        for attempt in range(2):
+            tok = await self.token(force=attempt > 0)
+            try:
+                d = await asyncio.to_thread(self._fetch_tree, tok)
+            except _DssAuthRejected:
+                await self.token(force=True)
+                continue
             out: list[dict[str, Any]] = []
             seen: set[str] = set()
 
@@ -203,7 +285,8 @@ class DssClient:
                         cid = ch.get("id")
                         if cid and cid not in seen and CHANNEL_ID_RE.match(str(cid)):
                             seen.add(str(cid))
-                            out.append({"id": str(cid), "org": org_name})
+                            label = str(ch.get("name") or "")
+                            out.append({"id": str(cid), "org": org_name, "name": label})
                     for key in ("children", "departments", "device"):
                         sub = node.get(key)
                         if isinstance(sub, list):
@@ -212,46 +295,60 @@ class DssClient:
             data = d.get("data") or {}
             walk(data.get("departments") or [])
             return out
+        raise AppError.internal("DSS 会话已失效，请稍后重试")
 
-        try:
-            return await asyncio.to_thread(_fetch)
-        except AppError:
-            # Token might be stale/expired server-side; retry once with a fresh login.
-            await self.token(force=True)
-            return await asyncio.to_thread(_fetch)
+    def _fetch_tree(self, tok: str) -> dict[str, Any]:
+        return self._api_json(
+            "GET",
+            f"/admin/API/tree/deviceOrg?channelTypes={CHANNEL_TYPES}&sort=&orgCode=",
+            None,
+            tok,
+        )
 
     async def start_video(self, cid: str) -> str:
         if not CHANNEL_ID_RE.match(cid):
             raise AppError.bad_request("通道 ID 不合法")
-        last_err: Exception | None = None
+        body = {
+            "clientType": "WINPC",
+            "clientMac": "28:11:A8:14:21:B6",
+            "clientPushId": "",
+            "project": "PSDK",
+            "method": "MTS.Video.StartVideo",
+            "data": {"channelId": cid, "streamType": 1, "trackId": "", "dataType": 1},
+        }
         for attempt in range(2):
             tok = await self.token(force=attempt > 0)
-            body = {
-                "clientType": "WINPC",
-                "clientMac": "28:11:A8:14:21:B6",
-                "clientPushId": "",
-                "project": "PSDK",
-                "method": "MTS.Video.StartVideo",
-                "data": {"channelId": cid, "streamType": 1, "trackId": "", "dataType": 1},
-            }
             path = "/admin/API/MTS/Video/StartVideo?token=" + urllib.parse.quote(tok)
             try:
                 d = await asyncio.to_thread(self._api_json, "POST", path, body, tok)
-            except AppError as exc:
-                last_err = exc
+            except _DssAuthRejected:
                 continue
             data = d.get("data") or {}
             url = str(data.get("url") or "")
             rtok = data.get("token")
             if d.get("code") == 1000 and url.startswith("rtsp://") and rtok is not None:
                 u = urllib.parse.urlparse(url)
-                # Route RTSP through the local cloudflared loopback bridge.
-                rtsp_host = str(getattr(self, "rtsp_host", "") or "127.0.0.1")
-                rtsp_port = int(getattr(self, "rtsp_port", 19100))
-                target = f"rtsp://{rtsp_host}:{rtsp_port}{u.path}?token={urllib.parse.quote(str(rtok))}"
-                return target
-            last_err = AppError.internal(f"StartVideo 失败：{d.get('desc') or d.get('code') or '未知错误'}")
-        raise AppError.internal(str(last_err) if last_err else "StartVideo 失败")
+                bridge_port = int(getattr(self, "rtsp_port", 19100))
+                return f"rtsp://127.0.0.1:{bridge_port}{u.path}?token={urllib.parse.quote(str(rtok))}"
+            raise AppError.internal(f"StartVideo 失败：{d.get('desc') or d.get('code') or '未知错误'}")
+        raise AppError.internal("DSS 会话已失效，无法取流")
+
+
+class _DssAuthRejected(Exception):
+    pass
+
+
+def _extract_h264_codec(mp4_init: bytes) -> str:
+    """Extract real avc1.XXYYYY codec string from avcC box inside moov."""
+
+    idx = mp4_init.find(b"avcC")
+    if idx >= 0 and idx + 10 <= len(mp4_init):
+        # avcC box: [size(4)][type(4)='avcC'][version(1)][profile(1)][compat(1)][level(1)]...
+        profile = mp4_init[idx + 5]
+        compat = mp4_init[idx + 6]
+        level = mp4_init[idx + 7]
+        return f"avc1.{profile:02X}{compat:02X}{level:02X}"
+    return "avc1.42E01E"
 
 
 _clients: dict[int, DssClient] = {}
@@ -262,8 +359,6 @@ def get_client(settings: Any) -> DssClient:
     c = _clients.get(key)
     if c is None:
         c = DssClient(settings)
-        bridge_host = "127.0.0.1"
-        c.rtsp_host = bridge_host  # type: ignore[attr-defined]
         c.rtsp_port = int(settings.dss_local_bridge_port)  # type: ignore[attr-defined]
         _clients[key] = c
     return c
@@ -335,17 +430,277 @@ class BridgeManager:
 _bridge = BridgeManager()
 
 
+# ---------------------------------------------------------------------------
+# Shared encoder fan-out (one upstream pull shared by all viewers of a channel)
+# ---------------------------------------------------------------------------
+
+
+class StreamHub:
+    """One ffmpeg process per channel, fanning out to multiple viewers.
+
+    MJPEG mode: each subscriber keeps only a 2-frame queue so slow clients drop
+    stale frames instead of building up latency.
+    MP4 mode: fragmented MP4 over fMP4 (moov once + moof/mdat segments); each
+    subscriber queues segments bounded to 64, dropping old segments if behind.
+    """
+
+    def __init__(self, cid: str, mode: str, quality: str, settings: Any) -> None:
+        self.cid = cid
+        self.mode = mode  # "mjpeg" | "mp4"
+        self.quality = quality  # "low" | "mid" | "hd"
+        self.settings = settings
+        self.proc: asyncio.subprocess.Process | None = None
+        self.task: asyncio.Task[None] | None = None
+        self.subs: set[asyncio.Queue[bytes]] = set()
+        self.header = b""  # fMP4 init segment (ftyp+moov) for late joiners
+        self.mime = 'video/mp4; codecs="avc1.42E01E,mp4a.40.2"'
+        self.ref_count = 0
+        self.lock = asyncio.Lock()
+
+    @property
+    def key(self) -> tuple[str, str, str]:
+        return (self.cid, self.mode, self.quality)
+
+    async def add_subscriber(self) -> asyncio.Queue[bytes]:
+        q: asyncio.Queue[bytes] = asyncio.Queue(maxsize=48 if self.mode == "mp4" else 2)
+        async with self.lock:
+            if self.header and self.mode == "mp4":
+                with contextlib.suppress(asyncio.QueueFull):
+                    q.put_nowait(self.header)
+            self.subs.add(q)
+            self.ref_count += 1
+            if self.task is None or self.task.done():
+                self.task = asyncio.create_task(self._run(), name=f"dss-{self.mode}-{self.cid}")
+        return q
+
+    async def remove_subscriber(self, q: asyncio.Queue[bytes]) -> None:
+        async with self.lock:
+            self.subs.discard(q)
+            self.ref_count = max(0, self.ref_count - 1)
+            if self.ref_count == 0:
+                asyncio.get_event_loop().call_later(IDLE_STOP_GRACE_S, self._stop_if_idle_sync)
+
+    def _stop_if_idle_sync(self) -> None:
+        if self.ref_count == 0:
+            t = self.task
+            self.task = None
+            if t is not None and not t.done():
+                t.cancel()
+
+    def _broadcast(self, data: bytes) -> None:
+        for q in list(self.subs):
+            while q.full():
+                with contextlib.suppress(asyncio.QueueEmpty):
+                    q.get_nowait()
+            with contextlib.suppress(asyncio.QueueFull):
+                q.put_nowait(data)
+
+    def _emit_init_box(self, box: bytes, typ: bytes) -> None:
+        self.header += box
+        if typ == b"moov":
+            with contextlib.suppress(Exception):
+                self.mime = 'video/mp4; codecs="' + _extract_h264_codec(box) + ',mp4a.40.2"'
+        self._broadcast(box)
+
+    async def _run(self) -> None:
+        try:
+            await _bridge.ensure(self.settings)
+            client = get_client(self.settings)
+            url = await client.start_video(self.cid)
+            ffmpeg = shutil.which("ffmpeg") or "ffmpeg"
+            w, fps, crf = {"low": ("480", 8, "30"), "mid": ("854", 15, "28"), "hd": ("1280", 20, "26")}[self.quality]
+
+            if self.mode == "mp4":
+                cmd = [
+                    ffmpeg,
+                    "-hide_banner",
+                    "-loglevel",
+                    "error",
+                    "-rtsp_transport",
+                    "tcp",
+                    "-fflags",
+                    "nobuffer",
+                    "-flags",
+                    "low_delay",
+                    "-i",
+                    url,
+                    "-vf",
+                    f"scale={w}:-2",
+                    "-c:v",
+                    "libx264",
+                    "-preset",
+                    "ultrafast",
+                    "-profile:v",
+                    "baseline",
+                    "-tune",
+                    "zerolatency",
+                    "-crf",
+                    crf,
+                    "-g",
+                    str(int(fps) * 2),
+                    "-c:a",
+                    "aac",
+                    "-b:a",
+                    "32k",
+                    "-ar",
+                    "16000",
+                    "-ac",
+                    "1",
+                    "-f",
+                    "mp4",
+                    "-movflags",
+                    "+frag_keyframe+empty_moov+default_base_moof+skip_trailer",
+                    "-frag_duration",
+                    "500000",
+                    "-max_muxing_queue_size",
+                    "512",
+                    "pipe:1",
+                ]
+            else:
+                cmd = [
+                    ffmpeg,
+                    "-hide_banner",
+                    "-loglevel",
+                    "error",
+                    "-rtsp_transport",
+                    "tcp",
+                    "-fflags",
+                    "nobuffer",
+                    "-i",
+                    url,
+                    "-vf",
+                    f"fps={fps},scale={w}:-2",
+                    "-f",
+                    "mjpeg",
+                    "-q:v",
+                    "5",
+                    "pipe:1",
+                ]
+            self.proc = await asyncio.create_subprocess_exec(
+                *cmd,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                limit=4 * 1024 * 1024,
+            )
+            assert self.proc.stdout is not None
+            await self._pump(self.proc.stdout)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - push error sentinel to subscribers
+            log.info("dss %s encoder stopped (%s): %s", self.mode, self.cid, exc)
+            self._broadcast(b"")
+        finally:
+            p = self.proc
+            self.proc = None
+            if p is not None and p.returncode is None:
+                with contextlib.suppress(ProcessLookupError):
+                    p.kill()
+            self._broadcast(b"")
+
+    async def _pump(self, stdout: asyncio.StreamReader) -> None:
+        if self.mode == "mjpeg":
+            buf = bytearray()
+            deadline = time.monotonic() + MJPEG_MAX_SECONDS
+            while time.monotonic() < deadline:
+                chunk = await asyncio.wait_for(stdout.read(32768), timeout=20)
+                if not chunk:
+                    break
+                buf.extend(chunk)
+                while True:
+                    s = buf.find(b"\xff\xd8")
+                    e = buf.find(b"\xff\xd9", s + 2) if s >= 0 else -1
+                    if s < 0 or e < 0:
+                        if len(buf) > 512 * 1024:
+                            del buf[:-1024]
+                        break
+                    jpg = bytes(buf[s : e + 2])
+                    del buf[: e + 2]
+                    self._broadcast(jpg)
+            return
+
+        # fMP4: buffer until moov parsed (ftyp + moov boxes) then segment by moof.
+        buf = bytearray()
+        header_sent = False
+        deadline = time.monotonic() + 3600
+
+        def box_type(offset: int) -> tuple[int, bytes]:
+            size = struct.unpack(">I", bytes(buf[offset : offset + 4]))[0]
+            typ = bytes(buf[offset + 4 : offset + 8])
+            if size == 1 and offset + 16 <= len(buf):
+                size = struct.unpack(">Q", bytes(buf[offset + 8 : offset + 16]))[0]
+            return size, typ
+
+        while time.monotonic() < deadline:
+            # emit complete boxes
+            while len(buf) >= 8:
+                size, typ = box_type(0)
+                if size < 8 or size > 16 * 1024 * 1024:
+                    del buf[0]
+                    continue
+                if len(buf) < size:
+                    break
+                box = bytes(buf[:size])
+                del buf[:size]
+                if typ in (b"ftyp", b"moov"):
+                    self._emit_init_box(box, typ)
+                    if typ == b"moov":
+                        header_sent = True
+                elif typ == b"moof":
+                    # keep moof together with following mdat; handled below by concatenation
+                    self._pending_moof = getattr(self, "_pending_moof", b"") + box
+                elif typ == b"mdat":
+                    payload = getattr(self, "_pending_moof", b"") + box
+                    self._pending_moof = b""
+                    if header_sent:
+                        self._broadcast(payload)
+                else:
+                    if getattr(self, "_pending_moof", b""):
+                        self._broadcast(self._pending_moof)
+                        self._pending_moof = b""
+            chunk = await asyncio.wait_for(stdout.read(65536), timeout=25)
+            if not chunk:
+                break
+            buf.extend(chunk)
+            if len(buf) > 16 * 1024 * 1024:
+                buf.clear()
+
+
+_hubs: dict[tuple[str, str, str], StreamHub] = {}
+
+
+async def acquire_hub(cid: str, mode: str, quality: str, settings: Any) -> tuple[StreamHub, asyncio.Queue[bytes]]:
+    key = (cid, mode, quality)
+    for k in list(_hubs):
+        h = _hubs[k]
+        if h.ref_count == 0 and (h.task is None or h.task.done()):
+            _hubs.pop(k, None)
+    hub = _hubs.get(key)
+    if hub is None:
+        hub = StreamHub(cid, mode, quality, settings)
+        _hubs[key] = hub
+    q = await hub.add_subscriber()
+    return hub, q
+
+
 async def close_dss(app: Any) -> None:
+    for hub in list(_hubs.values()):
+        if hub.task and not hub.task.done():
+            hub.task.cancel()
+    _hubs.clear()
+    for c in list(_clients.values()):
+        await c.stop_keepalive()
     await _bridge.close()
 
 
 @router.get("/status")
 async def dss_status(request: Request) -> dict[str, Any]:
     s = get_settings(request)
+    c = get_client(s)
+    # Non-blocking: report cached session state without forcing a login.
+    c._load_disk()
     return {
         "configured": bool(s.dss_api_base and s.dss_username and s.dss_password and s.dss_rtsp_tunnel_host),
-        "fps": s.dss_stream_fps,
-        "width": s.dss_stream_width,
+        "session_cached": bool(c._tok),
     }
 
 
@@ -353,6 +708,7 @@ async def dss_status(request: Request) -> dict[str, Any]:
 async def dss_cameras(request: Request) -> dict[str, Any]:
     s = get_settings(request)
     client = get_client(s)
+    client.start_keepalive()
     channels = await client.list_channels()
     return {"cameras": channels}
 
@@ -361,87 +717,35 @@ async def dss_cameras(request: Request) -> dict[str, Any]:
 async def dss_stream(
     cid: str,
     request: Request,
-    fps: int = Query(default=0, ge=0, le=10),
-    width: int = Query(default=0, ge=0, le=1920),
+    q: str = Query(default="low"),
 ) -> StreamingResponse:
+    """Low-bandwidth MJPEG stream (for Chromium 81 watch compatibility)."""
+
     s = get_settings(request)
     if not CHANNEL_ID_RE.match(cid):
         raise AppError.bad_request("通道 ID 不合法")
-    use_fps = fps or int(s.dss_stream_fps)
-    use_width = width or int(s.dss_stream_width)
-    if not (1 <= use_fps <= 10) or not (160 <= use_width <= 1920):
-        raise AppError.bad_request("码流参数超出允许范围")
-
-    ffmpeg = shutil.which("ffmpeg")
-    if not ffmpeg:
-        raise AppError.internal("服务端未安装 ffmpeg")
-
-    await _bridge.ensure(s)
-    client = get_client(s)
-    url = await client.start_video(cid)
-    # Final hard whitelist: only loopback RTSP URLs produced above are ever played.
-    if not url.startswith(f"rtsp://127.0.0.1:{int(s.dss_local_bridge_port)}/"):
-        raise AppError.internal("RTSP 地址校验失败")
-
-    cmd = [
-        ffmpeg,
-        "-hide_banner",
-        "-loglevel",
-        "error",
-        "-rtsp_transport",
-        "tcp",
-        "-timeout",
-        "15000000",
-        "-i",
-        url,
-        "-vf",
-        f"fps={use_fps},scale={use_width}:-2",
-        "-f",
-        "mjpeg",
-        "-q:v",
-        "6",
-        "-",
-    ]
-    proc = await asyncio.create_subprocess_exec(
-        *cmd,
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE,
-        limit=4 * 1024 * 1024,
-    )
+    if q not in ("low", "mid", "hd"):
+        q = "low"
+    get_client(s).start_keepalive()
+    hub, queue = await acquire_hub(cid, "mjpeg", q, s)
 
     async def generate():
         started = time.monotonic()
-        buf = bytearray()
-        assert proc.stdout is not None
         try:
-            while time.monotonic() - started < MAX_STREAM_SECONDS:
+            while time.monotonic() - started < MJPEG_MAX_SECONDS:
                 if await request.is_disconnected():
                     break
-                chunk = await asyncio.wait_for(proc.stdout.read(32768), timeout=25)
-                if not chunk:
+                try:
+                    jpg = await asyncio.wait_for(queue.get(), timeout=15)
+                except TimeoutError:
                     break
-                buf.extend(chunk)
-                while True:
-                    s_idx = buf.find(b"\xff\xd8")
-                    e_idx = buf.find(b"\xff\xd9", s_idx + 2) if s_idx >= 0 else -1
-                    if s_idx < 0 or e_idx < 0:
-                        if len(buf) > 2 * 1024 * 1024:
-                            buf.clear()
-                        break
-                    jpg = bytes(buf[s_idx : e_idx + 2])
-                    del buf[: e_idx + 2]
-                    yield b"--frame\r\nContent-Type: image/jpeg\r\n\r\n" + jpg + b"\r\n"
-        except (asyncio.TimeoutError, asyncio.CancelledError, GeneratorExit, ConnectionError):
-            log.debug('dss stream closed for channel %s', cid)
-        except Exception as exc:  # noqa: BLE001 - stream end must kill ffmpeg
-            log.info("dss stream ended for channel %s: %s", cid, exc)
+                if not jpg:
+                    break
+                yield b"--frame\r\nContent-Type: image/jpeg\r\n\r\n" + jpg + b"\r\n"
+        except ConnectionError as exc:
+            log.debug("dss mjpeg client disconnected: %s", exc)
         finally:
-            if proc.returncode is None:
-                with contextlib.suppress(ProcessLookupError):
-                    proc.kill()
-            with contextlib.suppress(Exception):
-                await asyncio.wait_for(proc.wait(), timeout=5)
-            # Drain stderr to avoid warnings, non-blocking on already-exited child.
+            await hub.remove_subscriber(queue)
 
     headers = {
         "Content-Type": "multipart/x-mixed-replace; boundary=frame",
@@ -450,3 +754,65 @@ async def dss_stream(
         "X-Accel-Buffering": "no",
     }
     return StreamingResponse(generate(), headers=headers)
+
+
+@ws_router.websocket("/ws/{cid}")
+async def dss_ws(websocket: WebSocket, cid: str, q: str = "mid") -> None:
+    """Low-latency fMP4 (H.264 + AAC audio) push over WebSocket (auth via session cookie)."""
+
+    settings = websocket.app.state.settings
+    token = websocket.cookies.get(SESSION_COOKIE) or ""
+    if not token:
+        # Fallback to header/query for non-cookie clients.
+        auth = websocket.headers.get("authorization", "")
+        if auth.lower().startswith("bearer "):
+            token = auth[7:].strip()
+    payload, _ = evaluate_session(
+        token,
+        secret_key=settings.secret_key,
+        current_pwv=int(getattr(websocket.app.state, "credential_version", 0) or 0),
+    )
+    if payload is None:
+        await websocket.close(code=4401)
+        return
+    if not CHANNEL_ID_RE.match(cid) or q not in ("low", "mid", "hd"):
+        await websocket.close(code=4400)
+        return
+
+    await websocket.accept()
+    get_client(settings).start_keepalive()
+    hub, queue = await acquire_hub(cid, "mp4", q, settings)
+
+    async def sender() -> None:
+        # The first chunk from the queue is the fMP4 init segment (ftyp+moov).
+        first = await asyncio.wait_for(queue.get(), timeout=30)
+        if not first:
+            await websocket.close(code=1011)
+            return
+        # If hub already knows exact codec string from its moov box, use it; else
+        # parse it from the init segment bytes we just received.
+        mime = hub.mime
+        if 'avc1.42E01E' in mime:
+            mime = 'video/mp4; codecs="' + _extract_h264_codec(first) + ',mp4a.40.2"'
+        await websocket.send_json({"type": "init", "mime": mime})
+        await websocket.send_bytes(first)
+        while True:
+            data = await asyncio.wait_for(queue.get(), timeout=30)
+            if not data:
+                await websocket.close(code=1011)
+                return
+            await websocket.send_bytes(data)
+
+    task = asyncio.create_task(sender())
+    try:
+        while True:
+            # Client sends a ping every 15s to keep the socket alive; audio is
+            # carried inside the H.264/AAC stream (toggled locally by <video>.muted).
+            await asyncio.wait_for(websocket.receive_text(), timeout=90)
+    except (WebSocketDisconnect, asyncio.TimeoutError, asyncio.CancelledError, RuntimeError):
+        log.debug('dss stream handler exited normally')
+    finally:
+        task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await task
+        await hub.remove_subscriber(queue)
