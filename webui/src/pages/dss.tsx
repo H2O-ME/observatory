@@ -673,7 +673,7 @@ function StreamViewer({
                 void videoRef.current.play().catch(() => {});
               }
             }}
-            className="block max-h-full max-w-full object-contain"
+            className="block h-full w-full object-contain"
             style={{ transform: `translate(${tx}px, ${ty}px) scale(${scale})`, transformOrigin: "center center" }}
           />
         ) : (
@@ -687,7 +687,7 @@ function StreamViewer({
               setError(null);
             }}
             onError={() => setError("画面连接中断，点右上角重连")}
-            className="block max-h-full max-w-full object-contain"
+            className="block h-full w-full object-contain"
             style={{ transform: `translate(${tx}px, ${ty}px) scale(${scale})`, transformOrigin: "center center" }}
           />
         )}
