@@ -513,3 +513,114 @@ def test_go_frames_fold_into_host_card(client) -> None:
     assert purged.json()["data"]["deleted"] == 1
     empty = client.get(f"/api/v1/devices/{host}/frames/latest", headers=_admin(client))
     assert empty.json()["data"]["frame"] is None
+
+
+def test_go_auto_failover_when_python_host_offline_or_uninstalled(client) -> None:
+    """纯 Go 接管场景（Python 停服/卸载，Go 在线）：
+
+    - 主机卡片仍只有一张、按 Go 显示在线且合并 capabilities/sysinfo/version；
+    - files 能力折叠为 true（修「文件管理不可用」），sysinfo/log_tail/restart_agent 等
+      生命周期命令自动路由到 Go；
+    - 即使 go_features 为空，Python 离线时也自动回退到在线的 Go 执行；
+    - 直接访问 -G 详情仍返回 Go 行自己的 identity。
+    """
+
+    host = "OBS-FAILOVER-HOST"
+    go = host + "-G"
+    host_token = _enroll(client, host, version="0.3.51")
+    go_token = _enroll(
+        client, go, version="0.3.53", extra={"agent_impl": "go", "host_uid": host}
+    )
+    assert _link_probe(client, host_token).status_code == 200
+
+    # Python 链路断开且 DB last_seen 过期 → offline（_link_probe 在注册表里留有 HTTP 会话，
+    # 仅改 DB 不会过期 session_last，必须显式 unregister），Go 建立 WS 在线会话。
+    import time as _time
+
+    async def _drop_python_session() -> None:
+        await client.app.state.links.unregister(_device_id_for_uid(client, host))
+
+    client.portal.call(_drop_python_session)
+    _sql(client, "UPDATE devices SET last_seen_ms=? WHERE uid=?", (1, host))
+    go_id = _device_id_for_uid(client, go)
+    host_id = _device_id_for_uid(client, host)
+
+    with client.websocket_connect("/api/v1/agent/link", headers={"X-Device-Token": go_token}) as go_ws:
+        go_ws.send_json(
+            {
+                "v": 3,
+                "id": f"hello-{go}",
+                "t": "hello",
+                "ts_ms": int(_time.time() * 1000),
+                "body": {
+                    "agent_version": "0.3.53",
+                    "protocol": 3,
+                    "boot_id": "boot-go-failover",
+                    "device_uid": go,
+                    "host_uid": host,
+                    "agent_impl": "go",
+                    "last_ack_id": "",
+                    "device_time_ms": int(_time.time() * 1000),
+                    "sysinfo": {"cpu_percent": 7.0, "mem_percent": 41.0, "cpu_model": "GoCPU"},
+                },
+            }
+        )
+        assert go_ws.receive_json()["t"] == "welcome"
+
+        detail = client.get(f"/api/v1/devices/{host}", headers=_admin(client)).json()["data"]["device"]
+        assert detail["presence"]["state"] == "online", detail["presence"]
+        assert detail["presence"]["python_offline"] is True
+        assert detail["agent_version"] == "0.3.53"
+        caps = detail["presence"]["capabilities"]
+        for key in ("files", "screenshot", "control", "uninstall"):
+            assert caps[key] is True, f"Go 在线接管时 {key} 必须为 true: {caps}"
+        assert detail["sysinfo"]["cpu_model"] == "GoCPU"
+        assert float(detail["sysinfo"]["cpu_percent"]) == 7.0
+
+        # 归属为空也自动 failover 到 Go（生命周期命令同样走 Go）。
+        for ctype, payload in (
+            ("exec", {"command": "whoami", "timeout_s": 15}),
+            ("sysinfo", {}),
+            ("log_tail", {"lines": 20}),
+            ("restart_agent", {}),
+        ):
+            r = client.post(
+                f"/api/v1/devices/{host}/commands",
+                json={"type": ctype, "confirm": True, "payload": payload},
+                headers=_admin(client),
+            )
+            assert r.status_code == 200, f"{ctype}: {r.text}"
+            cid = r.json()["data"]["id"]
+            assert _exactly_one_device(client, cid) == go, f"{ctype} 应路由到 Go"
+
+        # 文件管理 API 可达性闸门通过并路由到 Go 会话。
+        files_resp = client.post(
+            f"/api/v1/devices/{host}/files/op",
+            json={"op": "drives"},
+            headers=_admin(client),
+        )
+        # WS 会话非真机，命令在 outbox 内等待回执导致 timeout；只要不是「能力位 false / 无活动链路」即通过路由验证。
+        assert files_resp.status_code in (200, 504), files_resp.text
+        assert "设备当前没有活动链路" not in files_resp.text
+        assert "不可操作" not in files_resp.text
+
+        # 列表页仍只保留一张主机卡，Go 行不单独冒出来。
+        listed = client.get("/api/v1/devices", headers=_admin(client)).json()["data"]["devices"]
+        uids = [d["uid"] for d in listed if d["uid"] in (host, go)]
+        assert uids == [host]
+        card = next(d for d in listed if d["uid"] == host)
+        assert card["presence"]["state"] == "online"
+        assert card["presence"]["capabilities"]["files"] is True
+
+        # 直接访问 -G 仍返回它自己的 agent_impl=go 详情。
+        go_direct = client.get(f"/api/v1/devices/{go}", headers=_admin(client)).json()["data"]["device"]
+        assert go_direct["agent_impl"] == "go"
+        assert go_direct["uid"] == go
+
+    assert go_id != host_id
+
+
+def _device_id_for_uid(client, uid: str) -> int:
+    rows = _sql(client, "SELECT id FROM devices WHERE uid=?", (uid,))
+    assert rows, f"device {uid} missing"
+    return int(rows[0][0])

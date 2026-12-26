@@ -34,7 +34,7 @@ import (
 )
 
 // FALLBACK_VERSION 与 Python version.py 保持一致；正常取 exe 旁的 VERSION 文件。
-const FALLBACK_VERSION = "0.3.53"
+const FALLBACK_VERSION = "0.3.54"
 
 var versionRE = regexp.MustCompile(`^\d+\.\d+\.\d+$`)
 
@@ -88,10 +88,17 @@ type App struct {
 
 	// mu 串行化配置读写/落盘（重注册与 welcome/config 推送可能并发）。
 	mu sync.Mutex
+	// sysMu/sysCache/sysCacheAt 缓存全量 sysinfo 静态字段，每 5 分钟刷新一次，
+	// 避免 Go-only 运行后磁盘列表/CPU 型号停留在注册时刻。
+	sysMu      sync.Mutex
+	sysCache   map[string]any
+	sysCacheAt time.Time
 	// execEnabled 服务端下发的 exec_enabled 门控（原子读取，命令 worker 并发安全）。
 	execEnabled atomic.Bool
 	// fileWriteEnabled 服务端下发的 file_write_enabled 门控（files 写操作）。
 	fileWriteEnabled atomic.Bool
+	// captureScope atomic.Value(string)：采屏会话选择范围，避免 Grab 与配置推送互锁。
+	captureScope atomic.Value
 	// updating 更新流程进行中（心跳 state.updating）。
 	updating atomic.Bool
 	// shutdownCh 进程内主动停服信号（update ready / uninstall 确认后）。
@@ -145,11 +152,20 @@ func Build(console bool) (*App, error) {
 	}
 	a.execEnabled.Store(cfg.ExecEnabled())
 	a.fileWriteEnabled.Store(cfg.FileWriteEnabled())
+	scopeInit, _ := cfg.Settings["capture_scope"].(string)
+	a.captureScope.Store(scopeInit)
 
 	// 采屏 helper：console 模式在当前会话直接起子进程；服务模式跨会话拉进
 	// 交互式桌面（SYSTEM/Session 0 看不到用户桌面）。
 	exePath, _ := os.Executable()
-	grabber := &capture.ProcessGrabber{ExePath: exePath, Local: console}
+	grabber := &capture.ProcessGrabber{
+		ExePath: exePath,
+		Local:   console,
+		ScopeFn: func() string {
+			v, _ := a.captureScope.Load().(string)
+			return v
+		},
+	}
 	a.captureEngine = capture.NewEngine(grabber.Grab, capture.SettingsFromMap(cfg.Settings), nil)
 	if frames, qerr := frameq.New(filepath.Join(paths.DataDir, "frames-pending"), frameq.DefaultMaxEntries); qerr != nil {
 		log.Printf("帧队列目录不可用（截图/时间线上传禁用）: %v", qerr)
@@ -207,6 +223,7 @@ func Build(console bool) (*App, error) {
 		HeartbeatPayload: a.heartbeatPayload,
 		OnControl:        a.controlMgr.Submit,
 		OnUpdateOffer:    a.handleUpdateOffer,
+		OnUninstall:      a.handleUninstallEnvelope,
 		OnCarrierChange: func(previous, current, reason string) {
 			if current != "ws" {
 				// 二进制控制帧只能走 WS；载体降级时立即结束控制会话。
@@ -246,8 +263,20 @@ func Build(console bool) (*App, error) {
 		Emit:       a.SendEvent,
 		Shutdown:   a.Shutdown,
 		Ack:        a.uninstallAck,
-		TryLock:    func() bool { return a.tryMaintenance("uninstall") },
-		Unlock:     func() { a.releaseMaintenance("uninstall") },
+		UplinkAck: func(ctx context.Context, commandID string) error {
+			if a.Link == nil {
+				return fmt.Errorf("链路未就绪")
+			}
+			body := map[string]any{"ok": true, "device_time_ms": time.Now().UnixMilli()}
+			// 裸 uninstall 信封的内部 ID（env-uninstall-*）不在服务端 journal，
+			// 省略 command_id 让服务端按本机唯一开放卸载任务结算。
+			if commandID != "" && !strings.HasPrefix(commandID, "env-uninstall-") {
+				body["command_id"] = commandID
+			}
+			return a.Link.SendWait(ctx, "uninstall_ack", body, 7*time.Second)
+		},
+		TryLock: func() bool { return a.tryMaintenance("uninstall") },
+		Unlock:  func() { a.releaseMaintenance("uninstall") },
 	})
 	a.disp.Register("uninstall", a.uninstallMgr.Handle)
 
@@ -384,6 +413,22 @@ func (a *App) updateEvent(name string, data map[string]any) {
 	if err := a.Link.Send("event", body); err != nil {
 		log.Printf("更新事件 %s 入队失败: %v", name, err)
 	}
+}
+
+// handleUninstallEnvelope 裸 uninstall 下行信封（无 command_id）：内部生成
+// 一次性操作 id 交给唯一卸载处理器，不进入 pending 队列（对齐 Python runtime）。
+func (a *App) handleUninstallEnvelope() {
+	if a.disp == nil || a.uninstallMgr == nil {
+		return
+	}
+	log.Printf("收到裸 uninstall 信封，内部派发给卸载处理器")
+	cmd := &command.Command{
+		ID:         "env-uninstall-" + newOpID(),
+		Type:       "uninstall",
+		Payload:    map[string]any{},
+		ReceivedAt: time.Now().UnixMilli(),
+	}
+	a.disp.Dispatch(cmd)
 }
 
 // handleUpdateOffer 协议级 update_offer（含 welcome.update_offer）无回执内部
@@ -545,6 +590,9 @@ func (a *App) applyServerConfigLocked(raw map[string]any) bool {
 	if changed {
 		a.execEnabled.Store(a.Config.ExecEnabled())
 		a.fileWriteEnabled.Store(a.Config.FileWriteEnabled())
+		if sv, ok := a.Config.Settings["capture_scope"].(string); ok {
+			a.captureScope.Store(sv)
+		}
 		if wasControlEnabled && !a.Config.ControlEnabled() && a.controlMgr != nil {
 			// 管理员关闭实时控制：进行中的会话必须立刻结束（服务端同时撤销
 			// grant 并关闭观看端；这里是受控端自己的纵深防御）。

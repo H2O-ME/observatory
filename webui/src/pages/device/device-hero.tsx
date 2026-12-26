@@ -71,12 +71,18 @@ export function DeviceHero({ device, isFetching, onRefresh }: Props) {
   const memory = num(device.sysinfo, "mem_percent");
   const memTotal = num(device.sysinfo, "mem_total");
   const reason = device.presence.state !== "online" ? device.presence.reason : "";
+  const pythonOffline = Boolean(device.presence.python_offline) || (Boolean(device.go) && (device.go?.python_state === "offline" || device.go?.python_state === "uninstalled"));
   const goAgent = (device.agent_impl || "").toLowerCase() === "go" || Boolean(device.go);
-  const goTitle = goAgent
-    ? device.go
-      ? `Go 伴生受控端 v${device.go.agent_version || "?"}（${STATE_LABEL[device.go.state] ?? device.go.state}）`
-      : "Go 受控端"
-    : "";
+  const modeLabel = device.go
+    ? pythonOffline
+      ? "Go 独立接管"
+      : "Python + Go 并存"
+    : goAgent
+      ? "Go 受控端"
+      : "Python 受控端";
+  const goTitle = device.go
+    ? `当前展示/执行端：${pythonOffline ? "Go" : "按各功能归属分配"} · Go 端 v${device.go.agent_version || "?"}（${STATE_LABEL[device.go.state] ?? device.go.state}）`
+    : "Go 受控端独立运行";
 
   if (!desktop) {
     return (
@@ -104,14 +110,10 @@ export function DeviceHero({ device, isFetching, onRefresh }: Props) {
           <p className="mt-0.5 truncate text-xs text-muted-foreground">
             <span className="font-mono">{device.hostname || device.uid}</span>
             <span className="mx-1.5 text-faint">·</span>v{device.agent_version || "?"}
-            {goAgent ? (
-              <>
-                <span className="mx-1.5 text-faint">·</span>
-                <span className="font-mono font-semibold" title={goTitle}>
-                  go
-                </span>
-              </>
-            ) : null}
+            <span className="mx-1.5 text-faint">·</span>
+            <span className="font-semibold text-foreground" title={goTitle}>
+              {modeLabel}
+            </span>
             <span className="mx-1.5 text-faint">·</span>
             {formatAge(device.presence.age_ms)}
           </p>
@@ -157,14 +159,10 @@ export function DeviceHero({ device, isFetching, onRefresh }: Props) {
             <p className="mt-0.5 min-w-0 break-words text-xs leading-relaxed text-muted-foreground">
               <span className="font-mono">{device.hostname || device.uid}</span>
               <span className="mx-2 text-faint">·</span>v{device.agent_version || "?"}
-              {goAgent ? (
-                <>
-                  <span className="mx-2 text-faint">·</span>
-                  <span className="font-mono font-semibold" title={goTitle}>
-                    go
-                  </span>
-                </>
-              ) : null}
+              <span className="mx-2 text-faint">·</span>
+              <span className="font-semibold text-foreground" title={goTitle}>
+                {modeLabel}
+              </span>
               <span className="mx-2 text-faint">·</span>
               {formatAge(device.presence.age_ms)}
               {device.protocol ? (
@@ -197,7 +195,7 @@ export function DeviceHero({ device, isFetching, onRefresh }: Props) {
           className="col-span-3"
           label="通道"
           value={TRANSPORT_LABEL[transport]}
-          hint={STATE_LABEL[device.presence.state] ?? device.presence.state}
+          hint={pythonOffline ? "Go 链路（Python 未运行）" : STATE_LABEL[device.presence.state] ?? device.presence.state}
           tone={transport === "poll" ? "warn" : "neutral"}
         />
         <StatCard

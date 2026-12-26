@@ -46,6 +46,9 @@ type Options struct {
 	// OnUpdateOffer 服务端下行 update_offer（含 welcome.update_offer）：
 	// 交给 App 的 update 处理器（无回执内部派发，与 Python 语义一致）。
 	OnUpdateOffer func(body map[string]any)
+	// OnUninstall 服务端裸 uninstall 下行信封（无 command_id）：
+	// 交给 App 的 uninstall 处理器内部派发，与 Python runtime 对齐。
+	OnUninstall func()
 }
 
 // Link 唯一链路。Send/Recv 语义与 Python 版逐字段一致。
@@ -68,8 +71,8 @@ type Link struct {
 	lastCursorPersist time.Time
 	// recentCmdIDs 0.3.50：近 15 分钟已接收的命令信封 id（防服务端 outbox 重传双执行；
 	// 重启后由持久化 pending + Store.ReceiveCommand 去重兜底）。由 mu 保护。
-	recentCmdIDs      map[string]time.Time
-	wake              wakeChan
+	recentCmdIDs map[string]time.Time
+	wake         wakeChan
 
 	// 实时控制帧单槽：本机同一时刻只有一个控制会话，新帧覆盖尚未写出的旧帧
 	// （拥塞丢旧帧保新帧，队列永远不会无界堆积），由 WS 主循环写出。
@@ -561,6 +564,15 @@ func (l *Link) onDownlink(env *envelope.Envelope) error {
 			l.opts.OnUpdateOffer(env.Body)
 		} else {
 			log.Printf("收到 update_offer（未注册处理器），已消化 id=%s", env.ID)
+		}
+		return l.advance(env.ID)
+	case "uninstall":
+		// 裸 uninstall 信封（runtime.py:1205）：无 command_id，不能进命令队列
+		// （否则 ParseCommand 报 BAD_REQUEST 而永远执行不到卸载处理器）。
+		if l.opts.OnUninstall != nil {
+			l.opts.OnUninstall()
+		} else {
+			log.Printf("收到 uninstall（未注册处理器），已消化 id=%s", env.ID)
 		}
 		return l.advance(env.ID)
 	}

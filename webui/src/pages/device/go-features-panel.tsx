@@ -21,8 +21,9 @@ const GO_FEATURES: { key: string; label: string; hint: string }[] = [
   { key: "screenshot", label: "截图", hint: "即时截图命令" },
   { key: "timeline", label: "时间线采集", hint: "周期采屏与帧上传" },
   { key: "control", label: "实时控制", hint: "控制画面与输入注入" },
-  { key: "update", label: "自动更新", hint: "受控端自更新" },
-  { key: "uninstall", label: "远程卸载", hint: "远程卸载命令" },
+  { key: "lifecycle", label: "系统与生命周期", hint: "系统信息、日志尾部、重载配置、重启/关机/重启服务" },
+  { key: "update", label: "自动更新", hint: "受控端自更新（Go 安装包线）" },
+  { key: "uninstall", label: "远程卸载", hint: "远程卸载命令（只卸载执行端自身）" },
 ];
 
 function parseFeatures(raw: unknown): Set<string> {
@@ -146,6 +147,11 @@ export function GoFeaturePanel({
           。切到 Go 的功能，之后的请求只下发给 Go，失败不会自动重放给 Python；Go 离线或能力未就绪时请求自动留在
           Python 版。实时控制的归属一变，进行中的控制会话立即结束。
         </p>
+        {(companion.python_state === "offline" || companion.python_state === "uninstalled") && online ? (
+          <div className="rounded-md border border-border bg-muted/50 px-3 py-2 text-xs leading-relaxed text-foreground">
+            Python 端当前{companion.python_state === "uninstalled" ? "已卸载" : "未运行（离线）"}，Go 已自动接管截图、文件、实时控制、命令、更新与卸载等全部可用功能，整机按 Go 在线显示。如需重启/日志/系统信息也已自动发往 Go。
+          </div>
+        ) : null}
 
         <div className="grid min-w-0">
           {rows.map((feature) => {

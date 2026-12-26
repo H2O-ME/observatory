@@ -55,6 +55,7 @@ func DefaultSettings() map[string]any {
 		"capture_interval_s":       30,
 		"capture_on_change_only":   false,
 		"capture_change_threshold": 8,
+		"capture_scope":            "session",
 		"jpeg_quality":             80,
 		"max_width":                1600,
 		// 实时控制参数：服务端按主机设备级覆盖下发（Go 伴生继承主机 effective），

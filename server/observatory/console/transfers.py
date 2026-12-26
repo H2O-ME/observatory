@@ -43,7 +43,7 @@ from ..core.db import get_session
 from ..core.errors import AppError
 from ..core.models import Device, FileTransfer
 from . import audit
-from .deps import client_ip, require_admin, store
+from .deps import client_ip, get_links, require_admin, store
 from .devices import load_device, resolve_feature_target
 from .dto import stamp
 from .envelope import ConsoleRoute
@@ -479,8 +479,11 @@ async def create_transfer(
     if size < 0:
         raise AppError.bad_request("文件大小不合法")
 
-    # Only the *start* needs a live device; the task runs on its own afterwards.
-    await ensure_reachable(request, session, device)
+    # Only the *start* needs a live device; check the feature owner (Go or Python).
+    target, _tsnap = await resolve_feature_target(session, device, "files")
+    if target.id != device.id and get_links(request).get(target.id) is None:
+        target = device
+    await ensure_reachable(request, session, target)
     effective = await store().effective(session, device.settings or {})
     limit_bytes = _size_limit_bytes(effective)
     if size > limit_bytes:
@@ -616,7 +619,11 @@ async def resume_transfer(
         (await session.execute(select(Device).where(Device.uid == row.device_uid))).scalars().first()
     )
     if device is not None:
-        await ensure_reachable(request, session, device)
+        target, _tsnap = await resolve_feature_target(session, device, "files")
+        links_state = getattr(request.app.state, "links", None)
+        if target.id != device.id and (links_state is None or links_state.get(target.id) is None):
+            target = device
+        await ensure_reachable(request, session, target)
 
     await _patch(
         app.state.db,

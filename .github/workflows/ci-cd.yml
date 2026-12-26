@@ -265,6 +265,7 @@ jobs:
           GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" \
             -o dist/observatory-agent.exe ./cmd/agent
           printf '%s' "$version" > dist/VERSION
+          printf 'observatory-goagent\n' > dist/GOAGENT
           python3 - <<'PY'
           import hashlib
           import pathlib
@@ -277,6 +278,7 @@ jobs:
           with zipfile.ZipFile(target, "w", zipfile.ZIP_DEFLATED) as archive:
               archive.write(dist / "observatory-agent.exe", "observatory-agent.exe")
               archive.write(dist / "VERSION", "VERSION")
+              archive.write(dist / "GOAGENT", "GOAGENT")
           digest = hashlib.sha256(target.read_bytes()).hexdigest()
           (dist / "SHA256SUMS").write_text(f"{digest}  {name}\n", encoding="ascii")
           print(f"built {name} ({target.stat().st_size} bytes) sha256={digest}")

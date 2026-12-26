@@ -53,6 +53,8 @@ type wtsSessionInfoW struct {
 type ProcessGrabber struct {
 	ExePath string
 	Local   bool
+	// ScopeFn 返回 capture_scope（"session" 或 "console"），nil 默认 session。
+	ScopeFn func() string
 	Timeout time.Duration
 }
 
@@ -78,7 +80,11 @@ func (g *ProcessGrabber) Grab(quality, maxWidth int) ([]byte, int, int, error) {
 	if g.Local {
 		data, stderr, err = runLocalHelper(g.ExePath, args, timeout)
 	} else {
-		data, stderr, err = runSessionHelper(g.ExePath, args, timeout)
+		scope := "session"
+		if g.ScopeFn != nil {
+			scope = strings.TrimSpace(strings.ToLower(g.ScopeFn()))
+		}
+		data, stderr, err = runSessionHelperScope(g.ExePath, args, timeout, scope)
 	}
 	if err != nil {
 		if strings.TrimSpace(stderr) != "" {
@@ -192,9 +198,14 @@ func wtsUserName(sessionID uint32) string {
 	return strings.TrimSpace(windows.UTF16PtrToString(pBuf))
 }
 
-// pickCapturableSession 选择采屏会话：控制台优先，否则第一个已登录且
-// active/disconnected 的交互式会话（对齐全 Python capture_scope=session）。
+// pickCapturableSession 选择采屏会话（默认 session 策略：优先交互用户会话）。
 func pickCapturableSession() (uint32, error) {
+	return pickCapturableSessionScope("session")
+}
+
+// pickCapturableSessionScope 按 capture_scope 选择：console 优先物理控制台会话；
+// session 优先非控制台交互会话、没有则退回控制台会话（与 Python _select_target 对齐）。
+func pickCapturableSessionScope(scope string) (uint32, error) {
 	sessions, err := listWTSSessions()
 	if err != nil {
 		return 0, err
@@ -214,8 +225,16 @@ func pickCapturableSession() (uint32, error) {
 	if len(candidates) == 0 {
 		return 0, fmt.Errorf("%w: 没有已登录的交互式桌面会话", ErrNoSession)
 	}
+	if scope == "console" {
+		for _, id := range candidates {
+			if id == console {
+				return id, nil
+			}
+		}
+		return candidates[0], nil
+	}
 	for _, id := range candidates {
-		if id == console {
+		if id != console {
 			return id, nil
 		}
 	}
@@ -346,7 +365,11 @@ func readAllLimited(r io.Reader, limit int) ([]byte, error) {
 }
 
 func runSessionHelper(exePath string, args []string, timeout time.Duration) ([]byte, string, error) {
-	sessionID, err := pickCapturableSession()
+	return runSessionHelperScope(exePath, args, timeout, "session")
+}
+
+func runSessionHelperScope(exePath string, args []string, timeout time.Duration, scope string) ([]byte, string, error) {
+	sessionID, err := pickCapturableSessionScope(scope)
 	if err != nil {
 		return nil, "", err
 	}

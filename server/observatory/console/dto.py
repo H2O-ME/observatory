@@ -162,9 +162,21 @@ def device_out(
     effective_settings: dict[str, Any],
     latest_frame_id: int | None = None,
     go_companion: dict[str, Any] | None = None,
+    sysinfo_override: dict[str, Any] | None = None,
+    agent_version_override: str = "",
+    last_seen_override: int = 0,
+    live_uninstalled_override: bool | None = None,
 ) -> dict[str, Any]:
     """One device row, with a device-safe settings view (A4)."""
 
+    py_uninstalled = _pick(device, "uninstalled_at_ms")
+    effective_impl = str(state.get("agent_impl") or getattr(device, "agent_impl", "") or "")
+    effective_version = agent_version_override or str(_pick(device, "agent_version") or "")
+    effective_last_seen = max(
+        int(_pick(device, "last_seen_ms") or 0), int(state.get("last_seen_ms") or 0), int(last_seen_override or 0)
+    )
+    if live_uninstalled_override is True:
+        py_uninstalled = None
     return {
         "uid": str(device.uid),
         "name": str(_pick(device, "display_name", "name", "hostname", "uid") or ""),
@@ -172,9 +184,10 @@ def device_out(
         "os_name": str(_pick(device, "os_name") or ""),
         "os_version": str(_pick(device, "os_version") or ""),
         "arch": str(_pick(device, "arch") or ""),
-        "agent_version": str(_pick(device, "agent_version") or ""),
+        "agent_version": effective_version,
         # v12 并存标记：""/python = 现有受控端，go = Go 阶段 1 受控端。
-        "agent_impl": str(getattr(device, "agent_impl", "") or ""),
+        # 当 Go 接管整机在线时报告 go，前端可直接识别主执行端。
+        "agent_impl": effective_impl,
         "host_uid": str(getattr(device, "host_uid", "") or ""),
         # 同机 Go 伴生受控端摘要（主机卡片显示 go 标签用）；仅主机记录非空。
         "go": go_companion,
@@ -184,11 +197,11 @@ def device_out(
         "protocol": int(state.get("protocol") or _pick(device, "protocol") or 0),
         "boot_id": _pick(device, "boot_id"),
         "enrolled_at_ms": int(_pick(device, "enrolled_at_ms") or 0),
-        "last_seen_ms": int(_pick(device, "last_seen_ms") or 0),
-        "uninstalled_at_ms": _pick(device, "uninstalled_at_ms"),
+        "last_seen_ms": effective_last_seen,
+        "uninstalled_at_ms": py_uninstalled,
         "note": str(_pick(device, "note") or ""),
         "presence": presence_out(state),
-        "sysinfo": dict(_pick(device, "sysinfo") or {}),
+        "sysinfo": dict(sysinfo_override if sysinfo_override is not None else (_pick(device, "sysinfo") or {})),
         "settings": device_safe_config(effective_settings),
         "latest_frame_id": latest_frame_id,
         "server_time_ms": now_ms(),

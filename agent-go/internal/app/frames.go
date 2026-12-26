@@ -10,11 +10,38 @@ import (
 	"github.com/H2O-ME/observatory/agent-go/internal/link"
 )
 
+// fullSysCacheTTL 全量 sysinfo 静态字段缓存周期（对齐 Python 5 分钟刷新）。
+const fullSysCacheTTL = 5 * time.Minute
+
+// cachedFullSysinfo 返回缓存的全量 sysinfo（过期或首次时同步重算一次）。
+func (a *App) cachedFullSysinfo() map[string]any {
+	a.sysMu.Lock()
+	defer a.sysMu.Unlock()
+	if a.sysCache == nil || time.Since(a.sysCacheAt) >= fullSysCacheTTL {
+		full := command.CollectSysinfo(a.Version).ToMap()
+		if _, bad := full["error"]; !bad {
+			a.sysCache = full
+			a.sysCacheAt = time.Now()
+		}
+	}
+	out := make(map[string]any, len(a.sysCache))
+	for k, v := range a.sysCache {
+		out[k] = v
+	}
+	return out
+}
+
 // heartbeatPayload 心跳/hello 附加载荷：sysinfo 快照 + state.capture 健康。
-// 采集健康是服务端推导 Go screenshot 能力位与界面展示的唯一来源。
+// 静态字段（磁盘/CPU 型号/网卡 IP 等）合并自 5 分钟缓存的全量快照，
+// CPU/内存/uptime 取每次心跳的实时值（替代 Python _sysinfo_loop 的周期上报）。
 func (a *App) heartbeatPayload() map[string]any {
+	quick := command.QuickPayload(a.Version)
+	sys := a.cachedFullSysinfo()
+	for k, v := range quick {
+		sys[k] = v
+	}
 	payload := map[string]any{
-		"sysinfo": command.QuickPayload(a.Version),
+		"sysinfo": sys,
 	}
 	statePayload := map[string]any{
 		"updating": a.updating.Load(),

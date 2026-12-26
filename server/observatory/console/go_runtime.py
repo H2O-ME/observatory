@@ -51,12 +51,17 @@ async def runtime_agent_config(
 
     safe = device_safe_config(effective)
     if presence.is_go_agent(device):
-        host = await host_of_go(session, device)
+        host = await host_of_go(session, device, include_uninstalled=True)
         if host is not None:
             host_effective = await store().effective(session, host.settings or {})
             safe = device_safe_config(host_effective)
-            owns = owns_periodic_capture(host_effective)
-            safe["capture_enabled"] = bool(host_effective.get("capture_enabled", True)) and owns
+            # Pure-Go operation (host row uninstalled): Go is the only remaining
+            # capturer, so it follows host capture_enabled directly.
+            if host.uninstalled_at_ms:
+                safe["capture_enabled"] = bool(host_effective.get("capture_enabled", True))
+            else:
+                owns = owns_periodic_capture(host_effective)
+                safe["capture_enabled"] = bool(host_effective.get("capture_enabled", True)) and owns
         else:
             safe["capture_enabled"] = bool(effective.get("capture_enabled", True))
         return safe

@@ -175,6 +175,18 @@ func ExtractPayload(archive, destination string, maxEntries int, maxBytes int64)
 		return "", fmt.Errorf("安装包无法打开: %w", err)
 	}
 	defer reader.Close()
+	// 防错包互换：Python onedir 包与 Go 包同名 observatory-agent.exe、同名
+	// VERSION，--version/--update-helper 也都存在，若误把 Python 包塞给 Go
+	// 会把整个目录换成 Python 运行时。Python 包必含 _internal/ 或 .pyd /
+	// python3xx.dll，直接拒绝；Go 包则可携带 GOAGENT 标识文件。
+	for _, f := range reader.File {
+		norm := strings.ToLower(strings.TrimPrefix(filepath.ToSlash(f.Name), "./"))
+		base := filepath.Base(norm)
+		if strings.Contains(norm, "_internal/") || strings.HasSuffix(base, ".pyd") ||
+			(strings.HasPrefix(base, "python3") && strings.HasSuffix(base, ".dll")) {
+			return "", fmt.Errorf("安装包是 Python 受控端包，不能用于升级 Go 受控端（拒绝 %s）", f.Name)
+		}
+	}
 	if len(reader.File) > maxEntries {
 		return "", fmt.Errorf("安装包条目过多（%d > %d）", len(reader.File), maxEntries)
 	}

@@ -208,6 +208,7 @@ type PerformOptions struct {
 	DataDir    string
 	CurrentPID int
 	Ack        func(ctx context.Context, commandID string, helperPID int) error
+	UplinkAck  func(ctx context.Context, commandID string) error
 	Now        func() time.Time
 }
 
@@ -248,13 +249,29 @@ func PerformRemote(ctx context.Context, opts PerformOptions, commandID string) (
 	}
 	log.Printf("uninstall helper confirmed pid=%d status=%s", pid, statusPath)
 	if opts.Ack != nil {
-		ackCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
-		err := opts.Ack(ackCtx, commandID, pid)
-		cancel()
-		if err != nil {
-			// 网络问题不能阻止已确认的卸载：记录后继续停服，服务端会在
-			// ACK 超时后标 unconfirmed（与 Python _uninstall_ack 一致）。
-			log.Printf("卸载回执发送失败：%v", err)
+		var err error
+		// 最多尝试 3 次 HTTP 直连确认（2s/4s 退避），仍失败再走长连接信封兜底。
+		for attempt := 1; attempt <= 3; attempt++ {
+			ackCtx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+			err = opts.Ack(ackCtx, commandID, pid)
+			cancel()
+			if err == nil {
+				break
+			}
+			log.Printf("卸载 HTTP 回执第 %d 次失败：%v", attempt, err)
+			if attempt < 3 {
+				time.Sleep(time.Duration(attempt) * time.Second)
+			}
+		}
+		if err != nil && opts.UplinkAck != nil {
+			upCtx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+			uerr := opts.UplinkAck(upCtx, commandID)
+			cancel()
+			if uerr != nil {
+				log.Printf("卸载上行信封兜底回执也失败（继续停服）：%v", uerr)
+			} else {
+				log.Printf("卸载上行信封兜底回执已送达")
+			}
 		}
 	}
 	return pid, nil
@@ -320,6 +337,7 @@ type Options struct {
 	Emit       func(event string, data map[string]any)
 	Shutdown   func(reason string)
 	Ack        func(ctx context.Context, commandID string, helperPID int) error
+	UplinkAck  func(ctx context.Context, commandID string) error
 	Now        func() time.Time
 	// TryLock/Unlock 进程级维护互斥（更新/卸载/重启只能有一个在进行）。
 	TryLock func() bool
@@ -363,6 +381,7 @@ func (m *Manager) run(commandID string) {
 		DataDir:    m.opts.DataDir,
 		CurrentPID: m.opts.CurrentPID,
 		Ack:        m.opts.Ack,
+		UplinkAck:  m.opts.UplinkAck,
 		Now:        m.opts.Now,
 	}, commandID)
 	if err != nil {

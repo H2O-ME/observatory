@@ -9,6 +9,7 @@ the resulting record through the session that currently owns the device.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 from typing import Any
 
@@ -17,7 +18,7 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from .. import presence
-from ..core.config import parse_version
+from ..core.config import can_self_update, parse_version
 from ..core.settings_spec import PER_DEVICE_KEYS, SettingsError, go_features, normalize
 from ..core.db import get_session
 from ..core.errors import AppError, ErrorCode
@@ -166,7 +167,7 @@ async def device_state_for(session: AsyncSession, device: Device) -> tuple[dict[
         # Go 伴生继承同机主机的 per-device 覆盖（exec/control/file 开关等），
         # 与 runtime_agent_config 推送的配置同源；否则主机关闭 exec_enabled
         # 后归属面板仍显示就绪且路由仍发往 Go。
-        host = await host_of_go(session, device)
+        host = await host_of_go(session, device, include_uninstalled=True)
         if host is not None:
             effective = await store().effective(session, host.settings or {})
     pending = await uninstall_pending(session, device.id)
@@ -204,64 +205,86 @@ def _go_companion_out(
         "transport": str(snapshot.get("transport") or ""),
         "capture": snapshot.get("capture"),
         "capabilities": snapshot.get("capabilities"),
+        "sysinfo": dict(device.sysinfo or {}),
         # 每个功能此刻能否交给 Go 执行（与下发时的 resolve_feature_target 同一判定）；
         # 设备设置页的归属面板据此渲染，前端不重复推导版本底线/能力位。
         "features": features,
     }
 
 
-def _fold_owner_snapshot(
-    snapshot: dict[str, Any], effective: dict[str, Any], companion: dict[str, Any] | None
-) -> dict[str, Any]:
-    """Fold Go companion capabilities/capture into the host card.
+def _host_row_active(snapshot: dict[str, Any]) -> bool:
+    # Only a Python row with a live transport (ws or fresh poll) counts as active.
+    # "degraded" in presence.snapshot means no active transport and last_seen still
+    # recent; uninstalling stays Python-owned so the uninstall lifecycle finishes.
+    return str(snapshot.get("state") or "") in {"online", "uninstalling"}
 
-    Only explicit go_features ownership elevates Go's capability bits; when Go
-    is unavailable the Python fallback capability remains in effect (the
-    request-time resolver applies the same rule before dispatch).
+
+def _fold_owner_snapshot(
+    snapshot: dict[str, Any],
+    effective: dict[str, Any],
+    companion: dict[str, Any] | None,
+    *,
+    companion_agent_version: str = "",
+) -> dict[str, Any]:
+    """Fold Go companion state/capabilities into the host card.
+
+    Mirrors :func:`resolve_feature_target` exactly: for each feature whose
+    ``go_features`` owner is Go AND the companion supports it right now, the
+    host card reports the Go capability. Additionally, when the Python host
+    itself is offline/uninstalled, every feature the online Go companion can
+    execute is promoted so the UI and A6 capability gates (files, transfers,
+    control, uninstall) remain usable from the single host card.
     """
 
     if not companion:
         return snapshot
     out = snapshot
     features = go_features(effective.get("go_features", ""))
-    if owns_periodic_capture(effective) and companion.get("capture"):
+    host_active = _host_row_active(snapshot)
+    if (owns_periodic_capture(effective) or not host_active) and companion.get("capture"):
         out = {**out, "capture": companion["capture"]}
     go_caps = companion.get("capabilities") or {}
     if go_caps and companion.get("state") == "online":
         caps = dict(out.get("capabilities") or {})
-        changed = False
-        if "control" in features and effective.get("control_enabled", True):
-            for key in ("control", "control_input"):
-                if go_caps.get(key) and not caps.get(key):
-                    caps[key] = True
-                    changed = True
-        if "screenshot" in features and go_caps.get("screenshot") and not caps.get("screenshot"):
+
+        def wants(feat: str) -> bool:
+            if not host_active and feature_can_failover(feat):
+                return True
+            return feat in features
+
+        if wants("control") and effective.get("control_enabled", True) and go_caps.get("control"):
+            caps["control"] = True
+            if go_caps.get("control_input"):
+                caps["control_input"] = True
+        if wants("files") and go_caps.get("files"):
+            caps["files"] = True
+        if wants("screenshot") and go_caps.get("screenshot"):
             caps["screenshot"] = True
-            changed = True
-        if "timeline" in features and go_caps.get("timeline") and not caps.get("timeline"):
+        if wants("timeline") and go_caps.get("timeline"):
             caps["timeline"] = True
-            changed = True
-        if "update" in features and go_caps.get("update"):
+        if ("update" in features or (not host_active)) and companion_supports_update(companion_agent_version):
             caps["update"] = True
-            changed = True
-        if "uninstall" in features and go_caps.get("uninstall") and not caps.get("uninstall"):
+        if wants("uninstall") and go_caps.get("uninstall"):
             caps["uninstall"] = True
-            changed = True
-        if changed:
-            out = {**out, "capabilities": caps}
-        if (
-            "control" in features
-            and effective.get("control_enabled", True)
-            and (go_caps.get("control") or go_caps.get("control_input"))
-            and companion.get("transport")
-        ):
-            # 控制实际由 Go 伴生执行：观看端"仅轮询不可控制"的判定应看**执行者**
-            # 的载体，而不是主机 Python 链路的载体（两者可以不同——Python 链路
-            # 降级为轮询时 Go 的 WS 仍可控制）。transport 本身保持是主机链路的
-            # 真实载体，设备墙"仅轮询"/状态徽标不能因此失真。
-            # 仅当 Go 的 control 能力位确实就绪（版本/载体/采屏均满足）才折叠；
-            # 否则请求会回退到 Python 执行者，载体也必须看主机自己。
+        out = {**out, "capabilities": caps}
+        if wants("control") and effective.get("control_enabled", True) and (
+            go_caps.get("control") or go_caps.get("control_input")
+        ) and companion.get("transport"):
             out = {**out, "control_transport": companion["transport"]}
+        # Whole-machine state follows the Go executor when Python is no longer
+        # running (offline/uninstalled), so cards/badges don't show "离线" on a live machine.
+        if not host_active:
+            for key in ("state", "transport", "reason", "last_seen_ms", "age_ms", "channel_since_ms", "self_update_blocked"):
+                if key in companion:
+                    out[key] = companion[key]
+            out["agent_impl"] = "go"
+            if companion_agent_version:
+                out["agent_version"] = companion_agent_version
+            out["python_offline"] = True
+        else:
+            out["python_offline"] = False
+    else:
+        out["python_offline"] = not host_active
     return out
 
 
@@ -318,7 +341,10 @@ _FEATURE_CAPABILITY = {
     "update": "update",
     "uninstall": "uninstall",
 }
-#: 设备命令类型 → 功能归属（未列出的命令类型永远留在 Python）。
+#: 设备命令类型 → 功能归属。
+#: sysinfo/log_tail/reload_config/restart_agent/reboot/poweroff 在 Go 0.3.38+
+#: 已实现完整处理器（internal/lifecycle + internal/command/sysinfo.go），
+#: 归入 lifecycle 功能组：显式列 lifecycle 可切给 Go；Python 离线时自动接管。
 _COMMAND_FEATURES = {
     "exec": "exec",
     "files": "files",
@@ -326,7 +352,31 @@ _COMMAND_FEATURES = {
     "collect_now": "screenshot",
     "uninstall": "uninstall",
     "update": "update",
+    "sysinfo": "lifecycle",
+    "log_tail": "lifecycle",
+    "reload_config": "lifecycle",
+    "restart_agent": "lifecycle",
+    "reboot": "lifecycle",
+    "poweroff": "lifecycle",
 }
+
+
+def companion_supports_update(agent_version: str) -> bool:
+    return _go_version_at_least(agent_version, _GO_FEATURE_MIN_VERSION["update"]) and can_self_update(agent_version)
+
+
+def feature_can_failover(feature: str) -> bool:
+    """Features Go can take over automatically when the Python host is offline/uninstalled."""
+
+    return feature in {
+        "exec",
+        "files",
+        "screenshot",
+        "timeline",
+        "control",
+        "uninstall",
+        "lifecycle",
+    }
 
 
 def _feature_enabled(effective: dict[str, Any], feature: str) -> bool:
@@ -377,6 +427,7 @@ _GO_FEATURE_MIN_VERSION = {
     "control": "0.3.33",
     "update": "0.3.37",
     "uninstall": "0.3.37",
+    "lifecycle": "0.3.38",
 }
 
 
@@ -397,12 +448,28 @@ def _go_supports(
         return False
     if feature == "exec":
         return bool(effective.get("exec_enabled", True))
+    if feature == "update":
+        # Readiness to EXECUTE an update command is independent of whether a
+        # newer package is currently published (otherwise manual updates and
+        # ownership panel wrongly show "not ready" on an up-to-date device).
+        return companion_supports_update(agent_version)
+    if feature == "lifecycle":
+        return True
     capability = _FEATURE_CAPABILITY.get(feature)
     return bool(capability and (snapshot.get("capabilities") or {}).get(capability))
 
 
 #: 可逐个切到 Go 伴生执行的功能（归属面板的渲染顺序）。
-GO_HANDOVER_FEATURES = ("exec", "files", "screenshot", "timeline", "control", "update", "uninstall")
+GO_HANDOVER_FEATURES = (
+    "exec",
+    "files",
+    "screenshot",
+    "timeline",
+    "control",
+    "lifecycle",
+    "update",
+    "uninstall",
+)
 
 
 def _go_feature_readiness(
@@ -434,14 +501,18 @@ async def resolve_feature_target(
     """Decide which device row executes *feature* for *device* (single owner).
 
     Returns ``(target_device, target_snapshot)``. Default is the Python host
-    row; it only moves to the Go companion when ``go_features`` explicitly lists
-    the feature AND the companion is online AND its capability bit is true.
-    Never returns both (no fan-out), and never falls back by replaying — the
-    caller only uses this before dispatching a request.
+    row; it moves to the Go companion when ``go_features`` explicitly lists
+    the feature (or when Python host is offline/uninstalled and ``feature``
+    is a safe automatic-failover feature) AND the companion is online and
+    capable. Never returns both (no fan-out), and never replays after dispatch.
     """
 
     effective, snapshot = await device_state_for(session, device)
-    if presence.is_go_agent(device) or not _feature_enabled(effective, feature):
+    if presence.is_go_agent(device):
+        return device, snapshot
+    explicit_go = _feature_enabled(effective, feature)
+    python_gone = not _host_row_active(snapshot)
+    if not explicit_go and not (python_gone and feature_can_failover(feature)):
         return device, snapshot
     found = await _go_companion_device(session, device)
     if found is None:
@@ -477,18 +548,53 @@ async def _command_device_ids(session: AsyncSession, device: Device) -> set[int]
     return ids
 
 
+def _merged_sysinfo_for_host(
+    device: Device, snapshot: dict[str, Any], companion: dict[str, Any] | None
+) -> dict[str, Any]:
+    host_sys = dict(device.sysinfo or {})
+    if not companion or snapshot.get("python_offline") is not True:
+        return host_sys
+    go_sys = dict(companion.get("sysinfo") or {})
+    merged = dict(host_sys)
+    merged.update(go_sys)
+    return merged
+
+
 async def device_payload(session: AsyncSession, device: Device, *, latest_frame_id: int | None = None) -> dict[str, Any]:
     effective, snapshot = await device_state_for(session, device)
     companion = None
+    comp_ver = ""
     if not presence.is_go_agent(device):
         companion = await _go_companion_for(session, str(device.uid or ""))
-        snapshot = _fold_owner_snapshot(snapshot, effective, companion)
+        comp_ver = str((companion or {}).get("agent_version") or "")
+        snapshot = _fold_owner_snapshot(snapshot, effective, companion, companion_agent_version=comp_ver)
+    python_state_before_fold = str(snapshot.get("state") or "")
+    if not presence.is_go_agent(device):
+        frame_ids = await latest_frame_ids(session, [int(device.id)])
+        latest_frame_id = frame_ids.get(int(device.id), latest_frame_id)
+    merged_sys = _merged_sysinfo_for_host(device, snapshot, companion)
+    version_override = str(snapshot["agent_version"]) if snapshot.get("agent_version") else ""
+    go_summary = _with_go_owner(companion, effective)
+    if go_summary is not None:
+        go_summary = {
+            **go_summary,
+            "python_state": python_state_before_fold,
+            "python_agent_version": str(device.agent_version or ""),
+        }
     return device_out(
         device,
         state=snapshot,
         effective_settings=effective,
         latest_frame_id=latest_frame_id,
-        go_companion=_with_go_owner(companion, effective),
+        go_companion=go_summary,
+        sysinfo_override=merged_sys,
+        agent_version_override=version_override,
+        last_seen_override=int(snapshot.get("last_seen_ms") or 0) if snapshot.get("python_offline") else 0,
+        live_uninstalled_override=(
+            ((not device.uninstalled_at_ms) or bool(companion and companion.get("state") in {"online", "degraded"}))
+            if not presence.is_go_agent(device)
+            else None
+        ),
     )
 
 
@@ -570,6 +676,8 @@ async def create_command(
     target = target_device
     if target is None:
         target = await resolve_command_target(request, session, device, command_type)
+    if target.uninstalled_at_ms:
+        raise AppError.gone("该执行端已卸载，无可用受控端接收命令")
     record = await get_journal(request).create(
         target.id,
         command_type,
@@ -613,13 +721,18 @@ async def list_devices(
         state = device_state(device, effective_settings=effective, uninstall_pending=device.id in pending_set)
         rendered[int(device.id)] = (effective, presence.snapshot(state))
 
-    # Go 伴生折叠：同机 Python 主机记录存在且未卸载时，Go 记录不单独占卡片，
-    # 而是作为主机卡片的 ``go`` 摘要出现（列表里隐藏 Go 行）；主机不存在时
-    # Go 行按普通设备展示（DTO.agent_impl="go"，卡片同样带 go 标签）。
+    # Go 伴生折叠：只要同机主机行还在数据库里（无论在线、离线还是已卸载），
+    # 同机未卸载的 Go 行都折叠到这一张主机卡片下——保证 Python 停用/卸载后
+    # 设备卡片不分裂、不跳变 uid，且自动展示 Go 的在线状态和能力。
     primary_uids = {
         str(device.uid or "").strip().upper()
         for device in devices
-        if not presence.is_go_agent(device) and not device.uninstalled_at_ms
+        if not presence.is_go_agent(device)
+    }
+    host_by_uid = {
+        str(device.uid or "").strip().upper(): device
+        for device in devices
+        if not presence.is_go_agent(device)
     }
     companions: dict[str, dict[str, Any]] = {}
     for device in devices:
@@ -628,10 +741,15 @@ async def list_devices(
         host = _go_host_uid(device)
         if host not in primary_uids:
             continue
-        effective, snapshot = rendered[int(device.id)]
+        host_row = host_by_uid[host]
+        # 与 device_state_for 同源：Go 摘要按继承主机后的生效设置计算能力位。
+        _heff, hsnap = await device_state_for(session, device)
         summary = _go_companion_out(
-            device, snapshot, _go_feature_readiness(effective, snapshot, str(device.agent_version or ""))
+            device, hsnap, _go_feature_readiness(_heff, hsnap, str(device.agent_version or ""))
         )
+        summary["inherited_settings"] = True
+        summary["python_state"] = rendered[int(host_row.id)][1].get("state")
+        summary["python_agent_version"] = str(host_row.agent_version or "")
         current = companions.get(host)
         if current is None or _go_companion_rank(summary) > _go_companion_rank(current):
             companions[host] = summary
@@ -643,23 +761,47 @@ async def list_devices(
         and _go_host_uid(device) in companions
     }
 
+    host_companion_rows: dict[str, Device] = {}
+    for device in devices:
+        if presence.is_go_agent(device) and not device.uninstalled_at_ms:
+            h = _go_host_uid(device)
+            if h in companions and h not in host_companion_rows:
+                host_companion_rows[h] = device
+
     payloads = []
     for device in devices:
         if int(device.id) in hidden_ids:
             continue
         effective, snapshot = rendered[int(device.id)]
         picked = None if presence.is_go_agent(device) else companions.get(str(device.uid or "").strip().upper())
+        sys_override = None
+        ver_override = ""
+        live_uninstalled = None
+        last_seen_ov = 0
         if picked is not None:
-            snapshot = _fold_owner_snapshot(snapshot, effective, picked)
-        payloads.append(
-            device_out(
-                device,
-                state=snapshot,
-                effective_settings=effective,
-                latest_frame_id=frame_ids.get(device.id),
-                go_companion=_with_go_owner(picked, effective),
+            comp_row = host_companion_rows.get(str(device.uid or "").strip().upper())
+            snapshot = _fold_owner_snapshot(
+                snapshot, effective, picked, companion_agent_version=str(picked.get("agent_version") or "")
             )
+            if comp_row is not None:
+                sys_override = _merged_sysinfo_for_host(device, snapshot, {**picked, "sysinfo": comp_row.sysinfo or {}})
+            live_uninstalled = (not device.uninstalled_at_ms) or bool(picked.get("state") in {"online", "degraded"})
+            if snapshot.get("agent_version"):
+                ver_override = str(snapshot["agent_version"])
+            if snapshot.get("python_offline"):
+                last_seen_ov = int(snapshot.get("last_seen_ms") or 0)
+        out = device_out(
+            device,
+            state=snapshot,
+            effective_settings=effective,
+            latest_frame_id=frame_ids.get(device.id),
+            go_companion=_with_go_owner(picked, effective),
+            sysinfo_override=sys_override,
+            agent_version_override=ver_override,
+            last_seen_override=last_seen_ov,
+            live_uninstalled_override=live_uninstalled,
         )
+        payloads.append(out)
     from ..core.config import resolve_version
 
     return stamp(
@@ -705,8 +847,7 @@ async def get_device(
     session: AsyncSession = Depends(get_session),
 ) -> dict[str, Any]:
     device = await load_device(session, uid)
-    frame_ids = await latest_frame_ids(session, [device.id])
-    payload = await device_payload(session, device, latest_frame_id=frame_ids.get(device.id))
+    payload = await device_payload(session, device)
     return stamp({"device": payload})
 
 
@@ -784,8 +925,7 @@ async def patch_device(
         for companion in await companions_of(session, device):
             await push_config(session, links=links, device=companion)
 
-    frame_ids = await latest_frame_ids(session, [device.id])
-    out = await device_payload(session, device, latest_frame_id=frame_ids.get(device.id))
+    out = await device_payload(session, device)
     return stamp({"device": out})
 
 
@@ -806,6 +946,22 @@ async def delete_device(
     # it is not a ban — no tombstone is written, so a reinstall registers again.
     from .device_purge import purge_device_record
 
+    # Clean up stale/uninstalled sibling rows of the same machine as well so a
+    # dead Python host row does not immediately resurface after deleting Go.
+    sibling_ids = [
+        fam_id
+        for fam_id in sorted(await host_family_ids(session, device))
+        if fam_id != int(device.id)
+    ]
+    siblings: list[Device] = []
+    for sib_id in sibling_ids:
+        row = await session.get(Device, int(sib_id))
+        if row is None or int(row.id) == int(device.id):
+            continue
+        _se, ssnap = await device_state_for(session, row)
+        if ssnap.get("state") not in {"online", "degraded", "uninstalling"}:
+            siblings.append(row)
+
     result = await purge_device_record(
         request.app,
         session,
@@ -814,6 +970,16 @@ async def delete_device(
         purge_remote=bool(purge_remote),
         ip=client_ip(request),
     )
+    for sibling in siblings:
+        with contextlib.suppress(Exception):
+            await purge_device_record(
+                request.app,
+                session,
+                sibling,
+                reason="manual_sibling",
+                purge_remote=bool(purge_remote),
+                ip=client_ip(request),
+            )
     if not result.get("ok"):
         if result.get("stale"):
             # S5 的竞态：清理期间这台机器重新注册了。记录被刻意保留，任务作废；
@@ -852,8 +1018,6 @@ async def _prepare_uninstall(request: Request, session: AsyncSession, device: De
     the caller can pass it as ``target_device`` (no second routing decision).
     """
 
-    if device.uninstalled_at_ms:
-        raise AppError.bad_request("该设备已经卸载过")
     family = await host_family_ids(session, device)
     if await uninstall_pending_many(session, sorted(family)):
         raise AppError(
@@ -863,6 +1027,10 @@ async def _prepare_uninstall(request: Request, session: AsyncSession, device: De
             retryable=True,
         )
     target = await resolve_command_target(request, session, device, "uninstall")
+    # 纯 Go 接管时 Python 主机行可能早已卸载：只要解析出的执行目标 Go 行仍存活，
+    # 卸载仍应对它开放（Go 只卸载它自己所在的安装目录与服务）。
+    if target.uninstalled_at_ms:
+        raise AppError.bad_request("该设备已经卸载过")
     _effective, target_snapshot = await device_state_for(session, target)
     if not target_snapshot.get("capabilities", {}).get("uninstall"):
         raise AppError.bad_request(target_snapshot.get("reason") or "设备当前不在线，无法下发卸载指令")

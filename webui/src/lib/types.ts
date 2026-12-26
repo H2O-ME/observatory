@@ -92,6 +92,8 @@ export interface Presence {
    * `transport` always stays the true carrier of this row.
    */
   control_transport?: TransportKind;
+  /** True when Python host is offline/uninstalled and the Go companion supplies this card's presence. */
+  python_offline?: boolean;
 }
 
 // -------------------------------------------------------------------- devices ---
@@ -114,6 +116,9 @@ export interface GoCompanion {
   features?: Record<string, boolean>;
   /** Features this host currently hands to Go (server, 0.3.33; `go_features` is not in any settings view). */
   owned?: string[];
+  sysinfo?: Record<string, unknown>;
+  python_state?: string;
+  python_agent_version?: string;
 }
 
 export interface Device {

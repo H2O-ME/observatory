@@ -71,8 +71,14 @@ async def companion_ids(session: AsyncSession, device: Any) -> list[int]:
     return ids
 
 
-async def host_of_go(session: AsyncSession, go_device: Any) -> Device | None:
-    """The live Python host row a Go companion belongs to, if any."""
+async def host_of_go(
+    session: AsyncSession, go_device: Any, *, include_uninstalled: bool = False
+) -> Device | None:
+    """The Python host row a Go companion belongs to, if any.
+
+    ``include_uninstalled=True`` also returns an uninstalled host row so a
+    machine running Go alone keeps inheriting host settings (go_features etc.).
+    """
 
     host_uid = go_host_uid(go_device)
     if not host_uid:
@@ -80,15 +86,18 @@ async def host_of_go(session: AsyncSession, go_device: Any) -> Device | None:
     go_uid = str(getattr(go_device, "uid", "") or "").strip().upper()
     if go_uid != host_uid + GO_UID_SUFFIX:
         return None
-    rows = list(
-        (await session.execute(select(Device).where(Device.agent_impl != "go"))).scalars().all()
-    )
+    statement = select(Device).where(Device.agent_impl != "go")
+    rows = list((await session.execute(statement)).scalars().all())
+    fallback = None
     for row in rows:
-        if row.uninstalled_at_ms:
+        if str(row.uid or "").strip().upper() != host_uid:
             continue
-        if str(row.uid or "").strip().upper() == host_uid:
-            return row
-    return None
+        if row.uninstalled_at_ms:
+            if fallback is None:
+                fallback = row
+            continue
+        return row
+    return fallback if include_uninstalled else None
 
 
 async def host_family_ids(session: AsyncSession, device: Any) -> set[int]:

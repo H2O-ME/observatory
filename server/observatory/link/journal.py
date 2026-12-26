@@ -505,6 +505,12 @@ class CommandJournal:
                     status=row.status,
                 )
                 return CommandRecord.from_model(row)
+            if status == "ok" and str(row.type) == "sysinfo" and isinstance(result, dict):
+                info = result.get("sysinfo")
+                if isinstance(info, dict) and info:
+                    dev = await session.get(Device, int(device_id))
+                    if dev is not None:
+                        dev.sysinfo = {**(dev.sysinfo or {}), **info}
             outcome = await session.execute(
                 update(Command)
                 .where(
