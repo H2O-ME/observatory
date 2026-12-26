@@ -385,6 +385,10 @@ class DssClient:
 
         out: list[dict[str, Any]] = []
         for cid in channel_order:
+            # Only video channels ($1$0$0). Non-video channels ($3/$4 alarm/IO
+            # units etc.) have no RTSP video and would show up as unnamed cards.
+            if cid.split("$")[1:3] != ["1", "0"]:
+                continue
             path = org_paths.get(cid) or "监控"
             short_org = path.split(" / ")[-1]
             out.append({"id": cid, "org": short_org, "org_path": path, "name": names.get(cid, "")})
