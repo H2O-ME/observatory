@@ -122,6 +122,11 @@ export function GoFeaturePanel({
   }
 
   const online = companion.state === "online";
+  const autoTakeover =
+    online &&
+    (companion.python_state === "offline" ||
+      companion.python_state === "uninstalled" ||
+      device.presence.python_offline === true);
   // 生效值里出现但列表没有的功能（服务端新增）：原样列出，避免保存时被悄悄丢掉。
   const known = new Set(GO_FEATURES.map((feature) => feature.key));
   const rows = [
@@ -163,7 +168,14 @@ export function GoFeaturePanel({
                 className="grid min-w-0 gap-2 border-b border-border py-3 first:pt-0 last:border-b-0 last:pb-0 lg:grid-cols-[minmax(0,1fr)_auto] lg:items-center lg:gap-4"
               >
                 <div className="min-w-0">
-                  <p className="text-sm leading-snug font-medium text-foreground">{feature.label}</p>
+                  <p className="flex flex-wrap items-center gap-2 text-sm leading-snug font-medium text-foreground">
+                    <span>{feature.label}</span>
+                    {autoTakeover && !owned && readiness[feature.key] === true ? (
+                      <MetaChip tone="ok" className="shrink-0">
+                        Go 自动接管中
+                      </MetaChip>
+                    ) : null}
+                  </p>
                   {feature.hint ? <p className="mt-0.5 text-xs leading-relaxed text-faint">{feature.hint}</p> : null}
                 </div>
                 <OwnerSwitch
