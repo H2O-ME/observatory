@@ -140,14 +140,13 @@ class DssClient:
             tmp.replace(self.store_path)
 
     # ---- token lifecycle ---------------------------------------------------
-    async def token(self, force: bool = False) -> str:
+    async def token(self, force: bool = False, refresh: bool = False) -> str:
         if not self.username or not self.password:
             raise AppError.internal("DSS 账号未配置（需设置 OBS_DSS_USERNAME / OBS_DSS_PASSWORD）")
         self._load_disk()
         async with self._lock:
             now = time.monotonic()
-            # Keep a 90s safety margin before the expiry timestamp.
-            if not force and self._tok and now < self._tok_until - 90:
+            if not force and self._tok and not refresh and now < self._tok_until - 90:
                 return self._tok
             if not force and self._tok:
                 renewed = await asyncio.to_thread(self._refresh_sync, self._tok)
@@ -185,17 +184,18 @@ class DssClient:
                 await t
 
     async def _keepalive_loop(self) -> None:
-        # Warm up session right after boot, then renew every 10 minutes.
-        for delay in (3.0, KEEPALIVE_INTERVAL_S):
-            await asyncio.sleep(delay)
-            if not self.base or not self.username or not self.password:
-                return
-            with contextlib.suppress(Exception):
-                self._load_disk()
-                # Token method already prefers renew over full login.
-                await self.token(force=False)
-            # After a successful warm-up/renewal, force next pass to hit updateToken
-            # when within 20 min of expiry (keep margin comfortable).
+        # Warm up session shortly after first use, then renew via updateToken
+        # every 10 minutes forever (falls back to full login only if rejected).
+        await asyncio.sleep(3.0)
+        while True:
+            if self.username and self.password:
+                try:
+                    self._load_disk()
+                    await self.token(refresh=True)
+                    log.debug("dss token keepalive renewed OK")
+                except Exception as exc:  # noqa: BLE001 - keepalive must survive transient network errors
+                    log.warning("dss token keepalive failed: %s", exc)
+            await asyncio.sleep(KEEPALIVE_INTERVAL_S)
 
     def _login_sync(self) -> tuple[str, float]:
         cj = http.cookiejar.CookieJar()
