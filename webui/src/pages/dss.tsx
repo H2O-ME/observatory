@@ -27,11 +27,54 @@ const PRESETS: Array<{ key: Quality; label: string }> = [
   { key: "hd", label: "高清" },
 ];
 
+const MP4_MIME_CANDIDATES = [
+  'video/mp4; codecs="avc1.42E01F"',
+  'video/mp4; codecs="avc1.42E01E"',
+  "video/mp4",
+];
+
 function supportsMse(): boolean {
   try {
-    return typeof MediaSource !== "undefined" && typeof MediaSource.isTypeSupported === "function";
+    return (
+      typeof MediaSource !== "undefined" &&
+      typeof MediaSource.isTypeSupported === "function" &&
+      MP4_MIME_CANDIDATES.some((m) => MediaSource.isTypeSupported(m))
+    );
   } catch {
     return false;
+  }
+}
+
+function pickMime(serverMime?: string): string | null {
+  try {
+    const candidates = [serverMime, ...MP4_MIME_CANDIDATES].filter((m): m is string => Boolean(m));
+    for (const m of candidates) {
+      if (MediaSource.isTypeSupported(m)) return m;
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+const CAM_CACHE_KEY = "obs_dss_cameras_v1";
+
+function readCachedCameras(): DssCamera[] {
+  try {
+    const raw = sessionStorage.getItem(CAM_CACHE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw) as DssCamera[];
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
+function writeCachedCameras(list: DssCamera[]): void {
+  try {
+    sessionStorage.setItem(CAM_CACHE_KEY, JSON.stringify(list));
+  } catch {
+    /* storage disabled on some watches */
   }
 }
 
@@ -44,8 +87,9 @@ function shortName(cam: DssCamera): string {
 export function DssPage() {
   const viewport = useViewport();
   const [status, setStatus] = useState<DssStatus | null>(null);
-  const [cameras, setCameras] = useState<DssCamera[]>([]);
-  const [loading, setLoading] = useState(true);
+  const [cameras, setCameras] = useState<DssCamera[]>(() => readCachedCameras());
+  const [loading, setLoading] = useState(() => readCachedCameras().length === 0);
+  const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [activeId, setActiveId] = useState<string | null>(null);
   const [quality, setQuality] = useState<Quality>("mid");
@@ -56,22 +100,39 @@ export function DssPage() {
   }, [viewport]);
 
   const load = useCallback(async () => {
-    setLoading(true);
+    const cached = readCachedCameras();
+    if (cached.length > 0) {
+      setCameras(cached);
+      setLoading(false);
+      setRefreshing(true);
+    } else {
+      setLoading(true);
+    }
     setError(null);
+    const ctrl = new AbortController();
+    const timer = window.setTimeout(() => ctrl.abort(), 12000);
     try {
-      const sr = await fetch("/api/v1/dss/status", { credentials: "include" });
-      if (sr.ok) setStatus((await sr.json()).data as DssStatus);
-      const cr = await fetch("/api/v1/dss/cameras", { credentials: "include" });
+      void fetch("/api/v1/dss/status", { credentials: "include", signal: ctrl.signal })
+        .then(async (sr) => {
+          if (sr.ok) setStatus((await sr.json()).data as DssStatus);
+        })
+        .catch(() => {});
+      const cr = await fetch("/api/v1/dss/cameras", { credentials: "include", signal: ctrl.signal });
       if (!cr.ok) {
         const body = await cr.json().catch(() => ({}));
         throw new Error(body?.message || `通道列表获取失败（${cr.status}）`);
       }
       const list = ((await cr.json()).data as { cameras: DssCamera[] }).cameras || [];
       setCameras(list);
+      writeCachedCameras(list);
     } catch (e) {
-      setError(e instanceof Error ? e.message : "加载失败");
+      if (cached.length === 0) {
+        setError(e instanceof Error ? (e.name === "AbortError" ? "读取超时，请点重试" : e.message) : "加载失败");
+      }
     } finally {
+      window.clearTimeout(timer);
       setLoading(false);
+      setRefreshing(false);
     }
   }, []);
 
@@ -101,8 +162,8 @@ export function DssPage() {
         title="视频监控"
         description="点击设备卡片按需查看监控，支持全屏、缩放和声音输出。"
         actions={
-          <Button variant="outline" size="sm" onClick={() => void load()} disabled={loading}>
-            <RefreshCw className={cn("size-4", loading && "animate-spin")} />
+          <Button variant="outline" size="sm" onClick={() => void load()} disabled={loading || refreshing}>
+            <RefreshCw className={cn("size-4", (loading || refreshing) && "animate-spin")} />
             刷新列表
           </Button>
         }
@@ -293,21 +354,121 @@ function StreamViewer({
     let closed = false;
     let ws: WebSocket | null = null;
     let ms: MediaSource | null = null;
+    let objectUrl = "";
     let sb: SourceBuffer | null = null;
+    let mimeChosen: string | null = null;
     const pending: Uint8Array[] = [];
     let retryTimer: number | undefined;
     let pingTimer: number | undefined;
+    let stallTimer: number | undefined;
+    let lastAppend = performance.now();
+    let gotFrame = false;
 
     const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
     const wsUrl = `${proto}//${window.location.host}/api/v1/dss/ws/${encodeURIComponent(cam.id)}?q=${quality}`;
 
+    const teardownSocket = () => {
+      if (pingTimer) window.clearInterval(pingTimer);
+      pingTimer = undefined;
+      if (ws) {
+        ws.onopen = null;
+        ws.onmessage = null;
+        ws.onerror = null;
+        ws.onclose = null;
+        try {
+          ws.close();
+        } catch {
+          /* ignore */
+        }
+        ws = null;
+      }
+    };
+
+    const scheduleReconnect = (msg: string) => {
+      if (closed || retryTimer) return;
+      teardownSocket();
+      setError(msg);
+      retryTimer = window.setTimeout(() => {
+        retryTimer = undefined;
+        connect();
+      }, 1500);
+    };
+
+    const tryCreateSourceBuffer = (serverMime?: string) => {
+      if (!ms || ms.readyState !== "open" || sb) return;
+      const chosen = pickMime(mimeChosen || serverMime);
+      if (!chosen) {
+        closed = true;
+        onModeChange("mjpeg");
+        return;
+      }
+      mimeChosen = chosen;
+      try {
+        sb = ms.addSourceBuffer(chosen);
+      } catch {
+        closed = true;
+        onModeChange("mjpeg");
+        return;
+      }
+      sb.addEventListener("updateend", flush);
+      flush();
+    };
+
+    const flush = () => {
+      if (!sb || !ms || ms.readyState !== "open" || sb.updating) return;
+      if (pending.length > 0) {
+        const next = pending.shift();
+        if (next) {
+          try {
+            sb.appendBuffer(next as BufferSource);
+            lastAppend = performance.now();
+            if (!gotFrame) {
+              gotFrame = true;
+              setError(null);
+            }
+          } catch {
+            pending.length = 0;
+            try {
+              if (sb.buffered.length > 0) {
+                sb.remove(0, sb.buffered.end(0) - 2);
+              }
+            } catch {
+              return;
+            }
+          }
+        }
+      }
+      try {
+        if (video.buffered.length > 0) {
+          const end = video.buffered.end(video.buffered.length - 1);
+          if (end - video.currentTime > 1.5) {
+            video.currentTime = Math.max(0, end - 0.3);
+          }
+        }
+        if (video.paused && sb.buffered.length >= 0) {
+          void video.play().catch(() => {});
+        }
+      } catch {
+        /* ignore */
+      }
+    };
+
     const connect = () => {
       if (closed) return;
-      setError(null);
+      setError("正在建立视频连接…");
+      pending.length = 0;
+      sb = null;
+      gotFrame = false;
+      lastAppend = performance.now();
+
       ms = new MediaSource();
-      video.srcObject = null;
-      video.src = URL.createObjectURL(ms);
+      objectUrl = URL.createObjectURL(ms);
+      ms.addEventListener("sourceopen", () => {
+        if (closed) return;
+        tryCreateSourceBuffer();
+      });
       video.muted = muted;
+      video.src = objectUrl;
 
       ws = new WebSocket(wsUrl);
       ws.binaryType = "arraybuffer";
@@ -326,95 +487,70 @@ function StreamViewer({
 
       ws.onmessage = (ev) => {
         if (closed) return;
+        lastAppend = performance.now();
         if (typeof ev.data === "string") {
           try {
-            const msg = JSON.parse(ev.data);
-            if (msg.type === "init" && ms && ms.readyState === "open" && !sb) {
-              const mime = msg.mime || 'video/mp4; codecs="avc1.42E01E"';
-              if (!MediaSource.isTypeSupported(mime)) {
+            const msg = JSON.parse(ev.data) as { type?: string; mime?: string };
+            if (msg.type === "init") {
+              mimeChosen = pickMime(msg.mime);
+              if (!mimeChosen) {
+                closed = true;
+                teardownSocket();
                 onModeChange("mjpeg");
                 return;
               }
-              sb = ms.addSourceBuffer(mime);
-              sb.addEventListener("updateend", flush);
+              tryCreateSourceBuffer(msg.mime);
             }
           } catch {
-            /* ignore */
+            /* ignore malformed control message */
           }
           return;
         }
-        const chunk = new Uint8Array(ev.data as ArrayBuffer);
-        if (!sb) {
-          pending.push(chunk);
-          if (pending.length > 200) pending.shift();
-        } else {
-          pending.push(chunk);
-          flush();
-        }
+        pending.push(new Uint8Array(ev.data as ArrayBuffer));
+        if (pending.length > 120) pending.splice(0, pending.length - 40);
+        flush();
       };
 
       ws.onerror = () => {
-        setError("视频连接异常，正在自动重连…");
+        scheduleReconnect("视频连接异常，正在自动重连…");
       };
 
       ws.onclose = () => {
-        if (pingTimer) window.clearInterval(pingTimer);
-        if (!closed) {
-          setError("连接断开，正在自动重连…");
-          retryTimer = window.setTimeout(connect, 1500);
-        }
+        if (!closed) scheduleReconnect("连接断开，正在自动重连…");
       };
-    };
-
-    const flush = () => {
-      if (!sb || !ms || ms.readyState !== "open" || sb.updating) return;
-      while (pending.length > 0) {
-        const next = pending.shift();
-        if (!next) break;
-        try {
-          sb.appendBuffer(next as BufferSource);
-          break;
-        } catch {
-          // QuotaExceeded: drop old buffer and keep only latest window.
-          try {
-            if (sb.buffered.length > 0) {
-              sb.remove(0, sb.buffered.end(0) - 2);
-            }
-          } catch {
-            return;
-          }
-          break;
-        }
-      }
-      // Anti-lag: if playback falls > 1.5s behind live edge, catch up immediately.
-      try {
-        if (video && video.buffered.length > 0) {
-          const end = video.buffered.end(video.buffered.length - 1);
-          if (end - video.currentTime > 1.5) {
-            video.currentTime = Math.max(0, end - 0.3);
-          }
-        }
-        if (video && video.paused) {
-          void video.play().catch(() => {});
-        }
-      } catch {
-        /* ignore */
-      }
     };
 
     connect();
 
+    // If MSE cannot decode within 12s (or stalls >12s mid-stream), fall back to MJPEG.
+    stallTimer = window.setInterval(() => {
+      if (closed) return;
+      const idleMs = performance.now() - lastAppend;
+      if ((!gotFrame && idleMs > 12000) || (gotFrame && idleMs > 15000)) {
+        if (!gotFrame) {
+          closed = true;
+          teardownSocket();
+          setError("低延迟流无响应，已切换到兼容模式");
+          onModeChange("mjpeg");
+        } else {
+          scheduleReconnect("画面卡住，正在重连…");
+        }
+      }
+    }, 2000);
+
     return () => {
       closed = true;
       if (retryTimer) window.clearTimeout(retryTimer);
-      if (pingTimer) window.clearInterval(pingTimer);
-      if (ws) {
+      if (stallTimer) window.clearInterval(stallTimer);
+      teardownSocket();
+      if (sb && ms) {
         try {
-          ws.close();
+          if (ms.readyState === "open") ms.removeSourceBuffer(sb);
         } catch {
           /* ignore */
         }
       }
+      sb = null;
       if (video) {
         video.pause();
         try {
@@ -424,6 +560,7 @@ function StreamViewer({
           /* ignore */
         }
       }
+      if (objectUrl) URL.revokeObjectURL(objectUrl);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [cam.id, quality, mode, nonce, onModeChange]);
@@ -436,6 +573,20 @@ function StreamViewer({
   // Mode 2: MJPEG stream (<img>) for watch / fallback.
   const mjpegSrc =
     mode === "mjpeg" ? `/api/v1/dss/stream/${encodeURIComponent(cam.id)}?q=${quality}&r=${nonce}` : undefined;
+
+  // MJPEG has no <video> events: clear error once frames arrive, warn if none in 12s.
+  const mjpegLiveRef = useRef(false);
+  useEffect(() => {
+    mjpegLiveRef.current = false;
+    if (mode !== "mjpeg") return;
+    setError("正在连接兼容模式视频流…");
+    const t = window.setTimeout(() => {
+      if (!mjpegLiveRef.current) {
+        setError("视频流 12 秒未出画面，可点右上角重连或切低延迟模式");
+      }
+    }, 12000);
+    return () => window.clearTimeout(t);
+  }, [mode, mjpegSrc]);
 
   const isOverlay = fs || fallbackFs;
 
@@ -531,17 +682,21 @@ function StreamViewer({
             src={mjpegSrc}
             alt={`监控 ${shortName(cam)}`}
             draggable={false}
+            onLoad={() => {
+              mjpegLiveRef.current = true;
+              setError(null);
+            }}
             onError={() => setError("画面连接中断，点右上角重连")}
             className="block max-h-full max-w-full object-contain"
             style={{ transform: `translate(${tx}px, ${ty}px) scale(${scale})`, transformOrigin: "center center" }}
           />
         )}
-        {error && !isOverlay ? (
-          <div className="pointer-events-none absolute left-3 top-3 rounded bg-black/80 px-3 py-1.5 text-xs text-white">{error}</div>
+        {error ? (
+          <div className="pointer-events-none absolute left-3 top-3 z-10 rounded bg-black/80 px-3 py-1.5 text-xs text-white">{error}</div>
         ) : null}
       </div>
 
-      {mode === "hd-low" && muted ? (
+      {mode === "hd-low" && muted && !isOverlay ? (
         <div className="mt-2">
           <Button size="sm" variant="default" onClick={() => setMuted(false)}>
             <Volume2 className="size-4" />

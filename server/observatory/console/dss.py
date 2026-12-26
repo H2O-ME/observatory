@@ -58,8 +58,13 @@ CHANNEL_TYPES = "1,2,3,4,5,6,7,8,10,11,12,14,15,33"
 # with error 1010; send a standard browser UA through CF tunnels.
 HTTP_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
 MJPEG_MAX_SECONDS = 600.0
-IDLE_STOP_GRACE_S = 5.0
+IDLE_STOP_GRACE_S = 3.0
 KEEPALIVE_INTERVAL_S = 600.0
+CAMERA_CACHE_TTL_S = 300.0
+# Our ffmpeg command explicitly encodes Baseline profile; advertise the widely
+# accepted Constrained Baseline codec string (x264's raw avcC compat byte 0xC0
+# produces "avc1.42C0xx" which some browsers' isTypeSupported() reject).
+MP4_MIME = 'video/mp4; codecs="avc1.42E01F"'
 
 
 def _md5_hex(text: str) -> str:
@@ -108,6 +113,8 @@ class DssClient:
         self._loaded = False
         self._lock = asyncio.Lock()
         self._keepalive_task: asyncio.Task[None] | None = None
+        self._cam_cache: list[dict[str, Any]] = []
+        self._cam_cache_until = 0.0
 
     # ---- disk persistence --------------------------------------------------
     def _load_disk(self) -> None:
@@ -268,10 +275,13 @@ class DssClient:
             raise AppError.internal(f"DSS 接口返回 {exc.code}: {raw}") from exc
 
     async def list_channels(self) -> list[dict[str, Any]]:
+        now = time.monotonic()
+        if self._cam_cache and now < self._cam_cache_until:
+            return self._cam_cache
         for attempt in range(2):
             tok = await self.token(force=attempt > 0)
             try:
-                d = await asyncio.to_thread(self._fetch_tree, tok)
+                d = await asyncio.wait_for(asyncio.to_thread(self._fetch_tree, tok), timeout=12.0)
             except _DssAuthRejected:
                 await self.token(force=True)
                 continue
@@ -294,6 +304,9 @@ class DssClient:
 
             data = d.get("data") or {}
             walk(data.get("departments") or [])
+            if out:
+                self._cam_cache = out
+                self._cam_cache_until = time.monotonic() + CAMERA_CACHE_TTL_S
             return out
         raise AppError.internal("DSS 会话已失效，请稍后重试")
 
@@ -453,7 +466,7 @@ class StreamHub:
         self.task: asyncio.Task[None] | None = None
         self.subs: set[asyncio.Queue[bytes]] = set()
         self.header = b""  # fMP4 init segment (ftyp+moov) for late joiners
-        self.mime = 'video/mp4; codecs="avc1.42E01E"'
+        self.mime = MP4_MIME
         self.ref_count = 0
         self.lock = asyncio.Lock()
 
@@ -484,6 +497,11 @@ class StreamHub:
         if self.ref_count == 0:
             t = self.task
             self.task = None
+            p = self.proc
+            self.proc = None
+            if p is not None and p.returncode is None:
+                with contextlib.suppress(ProcessLookupError):
+                    p.kill()
             if t is not None and not t.done():
                 t.cancel()
 
@@ -497,9 +515,6 @@ class StreamHub:
 
     def _emit_init_box(self, box: bytes, typ: bytes) -> None:
         self.header += box
-        if typ == b"moov":
-            with contextlib.suppress(Exception):
-                self.mime = 'video/mp4; codecs="' + _extract_h264_codec(box) + '"'
         self._broadcast(box)
 
     async def _run(self) -> None:
@@ -572,7 +587,6 @@ class StreamHub:
                     "-i",
                     url,
                     "-an",
-                    url,
                     "-vf",
                     f"fps={fps},scale={w}:-2",
                     "-f",
@@ -600,6 +614,8 @@ class StreamHub:
             if p is not None and p.returncode is None:
                 with contextlib.suppress(ProcessLookupError):
                     p.kill()
+                with contextlib.suppress(Exception):
+                    await asyncio.wait_for(p.wait(), timeout=3.0)
             self._broadcast(b"")
 
     async def _pump(self, stdout: asyncio.StreamReader) -> None:
@@ -678,6 +694,7 @@ async def acquire_hub(cid: str, mode: str, quality: str, settings: Any) -> tuple
     for k in list(_hubs):
         h = _hubs[k]
         if h.ref_count == 0 and (h.task is None or h.task.done()):
+            h._stop_if_idle_sync()
             _hubs.pop(k, None)
     hub = _hubs.get(key)
     if hub is None:
@@ -789,34 +806,56 @@ async def dss_ws(websocket: WebSocket, cid: str, q: str = "mid") -> None:
     hub, queue = await acquire_hub(cid, "mp4", q, settings)
 
     async def sender() -> None:
-        # The first chunk from the queue is the fMP4 init segment (ftyp+moov).
-        first = await asyncio.wait_for(queue.get(), timeout=30)
-        if not first:
-            await websocket.close(code=1011)
+        # Wait for the fMP4 init segment (ftyp+moov) before declaring codec.
+        deadline = time.monotonic() + 30.0
+        init_chunk = b""
+        while time.monotonic() < deadline:
+            data = await asyncio.wait_for(queue.get(), timeout=max(1.0, deadline - time.monotonic()))
+            if not data:
+                with contextlib.suppress(Exception):
+                    await websocket.close(code=1011)
+                return
+            if b"moov" in data[:256]:
+                init_chunk = data
+                break
+            with contextlib.suppress(Exception):
+                await websocket.send_bytes(data)
+        if not init_chunk:
+            with contextlib.suppress(Exception):
+                await websocket.close(code=1011)
             return
-        # If hub already knows exact codec string from its moov box, use it; else
-        # parse it from the init segment bytes we just received.
-        mime = hub.mime
-        if 'avc1.42E01E' in mime:
-            mime = 'video/mp4; codecs="' + _extract_h264_codec(first) + '"'
-        await websocket.send_json({"type": "init", "mime": mime})
-        await websocket.send_bytes(first)
+        await websocket.send_json({"type": "init", "mime": MP4_MIME})
+        await websocket.send_bytes(init_chunk)
         while True:
             data = await asyncio.wait_for(queue.get(), timeout=30)
             if not data:
-                await websocket.close(code=1011)
+                with contextlib.suppress(Exception):
+                    await websocket.close(code=1011)
                 return
             await websocket.send_bytes(data)
 
     task = asyncio.create_task(sender())
+    recv_task: asyncio.Task[Any] | None = None
     try:
-        while True:
-            # Client sends a ping every 15s to keep the socket alive; audio is
-            # carried inside the H.264/AAC stream (toggled locally by <video>.muted).
-            await asyncio.wait_for(websocket.receive_text(), timeout=90)
+        while not task.done():
+            # Wait on either the sender or the client socket so a dead stream or
+            # client disconnect releases the subscription immediately.
+            if recv_task is None:
+                recv_task = asyncio.create_task(websocket.receive_text())
+            done, _ = await asyncio.wait({task, recv_task}, return_when=asyncio.FIRST_COMPLETED)
+            if task in done:
+                break
+            if recv_task in done:
+                with contextlib.suppress(asyncio.TimeoutError):
+                    msg = recv_task.exception()
+                    if msg is not None:
+                        break
+                recv_task = None
     except (WebSocketDisconnect, asyncio.TimeoutError, asyncio.CancelledError, RuntimeError):
-        log.debug('dss stream handler exited normally')
+        log.debug("dss stream handler exited normally")
     finally:
+        if recv_task is not None and not recv_task.done():
+            recv_task.cancel()
         task.cancel()
         with contextlib.suppress(asyncio.CancelledError):
             await task
