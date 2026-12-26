@@ -2,9 +2,12 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { Cctv, Maximize, Minimize, Minus, Play, Plus, RefreshCw, RotateCcw, Volume2, VolumeX, X } from "lucide-react";
 
 import { EmptyBlock, ErrorBlock, LoadingBlock } from "@/components/async-state";
+import { DssCampus2D } from "@/components/dss-campus-2d";
+import { DssCampus3D } from "@/components/dss-campus-3d";
 import { PageHeader } from "@/components/page-header";
 import { Button } from "@/components/ui/button";
 import { useViewport } from "@/hooks/use-viewport";
+import { FLOOR_LABELS, SEGMENTS, buildFloorGroups, shortCamName } from "@/lib/dss-campus";
 import { cn } from "@/lib/utils";
 
 interface DssCamera {
@@ -84,8 +87,7 @@ function writeCachedCameras(list: DssCamera[]): void {
 }
 
 function shortName(cam: DssCamera): string {
-  if (cam.name && cam.name.trim()) return cam.name.trim();
-  return (cam.id.split("$")[0] || cam.id).trim();
+  return shortCamName(cam);
 }
 
 function branchOf(cam: DssCamera): string {
@@ -117,6 +119,18 @@ function groupSortKey(group: string): string {
   return out;
 }
 
+type CampusViewMode = "campus3d" | "campus2d" | "groups";
+
+function defaultCampusView(watch: boolean): CampusViewMode {
+  try {
+    const saved = sessionStorage.getItem("obs_dss_view_mode_v1");
+    if (saved === "campus3d" || saved === "campus2d" || saved === "groups") return saved;
+  } catch {
+    /* storage disabled */
+  }
+  return watch ? "campus2d" : "campus3d";
+}
+
 export function DssPage() {
   const viewport = useViewport();
   const [status, setStatus] = useState<DssStatus | null>(null);
@@ -127,6 +141,33 @@ export function DssPage() {
   const [activeId, setActiveId] = useState<string | null>(null);
   const [quality, setQuality] = useState<Quality>("mid");
   const [mode, setMode] = useState<Mode>(() => (supportsMse() ? "hd-low" : "mjpeg"));
+  const [viewMode, setViewMode] = useState<CampusViewMode>(() => defaultCampusView(viewport === "watch"));
+  const [selectedSeg, setSelectedSeg] = useState<number | null>(null);
+  const [selectedFloor, setSelectedFloor] = useState<number | null>(null);
+
+  const switchViewMode = (next: CampusViewMode) => {
+    setViewMode(next);
+    try {
+      sessionStorage.setItem("obs_dss_view_mode_v1", next);
+    } catch {
+      /* ignore */
+    }
+  };
+
+  const handleSelectFloor = useCallback((segIndex: number, floor: number) => {
+    if (segIndex < 0 || floor < 0) {
+      if (segIndex >= 0) {
+        setSelectedSeg(segIndex);
+        setSelectedFloor(null);
+      } else {
+        setSelectedSeg(null);
+        setSelectedFloor(null);
+      }
+      return;
+    }
+    setSelectedSeg(segIndex);
+    setSelectedFloor(floor);
+  }, []);
 
   useEffect(() => {
     if (viewport === "watch") setMode("mjpeg");
@@ -188,16 +229,40 @@ export function DssPage() {
     list.sort((x, y) => naturalCompare(shortName(x), shortName(y)));
   }
 
+  const { groups: floorGroups, unmapped } = buildFloorGroups(cameras);
+  const activeFloorGroup =
+    selectedSeg !== null && selectedFloor !== null
+      ? floorGroups.get(`${SEGMENTS[selectedSeg].prefix}${FLOOR_LABELS[selectedFloor - 1]}`)
+      : undefined;
+
   if (activeCam) {
+    const locFloorCams = activeFloorGroup?.cameras || [];
     return (
-      <StreamViewer
-        cam={activeCam}
-        quality={quality}
-        onQualityChange={setQuality}
-        mode={mode}
-        onModeChange={setMode}
-        onClose={() => setActiveId(null)}
-      />
+      <div className="space-y-3">
+        {locFloorCams.length > 1 ? (
+          <div className="flex flex-wrap items-center gap-1.5">
+            <span className="mr-1 text-xs text-muted-foreground">同层切换：</span>
+            {locFloorCams.map((c) => (
+              <Button
+                key={c.id}
+                size="sm"
+                variant={c.id === activeCam.id ? "default" : "outline"}
+                onClick={() => setActiveId(c.id)}
+              >
+                {shortName(c)}
+              </Button>
+            ))}
+          </div>
+        ) : null}
+        <StreamViewer
+          cam={activeCam}
+          quality={quality}
+          onQualityChange={setQuality}
+          mode={mode}
+          onModeChange={setMode}
+          onClose={() => setActiveId(null)}
+        />
+      </div>
     );
   }
 
@@ -206,12 +271,35 @@ export function DssPage() {
       <PageHeader
         eyebrow="LIVE VIDEO"
         title="视频监控"
-        description="点击设备卡片按需查看监控，支持全屏、缩放和声音输出。"
+        description="按教学楼（一段 / 二段 / 三段）真实结构选楼层、点教室查看监控；支持手表端、全屏、缩放和声音。"
         actions={
-          <Button variant="outline" size="sm" onClick={() => void load()} disabled={loading || refreshing}>
-            <RefreshCw className={cn("size-4", (loading || refreshing) && "animate-spin")} />
-            刷新列表
-          </Button>
+          <div className="flex flex-wrap items-center gap-2">
+            <div className="flex rounded-lg border border-border bg-card p-1">
+              {(
+                [
+                  ["campus3d", "3D 导览"],
+                  ["campus2d", "楼层平面"],
+                  ["groups", "分组卡片"],
+                ] as Array<[CampusViewMode, string]>
+              ).map(([key, label]) => (
+                <button
+                  key={key}
+                  type="button"
+                  onClick={() => switchViewMode(key)}
+                  className={cn(
+                    "rounded-md px-2.5 py-1 text-xs font-medium transition-colors",
+                    viewMode === key ? "bg-primary text-primary-foreground" : "text-muted-foreground hover:bg-muted",
+                  )}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+            <Button variant="outline" size="sm" onClick={() => void load()} disabled={loading || refreshing}>
+              <RefreshCw className={cn("size-4", (loading || refreshing) && "animate-spin")} />
+              刷新列表
+            </Button>
+          </div>
         }
         meta={
           status
@@ -224,12 +312,85 @@ export function DssPage() {
         }
       />
 
-      <div className="mt-4">
+      <div className="mt-4 space-y-5">
         {loading ? <LoadingBlock label="正在读取监控通道…" /> : null}
         {error ? <ErrorBlock message={error} onRetry={() => void load()} /> : null}
         {!loading && !error && cameras.length === 0 ? <EmptyBlock title="当前账号没有可见监控通道" /> : null}
 
-        {!loading && !error && cameras.length > 0 ? (
+        {!loading && !error && cameras.length > 0 && viewMode !== "groups" ? (
+          <div className="space-y-4">
+            {viewMode === "campus3d" ? (
+              <DssCampus3D
+                floorGroups={floorGroups}
+                selectedSeg={selectedSeg}
+                selectedFloor={selectedFloor}
+                onSelectFloor={handleSelectFloor}
+                onOpenCamera={setActiveId}
+              />
+            ) : (
+              <DssCampus2D
+                floorGroups={floorGroups}
+                selectedSeg={selectedSeg}
+                selectedFloor={selectedFloor}
+                onSelectFloor={handleSelectFloor}
+                onOpenCamera={setActiveId}
+              />
+            )}
+
+            {/* Selected floor detail strip (3D view only; 2D plan shows room cards inline) */}
+            {activeFloorGroup && viewMode === "campus3d" ? (
+              <section className="space-y-2.5 rounded-lg border border-border bg-card p-3 sm:p-4">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <h2 className="text-sm font-semibold">
+                    {activeFloorGroup.label} · {activeFloorGroup.cameras.length} 路监控
+                  </h2>
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    onClick={() => {
+                      setSelectedSeg(null);
+                      setSelectedFloor(null);
+                    }}
+                  >
+                    取消选中
+                  </Button>
+                </div>
+                <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-3 lg:grid-cols-5">
+                  {activeFloorGroup.cameras.map((cam) => (
+                    <button
+                      key={cam.id}
+                      type="button"
+                      onClick={() => setActiveId(cam.id)}
+                      className="group flex flex-col items-start rounded-lg border border-border bg-background p-3 text-left transition-colors hover:border-foreground/40 active:bg-muted"
+                    >
+                      <div className="flex w-full items-center justify-between text-muted-foreground">
+                        <Cctv className="size-4" />
+                        <Play className="size-3.5" />
+                      </div>
+                      <span className="mt-2 text-sm font-semibold text-foreground">{shortName(cam)}</span>
+                      <span className="font-mono text-[10px] text-muted-foreground">{cam.id.split("$")[0]}</span>
+                    </button>
+                  ))}
+                </div>
+              </section>
+            ) : null}
+
+            {unmapped.length > 0 ? (
+              <section className="space-y-2 rounded-lg border border-border bg-card p-3 sm:p-4">
+                <h2 className="text-sm font-semibold">其他未定位通道（{unmapped.length}）</h2>
+                <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
+                  {unmapped.map((cam) => (
+                    <Button key={cam.id} size="sm" variant="outline" onClick={() => setActiveId(cam.id)}>
+                      {shortName(cam)}
+                    </Button>
+                  ))}
+                </div>
+              </section>
+            ) : null}
+          </div>
+        ) : null}
+
+        {!loading && !error && cameras.length > 0 && viewMode === "groups" ? (
           <div className="space-y-5">
             {groupEntries.map(([branch, list]) => (
               <section key={branch} className="min-w-0 space-y-2.5">
