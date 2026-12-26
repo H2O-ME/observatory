@@ -37,6 +37,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 from fastapi import APIRouter, Depends, Query, Request, WebSocket, WebSocketDisconnect
@@ -103,11 +104,16 @@ def _validated_api_base(raw: str) -> str:
 class DssClient:
     """Persistent DSS session with disk cache and background updateToken renewal."""
 
-    def __init__(self, settings: Any) -> None:
+    def __init__(self, settings: Any, *, label: str = "", index: int = 0) -> None:
         self.base = _validated_api_base(settings.dss_api_base)
         self.username = str(settings.dss_username or "")
         self.password = str(settings.dss_password or "")
-        self.store_path = Path(settings.data_dir) / "dss_session.json"
+        self.label = str(label or "").strip()
+        # Stagger keepalive warmups across accounts so 15 accounts don't hit
+        # DSS at the exact same millisecond.
+        self.keepalive_offset_s = float(index) * 7.0
+        safe_user = re.sub(r"[^A-Za-z0-9_.-]", "_", self.username) or "default"
+        self.store_path = Path(settings.data_dir) / f"dss_session_{safe_user}.json"
         self._tok: str | None = None
         self._tok_until = 0.0  # monotonic deadline for guaranteed validity
         self._loaded = False
@@ -200,9 +206,9 @@ class DssClient:
                 await t
 
     async def _keepalive_loop(self) -> None:
-        # Warm up session shortly after first use, then renew via updateToken
-        # every 10 minutes forever (falls back to full login only if rejected).
-        await asyncio.sleep(3.0)
+        # Warm up session shortly after first use (staggered per account), then
+        # renew via updateToken every 10 minutes forever (full login on reject).
+        await asyncio.sleep(3.0 + self.keepalive_offset_s)
         while True:
             if self.username and self.password:
                 try:
@@ -422,6 +428,175 @@ class DssClient:
         raise AppError.internal("DSS 会话已失效，无法取流")
 
 
+def _parse_accounts_config(settings: Any) -> list[dict[str, str]]:
+    """Parse OBS_DSS_ACCOUNTS_JSON -> [{username, password, label}].
+
+    Falls back to the single OBS_DSS_USERNAME / OBS_DSS_PASSWORD pair when
+    multi-account JSON is empty or invalid (logged).
+    """
+
+    raw = str(getattr(settings, "dss_accounts_json", "") or "").strip()
+    if raw:
+        try:
+            parsed = json.loads(raw)
+            if isinstance(parsed, dict):
+                parsed = parsed.get("accounts")
+            if isinstance(parsed, list):
+                out: list[dict[str, str]] = []
+                seen: set[str] = set()
+                for item in parsed:
+                    if not isinstance(item, dict):
+                        continue
+                    u = str(item.get("username") or "").strip()
+                    p = str(item.get("password") or "")
+                    label = str(item.get("label") or "").strip()
+                    if u and p and u not in seen:
+                        seen.add(u)
+                        out.append({"username": u, "password": p, "label": label})
+                if out:
+                    return out
+            log.warning("OBS_DSS_ACCOUNTS_JSON parsed to no valid accounts; falling back to single account")
+        except Exception as exc:  # noqa: BLE001 - config fallback
+            log.warning("OBS_DSS_ACCOUNTS_JSON invalid (%s); falling back to single account", exc)
+    u = str(getattr(settings, "dss_username", "") or "").strip()
+    p = str(getattr(settings, "dss_password", "") or "")
+    return [{"username": u, "password": p, "label": ""}] if u and p else []
+
+
+class DssPool:
+    """Multi-account aggregator: one DssClient per DSS account, channel ownership map.
+
+    Each channel is fetched via the account that owns it (DSS restricts every
+    floor account to its own rooms); concurrent sessions across accounts never
+    kick each other because DSS tokens are scoped per user account.
+    """
+
+    def __init__(self, settings: Any) -> None:
+        self.settings = settings
+        self._clients: dict[str, DssClient] = {}
+        self._owners: dict[str, str] = {}  # channel_id -> owning username
+        for idx, acct in enumerate(_parse_accounts_config(settings)):
+            sub = SimpleNamespace(
+                dss_api_base=settings.dss_api_base,
+                dss_username=acct["username"],
+                dss_password=acct["password"],
+                data_dir=settings.data_dir,
+            )
+            client = DssClient(sub, label=acct["label"], index=idx)
+            client.rtsp_port = int(getattr(settings, "dss_local_bridge_port", 19100))
+            self._clients[acct["username"]] = client
+        self._merged_cache: list[dict[str, Any]] = []
+        self._merged_cache_until = 0.0
+
+    @property
+    def clients(self) -> list[DssClient]:
+        return list(self._clients.values())
+
+    @property
+    def primary_client(self) -> DssClient | None:
+        return next(iter(self._clients.values()), None)
+
+    def start_keepalive(self) -> None:
+        for c in self.clients:
+            c.start_keepalive()
+
+    async def stop_keepalive(self) -> None:
+        for c in self.clients:
+            await c.stop_keepalive()
+
+    def status(self) -> dict[str, Any]:
+        for c in self.clients:
+            c._load_disk()
+        total = len(self.clients)
+        cached = sum(1 for c in self.clients if bool(c._tok))
+        s = self.settings
+        return {
+            "configured": bool(
+                str(getattr(s, "dss_api_base", "") or "")
+                and str(getattr(s, "dss_rtsp_tunnel_host", "") or "")
+                and total > 0
+            ),
+            "session_cached": cached > 0,
+            "accounts_total": total,
+            "accounts_ready": cached,
+            "channels_cached": len(self._merged_cache),
+        }
+
+    async def list_channels(self) -> list[dict[str, Any]]:
+        now = time.monotonic()
+        if self._merged_cache and now < self._merged_cache_until:
+            return self._merged_cache
+        clients = self.clients
+        if not clients:
+            raise AppError.internal("DSS 账号未配置（需设置 OBS_DSS_ACCOUNTS_JSON 或 OBS_DSS_USERNAME）")
+        self.start_keepalive()
+        results = await asyncio.gather(
+            *(asyncio.wait_for(c.list_channels(), timeout=22.0) for c in clients),
+            return_exceptions=True,
+        )
+        merged: list[dict[str, Any]] = []
+        owners: dict[str, str] = {}
+        for client, res in zip(clients, results, strict=False):
+            if isinstance(res, Exception):
+                log.warning("dss account %s channel fetch failed: %s", client.username, res)
+                continue
+            for ch in res or []:
+                cid = str(ch.get("id") or "")
+                if not cid or cid in owners:
+                    continue
+                owners[cid] = client.username
+                group = client.label or str(ch.get("org") or "监控")
+                org_path = str(ch.get("org_path") or ch.get("org") or "监控")
+                if client.label:
+                    org_path = f"{client.label} · {org_path}"
+                merged.append(
+                    {
+                        "id": cid,
+                        "name": str(ch.get("name") or ""),
+                        "org": str(ch.get("org") or group),
+                        "group": group,
+                        "org_path": org_path,
+                    }
+                )
+        if not merged and self._merged_cache:
+            return self._merged_cache
+        if not merged and results and all(isinstance(r, Exception) for r in results):
+            raise AppError.internal("所有 DSS 账号均读取通道失败，请稍后重试")
+        self._owners = owners
+        self._merged_cache = merged
+        self._merged_cache_until = time.monotonic() + CAMERA_CACHE_TTL_S
+        return merged
+
+    async def start_video(self, cid: str) -> str:
+        if not CHANNEL_ID_RE.match(cid):
+            raise AppError.bad_request("通道 ID 不合法")
+        owner = self._owners.get(cid)
+        if not owner or owner not in self._clients:
+            # Ownership map cold (fresh boot / cache expired): populate it first.
+            await self.list_channels()
+            owner = self._owners.get(cid)
+        candidates: list[DssClient] = []
+        if owner and owner in self._clients:
+            candidates.append(self._clients[owner])
+        # Other accounts that also happen to see this channel (never cross-use
+        # an unrelated account unless it actually owns the channel).
+        for c in self.clients:
+            if c not in candidates and any(x.get("id") == cid for x in (c._cam_cache or [])):
+                candidates.append(c)
+        if not candidates and len(self._clients) == 1:
+            candidates = self.clients
+        last_exc: Exception | None = None
+        for client in candidates:
+            try:
+                return await client.start_video(cid)
+            except Exception as exc:  # noqa: BLE001 - try remaining owning account
+                last_exc = exc
+                log.warning("dss start_video via %s failed for %s: %s", client.username, cid, exc)
+        if isinstance(last_exc, AppError):
+            raise last_exc
+        raise AppError.internal(f"取流失败：{last_exc or '没有可用账号'}")
+
+
 class _DssAuthRejected(Exception):
     pass
 
@@ -439,17 +614,16 @@ def _extract_h264_codec(mp4_init: bytes) -> str:
     return "avc1.42E01E"
 
 
-_clients: dict[int, DssClient] = {}
+_pools: dict[int, DssPool] = {}
 
 
-def get_client(settings: Any) -> DssClient:
+def get_pool(settings: Any) -> DssPool:
     key = id(settings)
-    c = _clients.get(key)
-    if c is None:
-        c = DssClient(settings)
-        c.rtsp_port = int(settings.dss_local_bridge_port)  # type: ignore[attr-defined]
-        _clients[key] = c
-    return c
+    pool = _pools.get(key)
+    if pool is None:
+        pool = DssPool(settings)
+        _pools[key] = pool
+    return pool
 
 
 class BridgeManager:
@@ -595,8 +769,8 @@ class StreamHub:
     async def _run(self) -> None:
         try:
             await _bridge.ensure(self.settings)
-            client = get_client(self.settings)
-            url = await client.start_video(self.cid)
+            pool = get_pool(self.settings)
+            url = await pool.start_video(self.cid)
             ffmpeg = shutil.which("ffmpeg") or "ffmpeg"
             w, fps, crf = {"low": ("480", 8, "30"), "mid": ("854", 15, "28"), "hd": ("1280", 20, "26")}[self.quality]
 
@@ -784,29 +958,21 @@ async def close_dss(app: Any) -> None:
         if hub.task and not hub.task.done():
             hub.task.cancel()
     _hubs.clear()
-    for c in list(_clients.values()):
-        await c.stop_keepalive()
+    for p in list(_pools.values()):
+        await p.stop_keepalive()
     await _bridge.close()
 
 
 @router.get("/status")
 async def dss_status(request: Request) -> dict[str, Any]:
-    s = get_settings(request)
-    c = get_client(s)
-    # Non-blocking: report cached session state without forcing a login.
-    c._load_disk()
-    return {
-        "configured": bool(s.dss_api_base and s.dss_username and s.dss_password and s.dss_rtsp_tunnel_host),
-        "session_cached": bool(c._tok),
-    }
+    return get_pool(get_settings(request)).status()
 
 
 @router.get("/cameras")
 async def dss_cameras(request: Request) -> dict[str, Any]:
-    s = get_settings(request)
-    client = get_client(s)
-    client.start_keepalive()
-    channels = await client.list_channels()
+    pool = get_pool(get_settings(request))
+    pool.start_keepalive()
+    channels = await pool.list_channels()
     return {"cameras": channels}
 
 
@@ -823,7 +989,7 @@ async def dss_stream(
         raise AppError.bad_request("通道 ID 不合法")
     if q not in ("low", "mid", "hd"):
         q = "low"
-    get_client(s).start_keepalive()
+    get_pool(s).start_keepalive()
     hub, queue = await acquire_hub(cid, "mjpeg", q, s)
 
     async def generate():
@@ -877,7 +1043,7 @@ async def dss_ws(websocket: WebSocket, cid: str, q: str = "mid") -> None:
         return
 
     await websocket.accept()
-    get_client(settings).start_keepalive()
+    get_pool(settings).start_keepalive()
     hub, queue = await acquire_hub(cid, "mp4", q, settings)
 
     async def sender() -> None:

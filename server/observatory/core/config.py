@@ -65,6 +65,7 @@ class Settings(BaseSettings):
     dss_api_base: str = ""
     dss_username: str = ""
     dss_password: str = ""
+    dss_accounts_json: str = ""
     dss_rtsp_tunnel_host: str = ""
     dss_local_bridge_port: int = Field(default=19100, ge=1024, le=65535)
     dss_stream_fps: int = Field(default=2, ge=1, le=10)

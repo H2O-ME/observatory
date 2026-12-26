@@ -135,3 +135,61 @@ def test_build_channels_flat_departments_and_remark_names(tmp_path, monkeypatch)
             "name": "高一301班",
         }
     ]
+
+
+def test_dss_pool_merges_accounts_and_routes_start_video_by_owner(tmp_path, monkeypatch) -> None:
+    import json as _json
+
+    from observatory.console import dss as dss_mod
+    from observatory.console.dss import DssPool
+
+    settings = Settings(
+        data_dir=str(tmp_path),
+        dss_api_base="https://dss-tunnel.example.com",
+        dss_rtsp_tunnel_host="rtsp-tunnel.example.com",
+        dss_accounts_json=_json.dumps(
+            {
+                "accounts": [
+                    {"username": "u_floor1", "password": "pw1", "label": "一段一楼"},
+                    {"username": "u_floor2", "password": "pw2", "label": "一段二楼"},
+                ]
+            }
+        ),
+    )
+    pool = DssPool(settings)
+    assert len(pool.clients) == 2
+    assert pool.clients[0].store_path != pool.clients[1].store_path
+
+    by_user = {
+        "u_floor1": [{"id": "1000035$1$0$0", "name": "1-101", "org": "1段", "org_path": "齐盛高级中学 / 1段"}],
+        "u_floor2": [
+            {"id": "1000039$1$0$0", "name": "1-201", "org": "1段", "org_path": "齐盛高级中学 / 1段"},
+            # duplicate owned by floor1 also appearing in another account must dedup
+            {"id": "1000035$1$0$0", "name": "1-101", "org": "1段", "org_path": "齐盛高级中学 / 1段"},
+        ],
+    }
+
+    async def fake_list(self):
+        return by_user[self.username]
+
+    started: list[str] = []
+
+    async def fake_start(self, cid: str) -> str:
+        started.append(self.username)
+        return f"rtsp://127.0.0.1:19100/test?owner={self.username}"
+
+    monkeypatch.setattr(dss_mod.DssClient, "list_channels", fake_list)
+    monkeypatch.setattr(dss_mod.DssClient, "start_video", fake_start)
+
+    channels = asyncio.run(pool.list_channels())
+    assert [c["id"] for c in channels] == ["1000035$1$0$0", "1000039$1$0$0"]
+    assert channels[0]["group"] == "一段一楼"
+    assert channels[1]["group"] == "一段二楼"
+    assert channels[1]["org_path"].startswith("一段二楼 · ")
+
+    url = asyncio.run(pool.start_video("1000039$1$0$0"))
+    assert "owner=u_floor2" in url
+    assert started == ["u_floor2"]
+
+    st = pool.status()
+    assert st["accounts_total"] == 2 and st["configured"] is True

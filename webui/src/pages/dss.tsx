@@ -10,6 +10,7 @@ import { cn } from "@/lib/utils";
 interface DssCamera {
   id: string;
   org: string;
+  group?: string;
   org_path?: string;
   name?: string;
 }
@@ -17,6 +18,9 @@ interface DssCamera {
 interface DssStatus {
   configured: boolean;
   session_cached: boolean;
+  accounts_total?: number;
+  accounts_ready?: number;
+  channels_cached?: number;
 }
 
 type Quality = "low" | "mid" | "hd";
@@ -58,7 +62,7 @@ function pickMime(serverMime?: string): string | null {
   return null;
 }
 
-const CAM_CACHE_KEY = "obs_dss_cameras_v2";
+const CAM_CACHE_KEY = "obs_dss_cameras_v3";
 
 function readCachedCameras(): DssCamera[] {
   try {
@@ -85,7 +89,32 @@ function shortName(cam: DssCamera): string {
 }
 
 function branchOf(cam: DssCamera): string {
-  return (cam.org_path || cam.org || "未分组").trim();
+  return (cam.group || cam.org || cam.org_path || "未分组").trim();
+}
+
+function naturalCompare(a: string, b: string): number {
+  const pa = a.split(/(\d+)/).filter(Boolean);
+  const pb = b.split(/(\d+)/).filter(Boolean);
+  for (let i = 0; i < Math.min(pa.length, pb.length); i++) {
+    const xa = Number(pa[i]);
+    const xb = Number(pb[i]);
+    if (!Number.isNaN(xa) && !Number.isNaN(xb)) {
+      if (xa !== xb) return xa - xb;
+    } else if (pa[i] !== pb[i]) {
+      return pa[i].localeCompare(pb[i], "zh-CN");
+    }
+  }
+  return pa.length - pb.length;
+}
+
+function groupSortKey(group: string): string {
+  const map: Record<string, string> = {
+    "一段": "1", "二段": "2", "三段": "3",
+    "一楼": "01", "二楼": "02", "三楼": "03", "四楼": "04", "五楼": "05",
+  };
+  let out = group;
+  for (const [k, v] of Object.entries(map)) out = out.split(k).join(v);
+  return out;
 }
 
 export function DssPage() {
@@ -152,7 +181,12 @@ export function DssPage() {
     if (list) list.push(cam);
     else groups.set(branch, [cam]);
   }
-  const groupEntries = [...groups.entries()].sort((a, b) => a[0].localeCompare(b[0], "zh-CN"));
+  const groupEntries = [...groups.entries()].sort((a, b) =>
+    naturalCompare(groupSortKey(a[0]), groupSortKey(b[0])),
+  );
+  for (const [, list] of groupEntries) {
+    list.sort((x, y) => naturalCompare(shortName(x), shortName(y)));
+  }
 
   if (activeCam) {
     return (
@@ -179,7 +213,15 @@ export function DssPage() {
             刷新列表
           </Button>
         }
-        meta={status ? (status.session_cached ? "DSS 登录态已缓存保活" : "DSS 首次访问自动登录") : undefined}
+        meta={
+          status
+            ? status.accounts_total
+              ? `DSS 多账户聚合：${status.accounts_ready ?? 0}/${status.accounts_total} 个楼层账号登录态保活中`
+              : status.session_cached
+                ? "DSS 登录态已缓存保活"
+                : "DSS 首次访问自动登录"
+            : undefined
+        }
       />
 
       <div className="mt-4">
@@ -213,7 +255,9 @@ export function DssPage() {
                       </div>
                       <div className="mt-3 flex min-w-0 items-center justify-between gap-2">
                         <span className="truncate text-sm font-semibold">{shortName(cam)}</span>
-                        <span className="shrink-0 text-xs text-muted-foreground">{cam.org || "监控"}</span>
+                        <span className="shrink-0 font-mono text-xs text-muted-foreground">
+                          {cam.id.split("$")[0]}
+                        </span>
                       </div>
                     </button>
                   ))}
