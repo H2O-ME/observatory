@@ -10,6 +10,7 @@ import { cn } from "@/lib/utils";
 interface DssCamera {
   id: string;
   org: string;
+  org_path?: string;
   name?: string;
 }
 
@@ -57,7 +58,7 @@ function pickMime(serverMime?: string): string | null {
   return null;
 }
 
-const CAM_CACHE_KEY = "obs_dss_cameras_v1";
+const CAM_CACHE_KEY = "obs_dss_cameras_v2";
 
 function readCachedCameras(): DssCamera[] {
   try {
@@ -79,9 +80,12 @@ function writeCachedCameras(list: DssCamera[]): void {
 }
 
 function shortName(cam: DssCamera): string {
-  if (cam.name) return cam.name;
-  const head = cam.id.split("$")[0] || cam.id;
-  return head.length > 3 ? `${head.slice(0, -4)}-${head.slice(-4)}` : head;
+  if (cam.name && cam.name.trim()) return cam.name.trim();
+  return (cam.id.split("$")[0] || cam.id).trim();
+}
+
+function branchOf(cam: DssCamera): string {
+  return (cam.org_path || cam.org || "未分组").trim();
 }
 
 export function DssPage() {
@@ -141,6 +145,14 @@ export function DssPage() {
   }, [load]);
 
   const activeCam = cameras.find((c) => c.id === activeId) || null;
+  const groups = new Map<string, DssCamera[]>();
+  for (const cam of cameras) {
+    const branch = branchOf(cam);
+    const list = groups.get(branch);
+    if (list) list.push(cam);
+    else groups.set(branch, [cam]);
+  }
+  const groupEntries = [...groups.entries()].sort((a, b) => a[0].localeCompare(b[0], "zh-CN"));
 
   if (activeCam) {
     return (
@@ -176,27 +188,37 @@ export function DssPage() {
         {!loading && !error && cameras.length === 0 ? <EmptyBlock title="当前账号没有可见监控通道" /> : null}
 
         {!loading && !error && cameras.length > 0 ? (
-          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
-            {cameras.map((cam) => (
-              <button
-                key={cam.id}
-                type="button"
-                onClick={() => setActiveId(cam.id)}
-                className="group flex flex-col rounded-lg border border-border bg-card p-4 text-left transition-colors hover:border-foreground/40 active:bg-muted"
-              >
-                <div className="flex aspect-video w-full items-center justify-center rounded-md border border-dashed border-border bg-muted/40">
-                  <div className="flex flex-col items-center gap-2 text-muted-foreground">
-                    <Cctv className="size-8 stroke-[1.5]" />
-                    <span className="inline-flex items-center gap-1 text-xs font-medium text-foreground">
-                      <Play className="size-3.5" /> 点击播放
-                    </span>
-                  </div>
+          <div className="space-y-5">
+            {groupEntries.map(([branch, list]) => (
+              <section key={branch} className="min-w-0 space-y-2.5">
+                <div className="flex flex-wrap items-baseline justify-between gap-2">
+                  <h2 className="text-sm font-semibold text-foreground">{branch}</h2>
+                  <span className="text-xs text-muted-foreground">{list.length} 路监控</span>
                 </div>
-                <div className="mt-3 flex items-center justify-between">
-                  <span className="text-sm font-semibold">教室 {shortName(cam)}</span>
-                  <span className="text-xs text-muted-foreground">{cam.org || "监控"}</span>
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
+                  {list.map((cam) => (
+                    <button
+                      key={cam.id}
+                      type="button"
+                      onClick={() => setActiveId(cam.id)}
+                      className="group flex flex-col rounded-lg border border-border bg-card p-4 text-left transition-colors hover:border-foreground/40 active:bg-muted"
+                    >
+                      <div className="flex aspect-video w-full items-center justify-center rounded-md border border-dashed border-border bg-muted/40">
+                        <div className="flex flex-col items-center gap-2 text-muted-foreground">
+                          <Cctv className="size-8 stroke-[1.5]" />
+                          <span className="inline-flex items-center gap-1 text-xs font-medium text-foreground">
+                            <Play className="size-3.5" /> 点击播放
+                          </span>
+                        </div>
+                      </div>
+                      <div className="mt-3 flex min-w-0 items-center justify-between gap-2">
+                        <span className="truncate text-sm font-semibold">{shortName(cam)}</span>
+                        <span className="shrink-0 text-xs text-muted-foreground">{cam.org || "监控"}</span>
+                      </div>
+                    </button>
+                  ))}
                 </div>
-              </button>
+              </section>
             ))}
           </div>
         ) : null}
@@ -384,14 +406,17 @@ function StreamViewer({
       }
     };
 
+    let retryDelayMs = 1500;
     const scheduleReconnect = (msg: string) => {
       if (closed || retryTimer) return;
       teardownSocket();
       setError(msg);
+      const wait = retryDelayMs;
+      retryDelayMs = Math.min(retryDelayMs * 2, 20000);
       retryTimer = window.setTimeout(() => {
         retryTimer = undefined;
         connect();
-      }, 1500);
+      }, wait);
     };
 
     const tryCreateSourceBuffer = (serverMime?: string) => {
@@ -424,6 +449,7 @@ function StreamViewer({
             lastAppend = performance.now();
             if (!gotFrame) {
               gotFrame = true;
+              retryDelayMs = 1500;
               setError(null);
             }
           } catch {
@@ -597,7 +623,12 @@ function StreamViewer({
           <X className="size-4" />
           返回列表
         </Button>
-        <span className={cn("text-sm font-semibold", isOverlay && "text-white")}>教室 {shortName(cam)}</span>
+        <div className="flex min-w-0 flex-col">
+          <span className={cn("truncate text-sm font-semibold", isOverlay && "text-white")}>{shortName(cam)}</span>
+          <span className={cn("truncate text-xs text-muted-foreground", isOverlay && "text-white/70")}>
+            {branchOf(cam)}
+          </span>
+        </div>
       </div>
 
       <div className="mb-3 flex flex-wrap items-center gap-2">

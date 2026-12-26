@@ -55,3 +55,83 @@ def test_client_rejects_bad_channel_before_network() -> None:
     c = DssClient(s)
     with pytest.raises(AppError):
         asyncio.run(c.start_video("bad$1"))
+
+
+def test_token_relogin_when_cached_token_rejected(tmp_path, monkeypatch) -> None:
+    """旧 token 被 DSS 拒绝（401/续期被拒）时必须回退到完整登录，而不是把异常漏成 500。"""
+    from observatory.console import dss as dss_mod
+
+    s = Settings(
+        data_dir=str(tmp_path),
+        dss_api_base="https://dss-tunnel.example.com",
+        dss_username="u",
+        dss_password="p",
+    )
+    c = DssClient(s)
+    logins: list[int] = []
+
+    def fake_login() -> tuple[str, float]:
+        import time
+
+        logins.append(1)
+        return f"fresh-{len(logins)}", time.monotonic() + 1700.0
+
+    monkeypatch.setattr(c, "_login_sync", fake_login)
+
+    def reject_refresh(_tok: str):
+        raise dss_mod._DssAuthRejected("token rejected (401)")
+
+    monkeypatch.setattr(c, "_refresh_sync", reject_refresh)
+
+    tok1 = asyncio.run(c.token(force=True))
+    assert tok1 == "fresh-1"
+    # Simulate later refresh request (keepalive or near-expiry): raises 401 inside refresh.
+    tok2 = asyncio.run(c.token(refresh=True))
+    assert tok2 == "fresh-2"
+    assert len(logins) == 2
+
+
+def test_build_channels_flat_departments_and_remark_names(tmp_path, monkeypatch) -> None:
+    from observatory.console.dss import DssClient
+
+    s = Settings(
+        data_dir=str(tmp_path),
+        dss_api_base="https://dss-tunnel.example.com",
+        dss_username="u",
+        dss_password="p",
+    )
+    c = DssClient(s)
+    tree = {
+        "data": {
+            "departments": [
+                {"code": "001", "parentCode": "", "name": "root", "orgType": "1", "channel": []},
+                {"code": "001001", "parentCode": "001", "name": "标考监控", "orgType": "1",
+                 "channel": [{"id": "1000043$1$0$0", "sort": "0"}]},
+                {"code": "005", "parentCode": "", "name": "齐盛高级中学", "orgType": "5", "channel": []},
+                {"code": "005001", "parentCode": "005", "name": "标考监控", "orgType": "5", "channel": []},
+                {"code": "005001001", "parentCode": "005001", "name": "1段", "orgType": "5",
+                 "channel": [{"id": "1000043$1$0$0", "sort": "0"}]},
+            ]
+        }
+    }
+
+    def fake_api(method: str, path: str, body, tok: str):
+        assert path == "/admin/API/devicesManager/devices/1000043"
+        return {
+            "code": 1000,
+            "data": {
+                "deviceName": "1-301",
+                "encoderUnit": {"channels": [{"channelId": "1000043$1$0$0", "channelName": "高一301班"}]},
+            },
+        }
+
+    monkeypatch.setattr(c, "_api_json", fake_api)
+    out = asyncio.run(c._build_channels(tree, "tok"))
+    assert out == [
+        {
+            "id": "1000043$1$0$0",
+            "org": "1段",
+            "org_path": "齐盛高级中学 / 标考监控 / 1段",
+            "name": "高一301班",
+        }
+    ]

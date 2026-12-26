@@ -115,6 +115,7 @@ class DssClient:
         self._keepalive_task: asyncio.Task[None] | None = None
         self._cam_cache: list[dict[str, Any]] = []
         self._cam_cache_until = 0.0
+        self._last_login_mono = 0.0
 
     # ---- disk persistence --------------------------------------------------
     def _load_disk(self) -> None:
@@ -153,16 +154,24 @@ class DssClient:
         self._load_disk()
         async with self._lock:
             now = time.monotonic()
-            if not force and self._tok and not refresh and now < self._tok_until - 90:
+            if not force and not refresh and self._tok and now < self._tok_until - 90:
                 return self._tok
             if not force and self._tok:
-                renewed = await asyncio.to_thread(self._refresh_sync, self._tok)
+                try:
+                    renewed = await asyncio.to_thread(self._refresh_sync, self._tok)
+                except Exception:  # noqa: BLE001 - refresh failure falls back to full login
+                    renewed = None
                 if renewed:
                     self._tok, self._tok_until = renewed
                     self._save_disk()
                     return self._tok
+            # Several concurrent streams failing 401 on the same dead token share
+            # one fresh login (10s dedup window) instead of a login storm.
+            if force and self._tok and now - self._last_login_mono < 10.0:
+                return self._tok
             tok, until = await asyncio.to_thread(self._login_sync)
             self._tok, self._tok_until = tok, until
+            self._last_login_mono = time.monotonic()
             self._save_disk()
             return tok
 
@@ -279,36 +288,101 @@ class DssClient:
         if self._cam_cache and now < self._cam_cache_until:
             return self._cam_cache
         for attempt in range(2):
-            tok = await self.token(force=attempt > 0)
             try:
-                d = await asyncio.wait_for(asyncio.to_thread(self._fetch_tree, tok), timeout=12.0)
+                tok = await self.token(force=attempt > 0)
             except _DssAuthRejected:
-                await self.token(force=True)
+                self._tok = None
+                tok = await self.token(force=True)
+            try:
+                d = await asyncio.wait_for(asyncio.to_thread(self._fetch_tree, tok), timeout=15.0)
+            except _DssAuthRejected:
+                # Token rejected mid-session (e.g. concurrent login on another
+                # client): drop cached token and force a brand-new login.
+                self._tok = None
+                self._cam_cache_until = 0.0
                 continue
-            out: list[dict[str, Any]] = []
-            seen: set[str] = set()
-
-            def walk(nodes: list[dict[str, Any]]) -> None:
-                for node in nodes or []:
-                    org_name = str(node.get("name") or "")
-                    for ch in node.get("channel") or []:
-                        cid = ch.get("id")
-                        if cid and cid not in seen and CHANNEL_ID_RE.match(str(cid)):
-                            seen.add(str(cid))
-                            label = str(ch.get("name") or "")
-                            out.append({"id": str(cid), "org": org_name, "name": label})
-                    for key in ("children", "departments", "device"):
-                        sub = node.get(key)
-                        if isinstance(sub, list):
-                            walk(sub)
-
-            data = d.get("data") or {}
-            walk(data.get("departments") or [])
+            except TimeoutError:
+                if self._cam_cache:
+                    return self._cam_cache
+                raise AppError.internal("DSS 通道读取超时，请点重试") from None
+            out = await self._build_channels(d, tok)
             if out:
                 self._cam_cache = out
                 self._cam_cache_until = time.monotonic() + CAMERA_CACHE_TTL_S
-            return out
+                return out
+            # Retry once with fresh token if the tree came back empty unexpectedly.
+            self._tok = None
+        if self._cam_cache:
+            return self._cam_cache
         raise AppError.internal("DSS 会话已失效，请稍后重试")
+
+    async def _build_channels(self, d: dict[str, Any], tok: str) -> list[dict[str, Any]]:
+        depts = ((d.get("data") or {}).get("departments")) or []
+        by_code = {str(x.get("code") or ""): x for x in depts if x.get("code")}
+
+        def org_path(code: str) -> str:
+            parts: list[str] = []
+            cur = code
+            seen: set[str] = set()
+            while cur and cur in by_code and cur not in seen:
+                seen.add(cur)
+                node = by_code[cur]
+                nm = str(node.get("name") or "").strip()
+                if nm and nm.lower() != "root":
+                    parts.append(nm)
+                cur = str(node.get("parentCode") or "")
+            return " / ".join(reversed(parts))
+
+        # Business org tree (orgType=5, e.g. 齐盛高级中学 / 标考监控 / 1段) is the
+        # primary branch structure; admin domain (orgType=1, "标考监控") is fallback.
+        org_paths: dict[str, str] = {}
+        org_codes: dict[str, str] = {}
+        channel_order: list[str] = []
+        for dep in depts:
+            code = str(dep.get("code") or "")
+            is_biz = str(dep.get("orgType") or "") == "5"
+            for ch in dep.get("channel") or []:
+                cid = str(ch.get("id") or "")
+                if not CHANNEL_ID_RE.match(cid):
+                    continue
+                if cid not in org_codes:
+                    channel_order.append(cid)
+                    org_codes[cid] = code
+                    org_paths[cid] = org_path(code)
+                elif is_biz and (org_codes[cid] != code and str(by_code.get(org_codes[cid], {}).get("orgType") or "") != "5"):
+                    org_codes[cid] = code
+                    org_paths[cid] = org_path(code)
+
+        # Fetch channel remark names (channelName) per device in parallel threads.
+        dev_codes = sorted({cid.split("$")[0] for cid in channel_order})
+        names: dict[str, str] = {}
+
+        def fetch_device(dc: str) -> dict[str, Any]:
+            try:
+                return self._api_json("GET", f"/admin/API/devicesManager/devices/{dc}", None, tok)
+            except Exception:  # noqa: BLE001 - name lookup must not break listing
+                return {}
+
+        with contextlib.suppress(Exception):
+            import concurrent.futures
+
+            with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
+                results = list(pool.map(fetch_device, dev_codes))
+            for res in results:
+                data = res.get("data") or {}
+                dev_name = str(data.get("deviceName") or "").strip()
+                for ch in ((data.get("encoderUnit") or {}).get("channels")) or []:
+                    cid = str(ch.get("channelId") or "")
+                    ch_name = str(ch.get("channelName") or "").strip() or dev_name
+                    if cid and ch_name:
+                        names[cid] = ch_name
+
+        out: list[dict[str, Any]] = []
+        for cid in channel_order:
+            path = org_paths.get(cid) or "监控"
+            short_org = path.split(" / ")[-1]
+            out.append({"id": cid, "org": short_org, "org_path": path, "name": names.get(cid, "")})
+        return out
 
     def _fetch_tree(self, tok: str) -> dict[str, Any]:
         return self._api_json(
@@ -335,6 +409,7 @@ class DssClient:
             try:
                 d = await asyncio.to_thread(self._api_json, "POST", path, body, tok)
             except _DssAuthRejected:
+                self._tok = None
                 continue
             data = d.get("data") or {}
             url = str(data.get("url") or "")
@@ -854,9 +929,10 @@ async def dss_ws(websocket: WebSocket, cid: str, q: str = "mid") -> None:
     except (WebSocketDisconnect, asyncio.TimeoutError, asyncio.CancelledError, RuntimeError):
         log.debug("dss stream handler exited normally")
     finally:
+        tasks_to_reap = [task]
         if recv_task is not None and not recv_task.done():
             recv_task.cancel()
+            tasks_to_reap.append(recv_task)
         task.cancel()
-        with contextlib.suppress(asyncio.CancelledError):
-            await task
+        await asyncio.gather(*tasks_to_reap, return_exceptions=True)
         await hub.remove_subscriber(queue)
