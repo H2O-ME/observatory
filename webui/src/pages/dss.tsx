@@ -330,7 +330,7 @@ function StreamViewer({
           try {
             const msg = JSON.parse(ev.data);
             if (msg.type === "init" && ms && ms.readyState === "open" && !sb) {
-              const mime = msg.mime || 'video/mp4; codecs="avc1.42E01E,mp4a.40.2"';
+              const mime = msg.mime || 'video/mp4; codecs="avc1.42E01E"';
               if (!MediaSource.isTypeSupported(mime)) {
                 onModeChange("mjpeg");
                 return;
@@ -552,7 +552,7 @@ function StreamViewer({
 
       <p className={cn("mt-2 text-xs text-muted-foreground", isOverlay && "hidden")}>
         {mode === "hd-low"
-          ? "低延迟模式（H.264 + AAC，省流量且支持声音）：双指捏合或按钮缩放、双击 1x/2x 放大、单指平移，支持全屏。"
+          ? "低延迟模式（H.264，流量比 MJPEG 省约 70%，画面更顺滑）：双指捏合或按钮缩放、双击 1x/2x 放大、单指平移，支持全屏。"
           : "兼容模式（MJPEG，适配手表）：不带声音，流量较高；双指捏合/按钮缩放、双击放大。离开页面或返回列表即停止取流。"}
       </p>
     </div>

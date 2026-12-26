@@ -453,7 +453,7 @@ class StreamHub:
         self.task: asyncio.Task[None] | None = None
         self.subs: set[asyncio.Queue[bytes]] = set()
         self.header = b""  # fMP4 init segment (ftyp+moov) for late joiners
-        self.mime = 'video/mp4; codecs="avc1.42E01E,mp4a.40.2"'
+        self.mime = 'video/mp4; codecs="avc1.42E01E"'
         self.ref_count = 0
         self.lock = asyncio.Lock()
 
@@ -499,7 +499,7 @@ class StreamHub:
         self.header += box
         if typ == b"moov":
             with contextlib.suppress(Exception):
-                self.mime = 'video/mp4; codecs="' + _extract_h264_codec(box) + ',mp4a.40.2"'
+                self.mime = 'video/mp4; codecs="' + _extract_h264_codec(box) + '"'
         self._broadcast(box)
 
     async def _run(self) -> None:
@@ -511,23 +511,30 @@ class StreamHub:
             w, fps, crf = {"low": ("480", 8, "30"), "mid": ("854", 15, "28"), "hd": ("1280", 20, "26")}[self.quality]
 
             if self.mode == "mp4":
+                # Pure video: some DSS cameras advertise an AAC track in SDP but
+                # never send audio RTP packets (nighttime silence). MP4's muxer
+                # would then stall waiting for audio DTS; -an guarantees instant
+                # H.264 streaming and lower bandwidth.
                 cmd = [
                     ffmpeg,
+                    "-threads",
+                    "2",
                     "-hide_banner",
                     "-loglevel",
                     "error",
                     "-rtsp_transport",
                     "tcp",
-                    "-fflags",
-                    "nobuffer",
-                    "-flags",
-                    "low_delay",
+                    "-analyzeduration",
+                    "1000000",
                     "-i",
                     url,
+                    "-an",
                     "-vf",
                     f"scale={w}:-2",
                     "-c:v",
                     "libx264",
+                    "-threads",
+                    "2",
                     "-preset",
                     "ultrafast",
                     "-profile:v",
@@ -537,21 +544,15 @@ class StreamHub:
                     "-crf",
                     crf,
                     "-g",
-                    str(int(fps) * 2),
-                    "-c:a",
-                    "aac",
-                    "-b:a",
-                    "32k",
-                    "-ar",
-                    "16000",
-                    "-ac",
-                    "1",
+                    "15",
+                    "-keyint_min",
+                    "15",
+                    "-sc_threshold",
+                    "0",
                     "-f",
                     "mp4",
                     "-movflags",
-                    "+frag_keyframe+empty_moov+default_base_moof+skip_trailer",
-                    "-frag_duration",
-                    "500000",
+                    "+frag_keyframe+empty_moov+default_base_moof",
                     "-max_muxing_queue_size",
                     "512",
                     "pipe:1",
@@ -559,14 +560,18 @@ class StreamHub:
             else:
                 cmd = [
                     ffmpeg,
+                    "-threads",
+                    "2",
                     "-hide_banner",
                     "-loglevel",
                     "error",
                     "-rtsp_transport",
                     "tcp",
-                    "-fflags",
-                    "nobuffer",
+                    "-analyzeduration",
+                    "1500000",
                     "-i",
+                    url,
+                    "-an",
                     url,
                     "-vf",
                     f"fps={fps},scale={w}:-2",
@@ -657,7 +662,7 @@ class StreamHub:
                     if getattr(self, "_pending_moof", b""):
                         self._broadcast(self._pending_moof)
                         self._pending_moof = b""
-            chunk = await asyncio.wait_for(stdout.read(65536), timeout=25)
+            chunk = await asyncio.wait_for(stdout.read(8192), timeout=25)
             if not chunk:
                 break
             buf.extend(chunk)
@@ -793,7 +798,7 @@ async def dss_ws(websocket: WebSocket, cid: str, q: str = "mid") -> None:
         # parse it from the init segment bytes we just received.
         mime = hub.mime
         if 'avc1.42E01E' in mime:
-            mime = 'video/mp4; codecs="' + _extract_h264_codec(first) + ',mp4a.40.2"'
+            mime = 'video/mp4; codecs="' + _extract_h264_codec(first) + '"'
         await websocket.send_json({"type": "init", "mime": mime})
         await websocket.send_bytes(first)
         while True:
