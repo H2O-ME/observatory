@@ -1224,20 +1224,34 @@ class StreamHub:
             buf.extend(chunk)
 
 
-_hubs: dict[tuple[str, str, str], StreamHub] = {}
+_hubs: dict[tuple[str, str, str], Any] = {}
 
 
-async def acquire_hub(cid: str, mode: str, quality: str, settings: Any) -> tuple[StreamHub, asyncio.Queue[bytes]]:
+async def acquire_hub(cid: str, mode: str, quality: str, settings: Any) -> tuple[Any, asyncio.Queue[bytes]]:
+    from .dss_relay import RemoteHub, manager as relay_mgr  # noqa: PLC0415
+
     key = (cid, mode, quality)
     for k in list(_hubs):
         h = _hubs[k]
         if h.ref_count == 0 and (h.task is None or h.task.done()):
-            h._stop_if_idle_sync()
+            h.stop() if hasattr(h, "stop") and h.ref_count == 0 else None
             _hubs.pop(k, None)
     hub = _hubs.get(key)
+    if hub is not None and isinstance(hub, RemoteHub) and not relay_mgr.online:
+        with contextlib.suppress(Exception):
+            hub.stop()
+        _hubs.pop(key, None)
+        hub = None
     if hub is None:
-        hub = StreamHub(cid, mode, quality, settings)
-        _hubs[key] = hub
+        if relay_mgr.online:
+            hub = relay_mgr.hubs.get(key)
+            if hub is None:
+                hub = RemoteHub(cid, mode, quality, relay_mgr)
+                relay_mgr.hubs[key] = hub
+            _hubs[key] = hub
+        else:
+            hub = StreamHub(cid, mode, quality, settings)
+            _hubs[key] = hub
     q = await hub.add_subscriber()
     return hub, q
 
@@ -1393,19 +1407,36 @@ class AudioHub:
                     await asyncio.wait_for(p.wait(), timeout=3.0)
 
 
-_audio_hubs: dict[str, AudioHub] = {}
+_audio_hubs: dict[str, Any] = {}
 
 
-async def acquire_audio_hub(cid: str, settings: Any) -> tuple[AudioHub, asyncio.Queue[bytes]]:
+async def acquire_audio_hub(cid: str, settings: Any) -> tuple[Any, asyncio.Queue[bytes]]:
+    from .dss_relay import RemoteHub, manager as relay_mgr  # noqa: PLC0415
+
     for k in list(_audio_hubs):
         h = _audio_hubs[k]
         if h.ref_count == 0 and (h.task is None or h.task.done()):
-            h._stop_if_idle_sync()
+            if hasattr(h, "_kill"):
+                h._kill()
+            else:
+                h.stop()
             _audio_hubs.pop(k, None)
     hub = _audio_hubs.get(cid)
+    if isinstance(hub, RemoteHub) and not relay_mgr.online:
+        hub.stop()
+        _audio_hubs.pop(cid, None)
+        hub = None
     if hub is None:
-        hub = AudioHub(cid, settings)
-        _audio_hubs[cid] = hub
+        if relay_mgr.online:
+            key = (cid, "audio", "mid")
+            hub = relay_mgr.hubs.get(key)
+            if hub is None:
+                hub = RemoteHub(cid, "audio", "mid", relay_mgr)
+                relay_mgr.hubs[key] = hub
+            _audio_hubs[cid] = hub
+        else:
+            hub = AudioHub(cid, settings)
+            _audio_hubs[cid] = hub
     q = await hub.add_subscriber()
     return hub, q
 
@@ -1416,7 +1447,7 @@ async def close_dss(app: Any) -> None:
             hub.task.cancel()
     _hubs.clear()
     for hub in list(_audio_hubs.values()):
-        hub._kill()
+        hub._kill() if hasattr(hub, "_kill") else hub.stop()
     _audio_hubs.clear()
     for p in list(_pools.values()):
         await p.stop_keepalive()
@@ -1433,6 +1464,12 @@ async def dss_cameras(request: Request, force: int = Query(default=0)) -> dict[s
     pool = get_pool(get_settings(request))
     pool.start_keepalive()
     # Keep default no-kwarg call so custom pools/fakes with list_channels(self) work.
+    from .dss_relay import manager as relay_mgr  # noqa: PLC0415
+
+    if relay_mgr.online:
+        relay_cams = await relay_mgr.fetch_cameras(timeout=8.0)
+        if relay_cams and len(relay_cams) >= 20:
+            return {"cameras": relay_cams}
     channels = await pool.list_channels(force=True) if force else await pool.list_channels()
     return {"cameras": channels}
 
@@ -1622,9 +1659,9 @@ async def dss_ws(websocket: WebSocket, cid: str, q: str = "mid") -> None:
                 await websocket.close(code=1011)
             return
         hub._init_unread.pop(queue, None)
-        # Drain anything queued before init announcement (would only be header/latest).
-        while not queue.empty():
-            queue.get_nowait()
+        # Do NOT blindly drain queue: media fragments appended right after header
+        # are valid and dropping them causes missing reference frames / black intro.
+        # Any duplicate queued header entries are filtered below by data == init_chunk.
         await websocket.send_json({"type": "init", "mime": MP4_MIME})
         await websocket.send_bytes(init_chunk)
         while True:

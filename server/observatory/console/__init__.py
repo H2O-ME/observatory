@@ -19,6 +19,7 @@ from . import (
     control,
     devices,
     dss,
+    dss_relay,
     enroll,
     events,
     files,
@@ -53,6 +54,7 @@ console_router.include_router(install.public_router)
 console_router.include_router(events.router)
 console_router.include_router(dss.router)
 console_router.include_router(dss.ws_router)
+console_router.include_router(dss_relay.ws_router)
 console_router.include_router(users.router)
 
 router = console_router
