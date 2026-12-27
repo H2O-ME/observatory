@@ -78,22 +78,38 @@ export function DssCampus2D({
                   stroke={seg.accent}
                   strokeWidth={active ? 2.5 : 1.5}
                 />
-                {/* Stair tower block on west end */}
-                <rect x="142" y={y} width="40" height="92" rx="8" fill={seg.accent} fillOpacity={active ? 0.9 : 0.16} />
+                {/* West & east stair cores (official stairRoutes: x≈-65.5 west core, x≈-40/-31 east core) */}
+                <rect x="142" y={y} width="34" height="92" rx="8" fill={seg.accent} fillOpacity={active ? 0.9 : 0.16} />
                 <text
-                  x="162"
+                  x="159"
                   y={y + 50}
                   textAnchor="middle"
-                  fontSize="11"
+                  fontSize="10"
                   fill={active ? "#ffffff" : seg.accent}
                 >
-                  梯间
+                  西梯
                 </text>
-                <text x="278" y={y + 42} textAnchor="middle" fontSize="18" fontWeight="bold" fill={seg.accent}>
-                  {seg.prefix}
+                <rect x="356" y={y} width="38" height="92" rx="8" fill={seg.accent} fillOpacity={active ? 0.75 : 0.12} />
+                <text
+                  x="375"
+                  y={y + 50}
+                  textAnchor="middle"
+                  fontSize="10"
+                  fill={seg.accent}
+                >
+                  东梯
                 </text>
-                <text x="278" y={y + 65} textAnchor="middle" fontSize="12" fill="#64748b">
-                  5 层 · {total} 路监控
+                {/* North offices strip vs South classrooms strip */}
+                <rect x="176" y={y + 5} width="180" height="20" rx="3" fill="#e2e8f0" />
+                <text x="266" y={y + 19} textAnchor="middle" fontSize="10" fill="#64748b">
+                  北排：办公室 / 班主任室
+                </text>
+                <rect x="176" y={y + 67} width="180" height="20" rx="3" fill={seg.accent} fillOpacity={0.14} />
+                <text x="266" y={y + 81} textAnchor="middle" fontSize="10" fill={seg.accent}>
+                  南排：01–05 教室（监控主区域）
+                </text>
+                <text x="266" y={y + 51} textAnchor="middle" fontSize="15" fontWeight="bold" fill={seg.accent}>
+                  {seg.prefix} · {total} 路
                 </text>
                 {/* East direction arrow */}
                 <text x="404" y={y + 50} fontSize="10" fill="#94a3b8">

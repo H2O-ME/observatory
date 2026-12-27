@@ -41,49 +41,66 @@ export const SEGMENTS: SegmentMeta[] = [
     prefix: "一段",
     codePrefix: "1",
     desc: "教学楼一段 · 5 层",
-    centerX: -52,
-    centerZ: -77.4,
-    southZ: -69.25,
-    northZ: -85.5,
-    accent: "#d97706",
-    accentRgb: [0.85, 0.47, 0.04],
+    centerX: -51,
+    centerZ: -77.1,
+    southZ: -68.21,
+    northZ: -86,
+    accent: "#b45309",
+    accentRgb: [0.71, 0.33, 0.04],
   },
   {
     segIndex: 1,
     prefix: "二段",
     codePrefix: "2",
     desc: "教学楼二段 · 5 层",
-    centerX: -52,
-    centerZ: -127.4,
-    southZ: -119.25,
-    northZ: -135.5,
-    accent: "#0284c7",
-    accentRgb: [0.01, 0.52, 0.78],
+    centerX: -51,
+    centerZ: -127.1,
+    southZ: -118.21,
+    northZ: -136,
+    accent: "#0369a1",
+    accentRgb: [0.03, 0.41, 0.63],
   },
   {
     segIndex: 2,
     prefix: "三段",
     codePrefix: "3",
     desc: "教学楼三段 · 5 层",
-    centerX: -52,
-    centerZ: -177.4,
-    southZ: -169.25,
-    northZ: -185.5,
-    accent: "#059669",
-    accentRgb: [0.02, 0.59, 0.4],
+    centerX: -51,
+    centerZ: -177.1,
+    southZ: -168.21,
+    northZ: -186,
+    accent: "#047857",
+    accentRgb: [0.02, 0.47, 0.34],
   },
 ];
 
-/** Window-band centre Y per floor (index 0 -> floor 1). */
-export const FLOOR_WINDOW_Y = [1.7, 6.5, 10.5, 14.5, 18.0];
-/** Storey highlight band [yMin, yMax] per floor. */
+/**
+ * Official campus `/explore` manifest levels:
+ * floor slab elevations are 0.61 / 4.32 / 8.34 / 12.36 / 16.38 m.
+ */
+export const FLOOR_ELEVATIONS = [0.61, 4.32, 8.34, 12.36, 16.38];
+/** Official storey bounds [yMin, yMax] per floor (manifest level bounds). */
 export const FLOOR_BAND_Y: Array<[number, number]> = [
-  [0.1, 4.5],
-  [4.5, 8.5],
-  [8.5, 12.5],
-  [12.5, 16.5],
-  [16.5, 20.6],
+  [0.36, 4.46],
+  [4.07, 8.17],
+  [8.09, 12.19],
+  [12.11, 16.21],
+  [16.13, 20.23],
 ];
+
+/**
+ * Official cutaway height (`ip()` in explore engine):
+ * min(elevation + 2.85, nextElevation - 0.45); top floor has no next floor.
+ */
+export const FLOOR_CUT_Y = [3.46, 7.17, 11.19, 15.21, 20.23];
+
+/** Official classroom centre X positions (5 bays on the south side of each floor). */
+const CLASSROOM_X: number[][] = [
+  [-67.67, -59.4, -51.0, -42.6, -34.34],
+  [-68.06, -58.39, -50.28, -42.17, -34.19],
+  [-68.06, -58.39, -50.28, -42.17, -34.19],
+];
+const CLASSROOM_Z_OFFSET = 4.89; // classrooms span from south facade inward (~cz = southZ - 4.89)
 
 export const FLOOR_LABELS = ["一楼", "二楼", "三楼", "四楼", "五楼"];
 export const FLOOR_SHORT_LABELS = ["1F", "2F", "3F", "4F", "5F"];
@@ -183,23 +200,61 @@ export function buildFloorGroups(cameras: DssCamLike[]): {
 
 export interface RoomAnchor {
   camId: string;
+  /** Classroom bay index 1..5 in official floor plan. */
+  bay: number;
   x: number;
   y: number;
   z: number;
 }
 
-/** Compute evenly spaced room anchors along a floor's south facade. */
+/**
+ * Extract the classroom bay number (01..05) from a DSS remark like "3-402".
+ * Returns 1..5 when the channel sits in one of the five south classrooms,
+ * otherwise null (hallway / stair / public cameras).
+ */
+export function roomBayFromName(cam: DssCamLike): number | null {
+  const parts = shortCamName(cam).trim().split("-");
+  if (parts.length !== 2) return null;
+  const tail = parts[1];
+  if (tail.length < 2) return null;
+  const bay = Number(tail.slice(-2));
+  if (Number.isFinite(bay) && bay >= 1 && bay <= 5) return bay;
+  const bay1 = Number(tail.charAt(tail.length - 1));
+  if (tail.length >= 3 && bay1 >= 1 && bay1 <= 5) return bay1;
+  return null;
+}
+
+/**
+ * Map cameras of a floor to official classroom centres from `/spaces.json`.
+ * Cameras with explicit room numbers (x-...01..05) go to their exact bay;
+ * corridor/public cameras sit along the north-side corridor line.
+ */
 export function roomAnchorsForFloor(segIndex: number, floor: number, cams: DssCamLike[]): RoomAnchor[] {
   const seg = SEGMENTS[segIndex];
-  const n = cams.length;
-  if (n === 0) return [];
-  const y = FLOOR_WINDOW_Y[floor - 1] || 10;
-  const spacing = 6.0;
-  const startX = -47.5 - ((n - 1) * spacing) / 2;
-  return cams.map((c, i) => ({
-    camId: c.id,
-    x: startX + i * spacing,
-    y,
-    z: seg.southZ + 0.9,
-  }));
+  const xs = CLASSROOM_X[segIndex] || CLASSROOM_X[0];
+  const elev = FLOOR_ELEVATIONS[floor - 1] || 0.61;
+  const cz = seg.southZ - CLASSROOM_Z_OFFSET;
+  let overflow = 0;
+  return cams.map((c) => {
+    const bay = roomBayFromName(c);
+    if (bay !== null) {
+      return {
+        camId: c.id,
+        bay,
+        x: xs[bay - 1],
+        y: elev + 1.6,
+        z: cz,
+      };
+    }
+    const spread = (overflow % 5) - 2;
+    const row = Math.floor(overflow / 5);
+    overflow++;
+    return {
+      camId: c.id,
+      bay: 0,
+      x: -51 + spread * 8.0,
+      y: elev + 1.6,
+      z: seg.northZ + 3.6 - row * 1.2,
+    };
+  });
 }
