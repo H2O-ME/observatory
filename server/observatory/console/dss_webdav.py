@@ -355,8 +355,36 @@ class WebDavStorage:
         headers: dict[str, str] = {}
         if range_header and not download:
             headers["Range"] = range_header
-        req = client.build_request("GET", self._remote_url(name), headers=headers)
-        resp = await client.send(req, stream=True, auth=self._auth())
+        url = self._remote_url(name)
+        req_headers = dict(headers)
+        auth = self._auth()
+        if auth is not None:
+            import base64
+
+            raw = f"{self.cfg['username']}:{self.cfg['password']}".encode()
+            req_headers["Authorization"] = "Basic " + base64.b64encode(raw).decode()
+        resp = None
+        # Cloudreve (OneDrive policy) answers GET with 302 to OneDrive download URL.
+        # Follow up to 3 redirects, validating each target against SSRF rules and
+        # dropping Basic credentials once redirected to another host.
+        for _hop in range(4):
+            req = client.build_request("GET", url, headers=req_headers)
+            resp = await client.send(req, stream=True)
+            if resp.status_code in (301, 302, 303, 307, 308):
+                loc = resp.headers.get("location") or ""
+                await resp.aclose()
+                resp = None
+                try:
+                    url = validate_webdav_url(urllib.parse.urljoin(url, loc), False)
+                except ValueError as exc:
+                    await client.aclose()
+                    raise RuntimeError(f"WebDAV 下载跳转地址不安全已拒绝：{exc}") from exc
+                req_headers.pop("Authorization", None)
+                continue
+            break
+        if resp is None:
+            await client.aclose()
+            raise RuntimeError("WebDAV 下载跳转次数过多")
         if resp.status_code >= 400:
             await resp.aclose()
             await client.aclose()
