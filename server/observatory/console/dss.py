@@ -1342,7 +1342,8 @@ async def dss_status(request: Request) -> dict[str, Any]:
 async def dss_cameras(request: Request, force: int = Query(default=0)) -> dict[str, Any]:
     pool = get_pool(get_settings(request))
     pool.start_keepalive()
-    channels = await pool.list_channels(force=bool(force))
+    # Keep default no-kwarg call so custom pools/fakes with list_channels(self) work.
+    channels = await pool.list_channels(force=True) if force else await pool.list_channels()
     return {"cameras": channels}
 
 
