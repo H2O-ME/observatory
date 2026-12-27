@@ -180,6 +180,7 @@ async def login(
             ttl_minutes=settings.session_ttl_minutes,
             version=resolve_version(),
             actor=f"user:{user.id}",
+            pwv=await load_credential_version(session),
             extra_claims={"role": "user", "uid": int(user.id), "pv": int(user.token_version or 1)},
         )
         await audit.record(
@@ -454,6 +455,7 @@ async def change_password(
             ttl_minutes=settings_u.session_ttl_minutes,
             version=resolve_version(),
             actor=f"user:{user.id}",
+            pwv=await load_credential_version(session),
             extra_claims={"role": "user", "uid": int(user.id), "pv": int(user.token_version)},
         )
         response.set_cookie(

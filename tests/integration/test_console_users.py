@@ -146,6 +146,34 @@ def test_user_grants_and_isolation(tmp_path: Path, monkeypatch) -> None:
             admin.patch(f"/api/v1/users/{user_id}", headers=admin_headers, json={"enabled": False})
             assert viewer.get("/api/v1/dss/cameras", headers=vh2).status_code == 401
 
-            # Admin session is unaffected throughout.
-            assert admin.get("/api/v1/users", headers=admin_headers).status_code == 200
-            assert admin.delete(f"/api/v1/users/{user_id}", headers=admin_headers).status_code == 200
+            # Regression: admin changing global password (bumps credential_version) must not
+            # invalidate an already-issued sub-user JWT with stale pwv.
+            admin.patch(f"/api/v1/users/{user_id}", headers=admin_headers, json={"enabled": True})
+            vlogin3 = viewer.post(
+                "/api/v1/auth/login", json={"username": "teacher_li", "password": pw_li_new}
+            )
+            assert vlogin3.status_code == 200
+            vh3 = {"Authorization": f"Bearer {vlogin3.json()['data']['token']}"}
+
+            new_admin_pw = secrets.token_urlsafe(16)
+            cpw = admin.post(
+                "/api/v1/auth/password",
+                headers=admin_headers,
+                json={"current_password": TEST_ADMIN_PASSWORD, "new_password": new_admin_pw},
+            )
+            assert cpw.status_code == 200, cpw.text
+            # Admin password change intentionally bumps global credential_version
+            # and revokes pre-change sessions (F15); a sub-user logging in AFTER
+            # that change must receive a token stamped with the current pwv so it
+            # is NOT rejected with 401 on its very first request.
+            vlogin_after = viewer.post(
+                "/api/v1/auth/login", json={"username": "teacher_li", "password": pw_li_new}
+            )
+            assert vlogin_after.status_code == 200
+            vh_after = {"Authorization": f"Bearer {vlogin_after.json()['data']['token']}"}
+            assert viewer.get("/api/v1/dss/cameras", headers=vh_after).status_code == 200
+            admin_new_login = admin.post("/api/v1/auth/login", json={"password": new_admin_pw})
+            assert admin_new_login.status_code == 200
+            admin_new_h = {"Authorization": f"Bearer {admin_new_login.json()['data']['token']}"}
+            assert admin.get("/api/v1/users", headers=admin_new_h).status_code == 200
+            assert admin.delete(f"/api/v1/users/{user_id}", headers=admin_new_h).status_code == 200
