@@ -1,7 +1,17 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Minus, Plus, RotateCcw } from "lucide-react";
 
-import campusMeshUrl from "@/assets/campus-segments.bin?url";
+import campusShellUrl from "@/assets/campus/campus_shell.bin?url";
+
+const FLOOR_MESH_MODULES = import.meta.glob("@/assets/campus/*.bin", { query: "?url", import: "default", eager: true }) as Record<string, string>;
+
+function floorAssetUrl(segIndex: number, floor: number): string {
+  const key = `${INTERIOR_KEYS[segIndex]}_f${floor}.bin`;
+  for (const [k, v] of Object.entries(FLOOR_MESH_MODULES)) {
+    if (k.endsWith(key)) return v;
+  }
+  return "";
+}
 import { Button } from "@/components/ui/button";
 import {
   FLOOR_BAND_Y,
@@ -276,80 +286,51 @@ function rayBox(
   return tmax < 0 ? null : tmin;
 }
 
-/** Decode QSCN v4 into <=60000-vertex sub-batches with 16-bit indices. */
-function decodeMeshes(buffer: ArrayBuffer) {
+/** Decode QSCN v5 (batches of <=60000 vertices with uint16 indices) into GPU-ready meshes. */
+function decodeQscnV5(buffer: ArrayBuffer): Array<{ name: string; batches: Array<{ verts: Float32Array; indices: Uint16Array }>; ox: number; oy: number; oz: number }> {
   const view = new DataView(buffer);
-  if (buffer.byteLength < 12 || view.getUint32(0, false) !== 0x5153434e || view.getUint16(4, true) !== 4) {
-    throw new Error("bad QSCN v4 mesh magic");
+  if (buffer.byteLength < 12 || view.getUint32(0, false) !== 0x5153434e || view.getUint16(4, true) !== 5) {
+    throw new Error("bad QSCN v5 mesh magic");
   }
-  const groupCount = view.getUint16(6, true);
+  const out: Array<{ name: string; batches: Array<{ verts: Float32Array; indices: Uint16Array }>; ox: number; oy: number; oz: number }> = [];
   let off = 12;
   const decoder = new TextDecoder("utf-8");
-  const out: Array<{ name: string; batches: Array<{ verts: Float32Array; indices: Uint16Array }>; ox: number; oy: number; oz: number }> = [];
 
-  for (let g = 0; g < groupCount; g++) {
-    const nv = view.getUint32(off, true);
-    const ni = view.getUint32(off + 4, true);
-    const ox = view.getFloat32(off + 8, true);
-    const oy = view.getFloat32(off + 12, true);
-    const oz = view.getFloat32(off + 16, true);
+  for (let g = 0; g < view.getUint16(6, true); g++) {
+    const nb = view.getUint32(off, true);
+    const ox = view.getFloat32(off + 4, true);
+    const oy = view.getFloat32(off + 8, true);
+    const oz = view.getFloat32(off + 12, true);
     const nameLen = view.getUint8(off + 20);
     const name = decoder.decode(new Uint8Array(buffer, off + 24, nameLen));
-    const vertOff = off + 24 + nameLen;
-    const idxOff = vertOff + nv * 12;
+    off += 24 + nameLen;
 
-    // Remap vertex indices into <=60000 vertex batches
-    const remap = new Int32Array(nv).fill(-1);
     const batches: Array<{ verts: Float32Array; indices: Uint16Array }> = [];
-    let curVerts: number[] = [];
-    let curIdx: number[] = [];
-
-    const pushVertex = (vi: number): number => {
-      let id = remap[vi];
-      if (id !== -1) return id;
-      if (curVerts.length / 9 >= 60000 && curVerts.length > 0) {
-        batches.push({ verts: new Float32Array(curVerts), indices: new Uint16Array(curIdx) });
-        curVerts = [];
-        curIdx = [];
-        remap.fill(-1);
+    for (let b = 0; b < nb; b++) {
+      const nv = view.getUint32(off, true);
+      const ni = view.getUint32(off + 4, true);
+      off += 8;
+      const verts = new Float32Array(nv * 9);
+      for (let v = 0; v < nv; v++) {
+        const base = off + v * 12;
+        const dst = v * 9;
+        verts[dst] = view.getInt16(base, true) / 100;
+        verts[dst + 1] = view.getInt16(base + 2, true) / 100;
+        verts[dst + 2] = view.getInt16(base + 4, true) / 100;
+        verts[dst + 3] = (view.getUint8(base + 6) - 128) / 127;
+        verts[dst + 4] = (view.getUint8(base + 7) - 128) / 127;
+        verts[dst + 5] = (view.getUint8(base + 8) - 128) / 127;
+        verts[dst + 6] = view.getUint8(base + 9) / 255;
+        verts[dst + 7] = view.getUint8(base + 10) / 255;
+        verts[dst + 8] = view.getUint8(base + 11) / 255;
       }
-      const b = vertOff + vi * 12;
-      const dst = curVerts.length;
-      curVerts.push(
-        view.getInt16(b, true) / 100,
-        view.getInt16(b + 2, true) / 100,
-        view.getInt16(b + 4, true) / 100,
-        (view.getUint8(b + 6) - 128) / 127,
-        (view.getUint8(b + 7) - 128) / 127,
-        (view.getUint8(b + 8) - 128) / 127,
-        view.getUint8(b + 9) / 255,
-        view.getUint8(b + 10) / 255,
-        view.getUint8(b + 11) / 255,
-      );
-      id = dst / 9;
-      remap[vi] = id;
-      return id;
-    };
-
-    for (let i = 0; i + 2 < ni; i += 3) {
-      const a = view.getUint32(idxOff + i * 4, true);
-      const b = view.getUint32(idxOff + (i + 1) * 4, true);
-      const c = view.getUint32(idxOff + (i + 2) * 4, true);
-      // Ensure all three fit in current 16-bit batch before pushing
-      const pending = [a, b, c].filter((v) => remap[v] === -1).length;
-      if (curVerts.length / 9 + pending > 60000 && curVerts.length > 0) {
-        batches.push({ verts: new Float32Array(curVerts), indices: new Uint16Array(curIdx) });
-        curVerts = [];
-        curIdx = [];
-        remap.fill(-1);
-      }
-      curIdx.push(pushVertex(a), pushVertex(b), pushVertex(c));
-    }
-    if (curIdx.length > 0) {
-      batches.push({ verts: new Float32Array(curVerts), indices: new Uint16Array(curIdx) });
+      off += nv * 12;
+      const indices = new Uint16Array(ni);
+      for (let i = 0; i < ni; i++) indices[i] = view.getUint16(off + i * 2, true);
+      off += ni * 2;
+      batches.push({ verts, indices });
     }
     out.push({ name, batches, ox, oy, oz });
-    off = idxOff + ni * 4;
   }
   return out;
 }
@@ -375,6 +356,58 @@ export function DssCampus3D({
   const [labels, setLabels] = useState<ProjectedLabel[]>([]);
   const [glError, setGlError] = useState<string | null>(null);
   const [modelReady, setModelReady] = useState(false);
+  const [floorLoading, setFloorLoading] = useState(false);
+  const floorPromisesRef = useRef<Map<string, Promise<void>>>(new Map());
+  const glReadyRef = useRef(false);
+
+  const scheduleRef = useRef<() => void>(() => {});
+
+  const uploadGroup = useCallback((g: { name: string; batches: Array<{ verts: Float32Array; indices: Uint16Array }>; ox: number; oy: number; oz: number }) => {
+    const gl = glRef.current;
+    if (!gl) return;
+    const existing = groupMeshesRef.current.get(g.name);
+    if (existing) {
+      existing.forEach((m) => { if (m.vbo) gl.deleteBuffer(m.vbo); if (m.ibo) gl.deleteBuffer(m.ibo); });
+    }
+    const gpuList: GpuMesh[] = [];
+    for (const b of g.batches) {
+      const vbo = gl.createBuffer();
+      gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
+      gl.bufferData(gl.ARRAY_BUFFER, b.verts, gl.STATIC_DRAW);
+      const ibo = gl.createBuffer();
+      gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, ibo);
+      gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, b.indices, gl.STATIC_DRAW);
+      gpuList.push({ vbo, ibo, count: b.indices.length, ox: g.ox, oy: g.oy, oz: g.oz });
+    }
+    groupMeshesRef.current.set(g.name, gpuList);
+  }, []);
+
+  const ensureFloorLoaded = useCallback((segIndex: number, floor: number) => {
+    const key = `int_${INTERIOR_KEYS[segIndex]}_f${floor}`;
+    if (groupMeshesRef.current.has(key)) {
+      scheduleRef.current();
+      return;
+    }
+    const existingPromise = floorPromisesRef.current.get(key);
+    setFloorLoading(true);
+    const p = existingPromise || (async () => {
+      const url = floorAssetUrl(segIndex, floor);
+      const r = await fetch(url);
+      if (!r.ok) throw new Error(`HTTP ${r.status}`);
+      const buf = await r.arrayBuffer();
+      const decoded = decodeQscnV5(buf);
+      decoded.forEach((g) => uploadGroup(g));
+    })();
+    floorPromisesRef.current.set(key, p);
+    p.then(() => {
+      if (!glReadyRef.current) return;
+      setFloorLoading(false);
+      scheduleRef.current();
+    }).catch(() => {
+      floorPromisesRef.current.delete(key);
+      setFloorLoading(false);
+    });
+  }, [uploadGroup]);
 
   const stateRef = useRef({ floorGroups, selectedSeg, selectedFloor });
   stateRef.current = { floorGroups, selectedSeg, selectedFloor };
@@ -597,16 +630,19 @@ export function DssCampus3D({
   const scheduleDraw = useCallback(() => {
     window.requestAnimationFrame(drawFrame);
   }, [drawFrame]);
+  scheduleRef.current = scheduleDraw;
 
-  // Smooth camera transition when selection changes.
+  // Smooth camera transition and lazy-load interior floor package when selection changes.
   useEffect(() => {
     if (selectedSeg !== null && selectedFloor !== null) {
       targetCamRef.current = FOCUS_VIEW(selectedSeg, selectedFloor);
+      if (modelReady) ensureFloorLoaded(selectedSeg, selectedFloor);
     } else {
       targetCamRef.current = { ...DEFAULT_VIEW };
+      setFloorLoading(false);
     }
     scheduleDraw();
-  }, [selectedSeg, selectedFloor, scheduleDraw]);
+  }, [selectedSeg, selectedFloor, modelReady, ensureFloorLoaded, scheduleDraw]);
 
   useEffect(() => {
     scheduleDraw();
@@ -633,29 +669,16 @@ export function DssCampus3D({
     lineBufRef.current = gl.createBuffer();
 
     let cancelled = false;
-    fetch(campusMeshUrl)
+    fetch(campusShellUrl)
       .then((r) => {
         if (!r.ok) throw new Error(`HTTP ${r.status}`);
         return r.arrayBuffer();
       })
       .then((buf) => {
         if (cancelled) return;
-        const decoded = decodeMeshes(buf);
-        const map = new Map<string, GpuMesh[]>();
-        for (const g of decoded) {
-          const gpuList: GpuMesh[] = [];
-          for (const b of g.batches) {
-            const vbo = gl.createBuffer();
-            gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
-            gl.bufferData(gl.ARRAY_BUFFER, b.verts, gl.STATIC_DRAW);
-            const ibo = gl.createBuffer();
-            gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, ibo);
-            gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, b.indices, gl.STATIC_DRAW);
-            gpuList.push({ vbo, ibo, count: b.indices.length, ox: g.ox, oy: g.oy, oz: g.oz });
-          }
-          map.set(g.name, gpuList);
-        }
-        groupMeshesRef.current = map;
+        const decoded = decodeQscnV5(buf);
+        for (const g of decoded) uploadGroup(g);
+        glReadyRef.current = true;
         setModelReady(true);
         drawFrame();
       })
@@ -916,6 +939,11 @@ export function DssCampus3D({
         {!modelReady && !glError ? (
           <div className="absolute inset-0 flex items-center justify-center text-sm text-muted-foreground">正在加载教学楼 3D 模型…</div>
         ) : null}
+        {modelReady && floorLoading && selectedSeg !== null && selectedFloor !== null ? (
+          <div className="pointer-events-none absolute left-3 top-14 rounded-md bg-background/95 px-3 py-1.5 text-xs text-foreground shadow">
+            正在加载本层室内与课桌椅模型…
+          </div>
+        ) : null}
       </div>
 
       <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border bg-white/90 px-3 py-2.5">
@@ -952,7 +980,7 @@ export function DssCampus3D({
             </div>
           ))}
         </div>
-        <span className="hidden text-xs text-muted-foreground lg:inline">官方建筑数据 · 西侧连廊串联三段 · 南排教室 / 北排办公</span>
+        <span className="hidden text-xs text-muted-foreground lg:inline">真实建模精细还原 · 含教室课桌椅黑板与内部楼梯 · 西侧连廊串联三段</span>
       </div>
     </div>
   );
