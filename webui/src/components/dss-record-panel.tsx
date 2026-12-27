@@ -3,6 +3,7 @@ import { Circle, Download, RefreshCw, Square, Trash2 } from "lucide-react";
 
 import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
+import { useAuth } from "@/store/auth";
 
 interface CamLike {
   id: string;
@@ -303,6 +304,7 @@ function WebDavSettings() {
 }
 
 export function DssRecordPanel({ cameras }: { cameras: CamLike[] }) {
+  const isAdmin = useAuth((s) => s.role === "admin");
   const [tasks, setTasks] = useState<RecordTask[]>([]);
   const [files, setFiles] = useState<RecordFile[]>([]);
   const [selected, setSelected] = useState<string>("");
@@ -425,7 +427,7 @@ export function DssRecordPanel({ cameras }: { cameras: CamLike[] }) {
         ) : null}
       </section>
 
-      <WebDavSettings />
+      {isAdmin ? <WebDavSettings /> : null}
 
       {playSrc ? (
         <section className="rounded-xl border border-border bg-card p-3 space-y-2">

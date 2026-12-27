@@ -257,14 +257,30 @@ async def require_console_access(request: Request) -> dict:
     method = (request.method or "GET").upper()
     feature = _feature_for_request(request)
     perms = set(user_payload.get("permissions") or [])
+    parts = [p for p in (request.url.path or "").split("/") if p]
+    rel = parts[2:] if len(parts) >= 2 and parts[0] == "api" else parts
+
+    # WebDAV storage credentials/settings stay admin-only even though their read is GET.
+    is_dss_webdav_cfg = len(rel) >= 3 and rel[:3] == ["dss", "record", "webdav"]
+    if is_dss_webdav_cfg:
+        raise forbidden("WebDAV 存储配置仅限管理员操作")
 
     if method not in ("GET", "HEAD", "OPTIONS"):
         # Self-service password change re-verifies the current password inside auth.py.
         if (request.url.path or "").endswith("/auth/password"):
             return user_payload
+        # DSS recording control & file cleanup are open to accounts granted the dss feature.
+        if "dss" in perms and feature == "dss":
+            if method == "POST" and rel in (["dss", "record", "start"], ["dss", "record", "stop"]):
+                return user_payload
+            if (
+                method == "DELETE"
+                and len(rel) == 4
+                and rel[:3] == ["dss", "record", "files"]
+                and bool(rel[3])
+            ):
+                return user_payload
         # Read-only file listing / search / stat uses POST /devices/{uid}/files/op.
-        parts = [p for p in (request.url.path or "").split("/") if p]
-        rel = parts[2:] if len(parts) >= 2 and parts[0] == "api" else parts
         is_files_op = len(rel) == 4 and rel[0] == "devices" and rel[2] == "files" and rel[3] == "op"
         if is_files_op and ("wall" in perms or "transfers" in perms):
             try:
