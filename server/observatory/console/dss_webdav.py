@@ -355,8 +355,8 @@ class WebDavStorage:
         headers: dict[str, str] = {}
         if range_header and not download:
             headers["Range"] = range_header
-        req = client.build_request("GET", self._remote_url(name), headers=headers, auth=self._auth())
-        resp = await client.send(req, stream=True)
+        req = client.build_request("GET", self._remote_url(name), headers=headers)
+        resp = await client.send(req, stream=True, auth=self._auth())
         if resp.status_code >= 400:
             await resp.aclose()
             await client.aclose()
