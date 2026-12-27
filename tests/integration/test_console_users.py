@@ -153,7 +153,6 @@ def test_user_grants_and_isolation(tmp_path: Path, monkeypatch) -> None:
                 "/api/v1/auth/login", json={"username": "teacher_li", "password": pw_li_new}
             )
             assert vlogin3.status_code == 200
-            vh3 = {"Authorization": f"Bearer {vlogin3.json()['data']['token']}"}
 
             new_admin_pw = secrets.token_urlsafe(16)
             cpw = admin.post(
