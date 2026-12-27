@@ -79,7 +79,7 @@ export function DssPage() {
   const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [activeId, setActiveId] = useState<string | null>(null);
-  const [quality, setQuality] = useState<Quality>(() => "low");
+  const [quality, setQuality] = useState<Quality>(() => (isWatch ? "low" : "mid"));
   const [preferredMode, setMode] = useState<Mode>(() => supportsDssMse() ? "hd-low" : "mjpeg");
   const mode = isWatch ? "mjpeg" : preferredMode;
   const [viewMode, setViewMode] = useState<CampusViewMode>(() => defaultCampusView(isWatch));

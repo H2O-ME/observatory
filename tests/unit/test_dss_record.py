@@ -86,7 +86,7 @@ def test_recorder_lifecycle_writes_and_lists_files(tmp_path: Path, monkeypatch) 
                 mgr._remux_queue.get_nowait()
         captured = []
 
-        def fake_enqueue(vp, ap, out_name, label):
+        def fake_enqueue(vp, ap, out_name, label, has_real_audio=None):
             captured.append((vp, ap, out_name, label))
 
         mgr._enqueue_remux = fake_enqueue  # type: ignore[method-assign]
@@ -160,5 +160,138 @@ def test_webdav_config_validation_and_local_removal(tmp_path: Path, monkeypatch)
         assert not fpath.exists(), "uploaded segment should be removed from local disk"
         assert store.remote_files()[0]["size_bytes"] == 4096
         await store.close()
+
+    asyncio.run(run())
+
+
+def _box(typ: bytes, payload: bytes) -> bytes:
+    import struct
+
+    return struct.pack(">I", 8 + len(payload)) + typ + payload
+
+
+def test_strip_extra_init_and_archive_cmd(tmp_path: Path) -> None:
+    ftyp = _box(b"ftyp", b"isom\x00\x00\x00\x00")
+    moov = _box(b"moov", b"\x00" * 16)
+    moof = _box(b"moof", b"\x11" * 8)
+    mdat = _box(b"mdat", b"\x22" * 32)
+    init = ftyp + moov
+    frag = moof + mdat
+    assert rec._strip_extra_init(init + frag, has_header=False) == init + frag
+    assert rec._strip_extra_init(init + frag, has_header=True) == frag
+    assert rec._strip_extra_init(frag, has_header=True) == frag
+
+    mgr = rec.DssRecorderManager()
+    cmd = mgr._archive_cmd("ffmpeg", tmp_path / "v.part", tmp_path / "a.part", True, tmp_path / "o.mp4")
+    s = " ".join(cmd)
+    assert "-c:v libx264" in s and "-maxrate 700k" in s and "scale=1280" in s
+    assert "-c:v copy" not in s and "-b:a 32k" in s and "apad" in s
+
+    silent_cmd = mgr._archive_cmd("ffmpeg", tmp_path / "v.part", None, False, tmp_path / "o.mp4")
+    assert "-c:a" not in " ".join(silent_cmd)
+
+
+def test_audio_stall_reconnects_independently(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setattr(rec, "AUDIO_STALL_RECONNECT_S", 0.6)
+    monkeypatch.setattr(rec, "AUDIO_GAP_FILL_AFTER_S", 0.3)
+    monkeypatch.setattr(rec, "SEGMENT_SECONDS", 2.0)
+
+    class FakeHub:
+        header = b"MOOV-INIT"
+
+        def __init__(self) -> None:
+            self.subs: list[asyncio.Queue] = []
+
+        async def add_subscriber(self) -> asyncio.Queue:
+            q: asyncio.Queue = asyncio.Queue()
+            self.subs.append(q)
+            return q
+
+        async def remove_subscriber(self, q: asyncio.Queue) -> None:
+            if q in self.subs:
+                self.subs.remove(q)
+
+    vhub = FakeHub()
+    audio_subscribers: list[asyncio.Queue] = []
+
+    async def fake_acquire_video(cid, mode, q, settings):
+        assert q == "hd"  # 720p recording source
+        return vhub, await vhub.add_subscriber()
+
+    async def fake_acquire_audio(cid, settings):
+        h = FakeHub()
+        h.header = b""
+        q = await h.add_subscriber()
+        audio_subscribers.append(q)
+        if len(audio_subscribers) == 1:
+            q.put_nowait(b"\x01\x02" * 2000)
+        else:
+            q.put_nowait(b"\x03\x04" * 8000)
+        return h, q
+
+    monkeypatch.setattr(rec, "acquire_hub", fake_acquire_video)
+    monkeypatch.setattr(rec, "acquire_audio_hub", fake_acquire_audio)
+
+    async def run() -> None:
+        mgr = rec.DssRecorderManager()
+
+        async def _noop_worker() -> None:
+            await asyncio.Event().wait()
+
+        mgr._run_remux_worker = _noop_worker  # type: ignore[method-assign]
+        mgr.init(SimpleNamespace(data_dir=tmp_path))
+        captured: list = []
+
+        def fake_enqueue(vp, ap, out_name, label, has_real_audio=None):
+            captured.append((vp, ap, out_name, label, has_real_audio))
+
+        mgr._enqueue_remux = fake_enqueue  # type: ignore[method-assign]
+        t = mgr.start("1000043$1$0$0", "1-301")
+
+        async def feed_video() -> None:
+            vhub.subs[0].put_nowait(b"MOOV-INIT")
+            while not t.stopping:
+                for q in list(vhub.subs):
+                    q.put_nowait(_box(b"moof", b"\x11" * 8) + _box(b"mdat", b"\x22" * 400))
+                await asyncio.sleep(0.05)
+
+        feeder = asyncio.create_task(feed_video())
+        try:
+            await asyncio.sleep(1.4)
+            assert len(audio_subscribers) >= 2, f"expected audio reconnect, got {len(audio_subscribers)}"
+            assert t.state == "recording" and t.last_error == ""
+        finally:
+            await mgr.stop("1000043$1$0$0")
+            feeder.cancel()
+            await mgr.close()
+        assert captured, "expected a recorded segment"
+
+    asyncio.run(run())
+
+
+def test_acquire_audio_hub_never_reuses_stopping_remote_hub(monkeypatch) -> None:
+    from observatory.console import dss as dss_mod
+    from observatory.console import dss_relay
+
+    monkeypatch.setattr(dss_relay.manager, "lanes", {1: object()})
+    monkeypatch.setattr(dss_relay.manager, "send_stream_cmd", lambda *a, **k: None)
+    dss_relay.manager.hubs.clear()
+    dss_mod._audio_hubs.clear()
+
+    dead = dss_relay.RemoteHub("1000043$1$0$0", "audio", "mid", dss_relay.manager)
+    dead._stopping = True
+    dss_mod._audio_hubs["1000043$1$0$0"] = dead
+    dss_relay.manager.hubs[("1000043$1$0$0", "audio", "mid")] = dead
+
+    async def run() -> None:
+        hub, q = await dss_mod.acquire_audio_hub("1000043$1$0$0", None)
+        assert hub is not dead
+        assert isinstance(hub, dss_relay.RemoteHub)
+        assert hub._stopping is False
+        await hub.remove_subscriber(q)
+        hub.stop()
+        dss_mod._audio_hubs.clear()
+        dss_relay.manager.hubs.clear()
+        dss_relay.manager.lanes.clear()
 
     asyncio.run(run())

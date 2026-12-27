@@ -282,11 +282,13 @@ class WebDavStorage:
             try:
                 if not self.enabled or not path.is_file():
                     continue
+                marker = path.with_suffix("").as_posix() + ".audio"
                 meta = {
                     "name": path.name,
                     "size_bytes": path.stat().st_size,
                     "started_at_ms": path.stat().st_mtime_ns // 1_000_000,
                     "remote": True,
+                    "has_audio": Path(marker).exists(),
                     "uploaded_at_ms": int(time.time() * 1000),
                 }
                 done = False

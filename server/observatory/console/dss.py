@@ -1240,20 +1240,58 @@ class StreamHub:
 _hubs: dict[tuple[str, str, str], Any] = {}
 
 
+def _hub_task_dead(hub: Any) -> bool:
+    """True if the hub's worker exited or hub is stopping (will never push again)."""
+    if getattr(hub, "_stopping", False):
+        return True
+    t = getattr(hub, "task", None)
+    return t is not None and t.done()
+
+
+def _discard_dead_hub(hub: Any, relay_mgr: Any) -> None:
+    """Detach a dead hub locally WITHOUT broadcasting stream 'stop' to the school.
+
+    The replacement hub immediately sends its own 'start'; a late 'stop' from the
+    retired hub would shorten the lease of the fresh encoder on the agent.
+    """
+    from .dss_relay import RemoteHub  # noqa: PLC0415
+
+    with contextlib.suppress(Exception):
+        if isinstance(hub, RemoteHub):
+            hub.mgr._forget(hub)
+            t = hub.task
+            if t is not None and not t.done():
+                t.cancel()
+        elif hasattr(hub, "_kill"):
+            hub._kill()
+        else:
+            t = getattr(hub, "task", None)
+            if t is not None and not t.done():
+                t.cancel()
+
+
 async def acquire_hub(cid: str, mode: str, quality: str, settings: Any) -> tuple[Any, asyncio.Queue[bytes]]:
     from .dss_relay import RemoteHub, manager as relay_mgr  # noqa: PLC0415
 
     key = (cid, mode, quality)
     for k in list(_hubs):
         h = _hubs[k]
-        if h.ref_count == 0 and (h.task is None or h.task.done()):
-            h.stop() if hasattr(h, "stop") and h.ref_count == 0 else None
+        if _hub_task_dead(h):
+            _discard_dead_hub(h, relay_mgr)
+            _hubs.pop(k, None)
+        elif h.ref_count == 0 and (h.task is None or h.task.done()):
+            _discard_dead_hub(h, relay_mgr)
             _hubs.pop(k, None)
     hub = _hubs.get(key)
     if hub is not None and isinstance(hub, RemoteHub) and not relay_mgr.online:
         with contextlib.suppress(Exception):
             hub.stop()
         _hubs.pop(key, None)
+        hub = None
+    if hub is not None and _hub_task_dead(hub):
+        _discard_dead_hub(hub, relay_mgr)
+        _hubs.pop(key, None)
+        relay_mgr.hubs.pop(key, None) if isinstance(hub, RemoteHub) else None
         hub = None
     if hub is None:
         if relay_mgr.online:
@@ -1428,21 +1466,28 @@ async def acquire_audio_hub(cid: str, settings: Any) -> tuple[Any, asyncio.Queue
 
     for k in list(_audio_hubs):
         h = _audio_hubs[k]
-        if h.ref_count == 0 and (h.task is None or h.task.done()):
-            if hasattr(h, "_kill"):
-                h._kill()
-            else:
-                h.stop()
+        if _hub_task_dead(h) or (h.ref_count == 0 and (h.task is None or h.task.done())):
+            _discard_dead_hub(h, relay_mgr)
             _audio_hubs.pop(k, None)
     hub = _audio_hubs.get(cid)
     if isinstance(hub, RemoteHub) and not relay_mgr.online:
         hub.stop()
         _audio_hubs.pop(cid, None)
         hub = None
+    if hub is not None and _hub_task_dead(hub):
+        _discard_dead_hub(hub, relay_mgr)
+        _audio_hubs.pop(cid, None)
+        if isinstance(hub, RemoteHub):
+            relay_mgr.hubs.pop((cid, "audio", "mid"), None)
+        hub = None
     if hub is None:
         if relay_mgr.online:
             key = (cid, "audio", "mid")
             hub = relay_mgr.hubs.get(key)
+            if hub is not None and _hub_task_dead(hub):
+                _discard_dead_hub(hub, relay_mgr)
+                relay_mgr.hubs.pop(key, None)
+                hub = None
             if hub is None:
                 hub = RemoteHub(cid, "audio", "mid", relay_mgr)
                 relay_mgr.hubs[key] = hub
@@ -1786,7 +1831,7 @@ async def dss_record_start(request: Request) -> dict[str, Any]:
     cid = str(body.get("cid") or "")
     if not CHANNEL_ID_RE.match(cid):
         raise AppError.bad_request("通道 ID 不合法")
-    quality = str(body.get("quality") or "mid")
+    quality = str(body.get("quality") or "hd")
     labels = _camera_labels(request)
     try:
         task = rec_mgr.start(cid, labels.get(cid, cid), quality)

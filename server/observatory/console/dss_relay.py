@@ -68,6 +68,9 @@ class RemoteHub:
             self._idle = None
         if self.task is None or self.task.done():
             self._stopping = False
+            self._received_media = False
+            self._started_mono = time.monotonic()
+            self._last_media_mono = self._started_mono
             self.task = asyncio.create_task(self._run(), name=f"dss-relay-{self.mode}-{self.cid}")
         return q
 
@@ -191,6 +194,7 @@ class RemoteHub:
                 q.put_nowait(data)
 
     async def _run(self) -> None:
+        me = asyncio.current_task()
         self.mgr._register(self)
         self.pinned_agent = self.mgr.pick_agent_for(self.cid, self.mode, self.quality)
         self.mgr.send_stream_cmd("start", self.cid, self.mode, self.quality, pinned_agent=self.pinned_agent)
@@ -230,10 +234,14 @@ class RemoteHub:
             renew_task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await renew_task
-            if self.mgr.online:
-                self.mgr.send_stream_cmd("stop", self.cid, self.mode, self.quality, pinned_agent=self.pinned_agent)
-            self.mgr._forget(self)
-            self.subs.clear()
+            # If a newer generation already replaced self.task, skip sending stop
+            # so we never cut the fresh encoder's lease.
+            if self.task is me or self.task is None:
+                self._stopping = True
+                if self.mgr.online:
+                    self.mgr.send_stream_cmd("stop", self.cid, self.mode, self.quality, pinned_agent=self.pinned_agent)
+                self.mgr._forget(self)
+                self.subs.clear()
 
 
 class RelayManager:

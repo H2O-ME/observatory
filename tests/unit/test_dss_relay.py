@@ -96,8 +96,20 @@ def test_remote_hub_never_mixes_two_agents_and_resets_on_new_init() -> None:
         online = True
         lane_agents = {1: "agent-a"}
 
+        def __init__(self) -> None:
+            self.hubs: dict = {}
+
         def send_stream_cmd(self, cmd, cid, mode, q, **kw):
             sent_cmds.append({"cmd": cmd, "kw": kw})
+
+        def pick_agent_for(self, cid, mode, q, exclude=""):
+            return "agent-a"
+
+        def _register(self, hub):
+            self.hubs[hub.key] = hub
+
+        def _forget(self, hub):
+            self.hubs.pop(hub.key, None)
 
     async def run() -> None:
         mgr = _Mgr()

@@ -5,8 +5,11 @@ Recordings run inside the server container, subscribing to the shared hubs
 Adding a recording subscriber never creates an extra upstream camera pull per
 viewer and keeps recording after the user closes the page or switches tabs.
 
-Each task records 10-minute segments and remuxes to browser-playable MP4 (AAC
-audio, H.264 stream copy — no video re-encode) via ffmpeg in the background.
+Each task records 10-minute segments and remuxes to browser-playable MP4 via
+ffmpeg in the background: 720p H.264 re-encoded with offline-friendly settings
+(CRF 26 + hard maxrate 850k + AAC 32k) so archived video keeps 720p sharpness at
+roughly 40-60 MB per 10-minute segment (~0.8 MB per 10 s) instead of live-stream
+low-latency bitrates.
 """
 
 from __future__ import annotations
@@ -17,6 +20,7 @@ import logging
 import os
 import re
 import shutil
+import struct
 import time
 from pathlib import Path
 from typing import Any, IO
@@ -29,6 +33,11 @@ SEGMENT_SECONDS = 600.0  # 10 minutes per MP4
 MAX_ACTIVE_RECORDERS = 8
 MIN_FREE_BYTES = 3 * 1024 * 1024 * 1024  # stop new segments if <3 GB free
 RETENTION_MS = 7 * 24 * 3600 * 1000  # auto-purge segments older than 7 days
+
+PCM_BYTES_PER_SEC = 16000 * 2  # s16le mono 16kHz = 32,000 B/s
+AUDIO_STALL_RECONNECT_S = 10.0  # reconnect audio independently after 10 s without PCM
+AUDIO_GAP_FILL_AFTER_S = 3.0  # fill silence after 3 s audio outage to keep A/V in sync
+MIN_AUDIO_BYTES_FOR_TRACK = 16000  # >= 0.5 s of real PCM (excluding silence padding)
 
 SAFE_CID_RE = re.compile(r"^\d{4,12}(\$\d{1,3}){1,4}$")
 SAFE_FILE_RE = re.compile(r"^\d{13}_\d+-\d+-\d+-\d+\.mp4$")
@@ -73,14 +82,49 @@ def _unlink_inside(root: Path, filename: str, pattern: re.Pattern[str]) -> None:
     safe.unlink(missing_ok=True)
 
 
+def _strip_extra_init(chunk: bytes, has_header: bool) -> bytes:
+    """Drop ftyp/moov boxes when an init header was already written this segment.
+
+    An encoder restart pushes a fresh ftyp+moov mid-file; appending it verbatim
+    corrupts non-fragmented MP4 remuxing and bloats the file. Keep mdat/moof only.
+    """
+    if not has_header:
+        return chunk
+    out = bytearray()
+    pos = 0
+    n = len(chunk)
+    while pos + 8 <= n:
+        size = struct.unpack_from(">I", chunk, pos)[0]
+        typ = chunk[pos + 4 : pos + 8]
+        hdr_len = 8
+        if size == 1:
+            if pos + 16 > n:
+                break
+            size = struct.unpack_from(">Q", chunk, pos + 8)[0]
+            hdr_len = 16
+        elif size == 0:
+            size = n - pos
+        if size < hdr_len or pos + size > n:
+            # Partial or non-box tail: pass through unchanged so we never eat media data.
+            return bytes(out) + chunk[pos:]
+        if typ not in (b"ftyp", b"moov"):
+            out += chunk[pos : pos + size]
+        pos += size
+    if pos < n:
+        out += chunk[pos:]
+    return bytes(out)
+
+
 class RecorderTask:
-    def __init__(self, mgr: "DssRecorderManager", cid: str, label: str, quality: str = "mid") -> None:
+    def __init__(self, mgr: "DssRecorderManager", cid: str, label: str, quality: str = "hd") -> None:
         if not SAFE_CID_RE.fullmatch(cid):
             raise ValueError("invalid channel id")
         self.mgr = mgr
         self.cid = cid
         self.label = label
-        self.quality = quality
+        # Live viewing quality stays independent; recording pulls 720p ("hd") source
+        # and compresses on archive so 720p clarity is preserved at low file size.
+        self.quality = "hd" if quality in ("mid", "hd") else quality
         self.started_at_ms = int(time.time() * 1000)
         self.stopping = False
         self.task: asyncio.Task[None] | None = None
@@ -108,104 +152,209 @@ class RecorderTask:
 
     async def run(self) -> None:
         settings = self.mgr.settings
-        vhub = None
-        vq = None
-        ah = None
-        aq = None
+        vhub = vq = ah = aq = None
         v_file: IO[bytes] | None = None
         a_file: IO[bytes] | None = None
         seg_start_ms = 0
         seg_vbytes = 0
+        seg_pcm_real = 0  # real (non-silence) PCM bytes in this segment
         seg_started_mono = 0.0
+        last_pcm_mono = time.monotonic()
+        last_audio_retry_mono = 0.0
+        next_v_retry_mono = 0.0
         header = b""
         root = self.mgr.rec_dir
 
+        async def drop_video() -> None:
+            nonlocal vhub, vq
+            if vhub is not None and vq is not None:
+                with contextlib.suppress(Exception):
+                    await vhub.remove_subscriber(vq)
+            vhub, vq = None, None
+
+        async def drop_audio() -> None:
+            nonlocal ah, aq
+            if ah is not None and aq is not None:
+                with contextlib.suppress(Exception):
+                    await ah.remove_subscriber(aq)
+            ah, aq = None, None
+
+        async def open_segment(now_m: float, first_data: bytes | None = None) -> bool:
+            nonlocal v_file, a_file, seg_start_ms, seg_vbytes, seg_pcm_real, seg_started_mono, header
+            if not self.mgr.check_disk_ok():
+                self.state = "error"
+                self.last_error = "磁盘剩余空间不足，暂停录制"
+                return False
+            self.state = "recording"
+            init = header or (vhub.header if vhub is not None else b"") or b""
+            if not init and first_data and b"moov" in first_data[:512]:
+                init = first_data
+            if not init:
+                return False
+            seg_start_ms = int(time.time() * 1000)
+            seg_started_mono = now_m
+            header = init
+            vn, an, _ = self._names(seg_start_ms)
+            v_file = _open_part_file(root, vn, PART_V_RE)
+            a_file = _open_part_file(root, an, PART_A_RE)
+            v_file.write(init)
+            seg_vbytes = len(init)
+            seg_pcm_real = 0
+            if first_data and first_data != init:
+                body = _strip_extra_init(first_data, has_header=True)
+                v_file.write(body)
+                seg_vbytes += len(body)
+            return True
+
         async def close_segment(remux: bool = True) -> None:
-            nonlocal v_file, a_file, seg_vbytes
+            nonlocal v_file, a_file, seg_start_ms, seg_vbytes, seg_pcm_real, header
             for f in (v_file, a_file):
                 if f is not None:
                     with contextlib.suppress(Exception):
                         f.close()
-            v_file = None
-            a_file = None
+            v_file = a_file = None
             if seg_start_ms:
                 vn, an, out_name = self._names(seg_start_ms)
                 vp = _safe_child(root, vn, PART_V_RE)
                 ap = _safe_child(root, an, PART_A_RE)
                 if vp.exists() and seg_vbytes > 1024 and remux:
-                    self.mgr._enqueue_remux(vp, ap if ap.exists() else None, out_name, self.cid)
+                    self.mgr._enqueue_remux(
+                        vp, ap if ap.exists() else None, out_name, self.cid, seg_pcm_real >= MIN_AUDIO_BYTES_FOR_TRACK
+                    )
                 else:
                     _unlink_inside(root, vn, PART_V_RE)
                     _unlink_inside(root, an, PART_A_RE)
                     if remux:
                         self.mgr.segments_note(self.cid)
             seg_vbytes = 0
+            seg_pcm_real = 0
+            seg_start_ms = 0
+            header = b""
+
+        async def reconnect_video() -> None:
+            nonlocal next_v_retry_mono
+            # Roll segment (new encoder => new moov) but keep audio subscription alive.
+            await close_segment(remux=True)
+            await drop_video()
+            await asyncio.sleep(1.5)
+            if self.stopping:
+                return
+            next_v_retry_mono = time.monotonic() + 8.0
+            try:
+                vhub_new, vq_new = await acquire_hub(self.cid, "mp4", self.quality, settings)
+            except Exception as exc:  # noqa: BLE001
+                self.last_error = f"视频重连失败: {exc}"[:200]
+                log.warning("dss recorder video reacquire failed cid=%s: %s", self.cid, exc)
+                return
+            nonlocal vhub, vq
+            vhub, vq = vhub_new, vq_new
 
         try:
-            vhub, vq = await acquire_hub(self.cid, "mp4", self.quality, settings)
-            ah, aq = await acquire_audio_hub(self.cid, settings)
-            self.state = "recording"
+            try:
+                vhub, vq = await acquire_hub(self.cid, "mp4", self.quality, settings)
+            except Exception as exc:  # noqa: BLE001
+                log.warning("dss recorder initial video acquire failed cid=%s: %s", self.cid, exc)
+                next_v_retry_mono = time.monotonic() + 8.0
+            try:
+                ah, aq = await acquire_audio_hub(self.cid, settings)
+                last_pcm_mono = time.monotonic()
+            except Exception as exc:  # noqa: BLE001
+                log.warning("dss recorder initial audio acquire failed cid=%s: %s", self.cid, exc)
+
             while not self.stopping:
                 now_m = time.monotonic()
-                if seg_start_ms == 0 or (now_m - seg_started_mono >= SEGMENT_SECONDS and seg_vbytes > 1024):
+
+                video_end = False
+                data: bytes | None = None
+                if vq is None:
+                    if now_m >= next_v_retry_mono:
+                        next_v_retry_mono = now_m + 8.0
+                        try:
+                            vhub, vq = await acquire_hub(self.cid, "mp4", self.quality, settings)
+                            self.last_error = ""
+                        except Exception as exc:  # noqa: BLE001
+                            log.debug("dss recorder video acquire retry failed cid=%s: %s", self.cid, exc)
+                    await asyncio.sleep(0.25)
+                elif seg_start_ms and now_m - seg_started_mono >= SEGMENT_SECONDS and seg_vbytes > 1024:
                     await close_segment(remux=True)
-                    if not self.mgr.check_disk_ok():
-                        self.state = "error"
-                        self.last_error = "磁盘剩余空间不足，暂停录制"
-                        await asyncio.sleep(30)
-                        self.state = "recording"
-                        continue
-                    seg_start_ms = int(time.time() * 1000)
-                    seg_started_mono = now_m
-                    vn, an, _ = self._names(seg_start_ms)
-                    v_file = _open_part_file(root, vn, PART_V_RE)
-                    a_file = _open_part_file(root, an, PART_A_RE)
-                    header = b""
-                    seg_vbytes = 0
+                    with contextlib.suppress(TimeoutError):
+                        data = await asyncio.wait_for(vq.get(), timeout=0.25)
+                else:
+                    with contextlib.suppress(TimeoutError):
+                        data = await asyncio.wait_for(vq.get(), timeout=0.25)
 
-                try:
-                    data = await asyncio.wait_for(vq.get(), timeout=0.5)
-                except TimeoutError:
-                    data = None
-
-                if data is not None:
-                    if not data:
+                now_m = time.monotonic()
+                if data == b"":
+                    video_end = True
+                elif data:
+                    is_init = b"moov" in data[:512]
+                    if v_file is None:
+                        await open_segment(now_m, first_data=data if is_init else None)
+                        if v_file is not None and not is_init:
+                            body = _strip_extra_init(data, has_header=True)
+                            v_file.write(body)
+                            seg_vbytes += len(body)
+                    elif is_init and data != header:
+                        # Encoder restarted with a different init segment: roll a fresh
+                        # segment so every MP4 has exactly one coherent moov.
                         await close_segment(remux=True)
-                        seg_start_ms = 0
-                        with contextlib.suppress(Exception):
-                            if vhub is not None and vq is not None:
-                                await vhub.remove_subscriber(vq)
-                        vhub, vq = None, None
-                        if ah is not None and aq is not None:
-                            with contextlib.suppress(Exception):
-                                await ah.remove_subscriber(aq)
-                        ah, aq = None, None
-                        await asyncio.sleep(2.0)
-                        if self.stopping:
+                        header = data
+                        await open_segment(now_m)
+                    elif data != header:
+                        body = _strip_extra_init(data, has_header=True)
+                        if body:
+                            v_file.write(body)
+                            seg_vbytes += len(body)
+                elif v_file is None and ((vhub.header if vhub is not None else b"") or b""):
+                    await open_segment(now_m)
+
+                # Drain audio into the current segment and keep audio wall-clock aligned.
+                # Note: b"" on the audio queue is an AudioHub "silent right now" heartbeat
+                # (NOT a disconnect), so never reconnect on it — only on real PCM stall.
+                now_m = time.monotonic()
+                if v_file is not None and a_file is not None and seg_start_ms:
+                    for _ in range(512):
+                        if aq is None:
                             break
-                        vhub, vq = await acquire_hub(self.cid, "mp4", self.quality, settings)
-                        ah, aq = await acquire_audio_hub(self.cid, settings)
-                        continue
-                    if v_file is not None:
-                        if not (header and data == header):
-                            if vhub.header and not header:
-                                header = vhub.header
-                            v_file.write(data)
-                            seg_vbytes += len(data)
+                        try:
+                            pcm = aq.get_nowait()
+                        except asyncio.QueueEmpty:
+                            break
+                        if not pcm:
+                            continue
+                        a_file.write(pcm)
+                        seg_pcm_real += len(pcm)
+                        last_pcm_mono = now_m
 
-                if a_file is not None and aq is not None:
-                    written_a = 0
+                    # Fill silence for audio outages so later speech never shifts earlier.
+                    target_a_bytes = int(max(0.0, now_m - seg_started_mono) * PCM_BYTES_PER_SEC)
+                    if (now_m - last_pcm_mono) >= AUDIO_GAP_FILL_AFTER_S and a_file.tell() < target_a_bytes:
+                        pad = min(target_a_bytes - a_file.tell(), int(5 * PCM_BYTES_PER_SEC))
+                        a_file.write(b"\x00" * pad)
 
-                    def drain_audio() -> None:
-                        nonlocal written_a
-                        for _ in range(64):
-                            pcm = aq.get_nowait()  # raises QueueEmpty when drained
-                            if pcm:
-                                a_file.write(pcm)
-                                written_a += 1
+                    # Audio independent watchdog: real PCM has not arrived for 10s.
+                    audio_stalled = (now_m - last_pcm_mono) >= AUDIO_STALL_RECONNECT_S
+                    if audio_stalled and now_m - last_audio_retry_mono >= 5.0:
+                        last_audio_retry_mono = now_m
+                        log.info("dss recorder reconnecting audio cid=%s (PCM stalled >=%.0fs)", self.cid, AUDIO_STALL_RECONNECT_S)
+                        await drop_audio()
+                        try:
+                            ah, aq = await acquire_audio_hub(self.cid, settings)
+                            if aq is not None:
+                                for _ in range(200):
+                                    try:
+                                        aq.get_nowait()
+                                    except asyncio.QueueEmpty:
+                                        break
+                            # Keep last_pcm_mono from the last real PCM chunk so silence
+                            # padding stays continuous until fresh PCM actually arrives.
+                        except Exception as exc:  # noqa: BLE001
+                            log.debug("dss recorder audio acquire retry failed cid=%s: %s", self.cid, exc)
+                            last_pcm_mono = now_m
 
-                    with contextlib.suppress(asyncio.QueueEmpty):
-                        drain_audio()
+                if video_end:
+                    log.info("dss recorder video ended/reset cid=%s, reconnecting video only", self.cid)
+                    await reconnect_video()
         except asyncio.CancelledError:
             raise
         except Exception as exc:  # noqa: BLE001
@@ -214,12 +363,8 @@ class RecorderTask:
             log.warning("dss recorder task %s stopped with error: %s", self.cid, exc)
         finally:
             await close_segment(remux=True)
-            if vhub is not None and vq is not None:
-                with contextlib.suppress(Exception):
-                    await vhub.remove_subscriber(vq)
-            if ah is not None and aq is not None:
-                with contextlib.suppress(Exception):
-                    await ah.remove_subscriber(aq)
+            await drop_video()
+            await drop_audio()
             self.mgr.segments_note(self.cid)
 
 
@@ -228,7 +373,7 @@ class DssRecorderManager:
         self.settings: Any = None
         self.rec_dir = Path("/data/dss-recordings")
         self._tasks: dict[str, RecorderTask] = {}
-        self._remux_queue: asyncio.Queue[tuple[Path, Path | None, str, str]] | None = None
+        self._remux_queue: asyncio.Queue[tuple[Path, Path | None, str, str, bool | None]] | None = None
         self._remux_worker: asyncio.Task[None] | None = None
         self._janitor: asyncio.Task[None] | None = None
         self._labels: dict[str, str] = {}
@@ -261,7 +406,7 @@ class DssRecorderManager:
                         ap_name = p.name.replace(".video.part", ".audio.part")
                         out_name = f"{m.group(1)}_{m.group(2)}.mp4"
                         ap_safe = _safe_child(self.rec_dir, ap_name, PART_A_RE)
-                        self._enqueue_remux(p, ap_safe if ap_safe.exists() else None, out_name, "")
+                        self._enqueue_remux(p, ap_safe if ap_safe.exists() else None, out_name, "", None)
 
     def segments_note(self, cid: str) -> None:
         task = self._tasks.get(cid)
@@ -279,7 +424,7 @@ class DssRecorderManager:
         except Exception:  # noqa: BLE001
             return True
 
-    def start(self, cid: str, label: str, quality: str = "mid") -> RecorderTask:
+    def start(self, cid: str, label: str, quality: str = "hd") -> RecorderTask:
         if not SAFE_CID_RE.fullmatch(cid):
             raise ValueError("通道 ID 不合法")
         existing = self._tasks.get(cid)
@@ -290,7 +435,7 @@ class DssRecorderManager:
         if not self.check_disk_ok():
             raise RuntimeError("服务器磁盘空间不足，无法开始录制")
         if quality not in ("low", "mid", "hd"):
-            quality = "mid"
+            quality = "hd"
         task = RecorderTask(self, cid, label, quality)
         self._tasks[cid] = task
         task.task = asyncio.create_task(task.run(), name=f"dss-rec-{cid}")
@@ -352,6 +497,9 @@ class DssRecorderManager:
                 if existing is not None:
                     existing["webdav"] = True
                     continue
+                has_a_remote = False
+                with contextlib.suppress(ValueError):
+                    has_a_remote = _safe_child(self.rec_dir, Path(name).stem + ".audio", MARKER_RE).exists()
                 files.append(
                     {
                         "name": name,
@@ -359,7 +507,7 @@ class DssRecorderManager:
                         "label": lm.get(cid) or cid,
                         "started_at_ms": int(w.get("started_at_ms") or 0),
                         "size_bytes": int(w.get("size_bytes") or 0),
-                        "has_audio": True,
+                        "has_audio": bool(w.get("has_audio", has_a_remote)),
                         "complete": True,
                         "webdav": True,
                     }
@@ -387,17 +535,42 @@ class DssRecorderManager:
             removed = True
         return removed
 
-    def _enqueue_remux(self, vp: Path, ap: Path | None, out_name: str, label: str) -> None:
+    def _enqueue_remux(
+        self, vp: Path, ap: Path | None, out_name: str, label: str, has_real_audio: bool | None = None
+    ) -> None:
         if self._remux_queue is None:
             return
-        self._remux_queue.put_nowait((vp, ap, out_name, label))
+        self._remux_queue.put_nowait((vp, ap, out_name, label, has_real_audio))
+
+    def _archive_cmd(self, ffmpeg: str, vp: Path, ap: Path | None, audio_usable: bool, tmp_out: Path) -> list[str]:
+        """Archive encoding: keep 1280x720 resolution, re-encode with high-compression
+        H.264 High (non-zerolatency) + hard VBV cap (700k) and 32k AAC.
+
+        This cuts a 10-min segment from ~120 MB (1.63 Mbps stream copy) down to
+        ~25-45 MB while keeping 720p resolution for text/classroom legibility.
+        """
+        cmd = [ffmpeg, "-hide_banner", "-loglevel", "error", "-y", "-i", str(vp)]
+        if audio_usable and ap is not None:
+            cmd += ["-f", "s16le", "-ar", "16000", "-ac", "1", "-i", str(ap)]
+        cmd += [
+            "-map", "0:v:0",
+            "-vf", "scale=1280:-2:flags=lanczos,fps=12",
+            "-c:v", "libx264", "-preset", "medium", "-profile:v", "high",
+            "-crf", "27", "-maxrate", "700k", "-bufsize", "700k",
+            "-g", "24", "-keyint_min", "12", "-sc_threshold", "0",
+            "-threads", "2", "-pix_fmt", "yuv420p",
+        ]
+        if audio_usable and ap is not None:
+            cmd += ["-map", "1:a:0", "-af", "apad", "-c:a", "aac", "-b:a", "32k", "-ar", "16000", "-shortest"]
+        cmd += ["-movflags", "+faststart", str(tmp_out)]
+        return cmd
 
     async def _run_remux_worker(self) -> None:
         assert self._remux_queue is not None
         ffmpeg = shutil.which("ffmpeg") or "ffmpeg"
         root = self.rec_dir
         while True:
-            vp, ap, out_name, _label = await self._remux_queue.get()
+            vp, ap, out_name, _label, has_real_audio = await self._remux_queue.get()
             stem = Path(out_name).stem
             tmp_name = stem + ".building.mp4"
             try:
@@ -407,31 +580,30 @@ class DssRecorderManager:
                 continue
             audio_usable = False
             try:
-                if ap is not None and ap.exists() and ap.stat().st_size >= 32000:
+                if has_real_audio is False:
+                    audio_usable = False
+                elif ap is not None and ap.exists() and ap.stat().st_size >= MIN_AUDIO_BYTES_FOR_TRACK:
                     audio_usable = True
-                cmd = [ffmpeg, "-hide_banner", "-loglevel", "error", "-y", "-i", str(vp)]
-                if audio_usable:
-                    cmd += ["-f", "s16le", "-ar", "16000", "-ac", "1", "-i", str(ap)]
-                cmd += ["-map", "0:v:0"]
-                if audio_usable:
-                    cmd += ["-map", "1:a:0", "-c:a", "aac", "-b:a", "48k", "-shortest"]
-                cmd += ["-c:v", "copy", "-movflags", "+faststart", str(tmp_out)]
+                cmd = self._archive_cmd(ffmpeg, vp, ap, audio_usable, tmp_out)
                 proc = await asyncio.create_subprocess_exec(
                     *cmd, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE
                 )
-                _, err = await asyncio.wait_for(proc.communicate(), timeout=90)
+                _, err = await asyncio.wait_for(proc.communicate(), timeout=300)
                 if proc.returncode == 0 and tmp_out.exists() and tmp_out.stat().st_size > 1024:
                     os.replace(tmp_out, final_out)
-                    if audio_usable:
-                        with contextlib.suppress(ValueError):
-                            marker = _safe_child(root, Path(out_name).stem + ".audio", MARKER_RE)
+                    with contextlib.suppress(ValueError):
+                        marker = _safe_child(root, Path(out_name).stem + ".audio", MARKER_RE)
+                        if audio_usable:
                             marker.write_text("1")
+                        else:
+                            marker.unlink(missing_ok=True)
                     _unlink_inside(root, vp.name, PART_V_RE)
                     if ap is not None:
                         _unlink_inside(root, ap.name, PART_A_RE)
-                    log.info("dss recording segment saved %s (audio=%s)", out_name, audio_usable)
-                    if self.webdav is not None and self.webdav.enabled:
-                        self.webdav.enqueue(final_out)
+                    log.info(
+                        "dss recording segment saved %s (audio=%s size_mb=%.1f)",
+                        out_name, audio_usable, final_out.stat().st_size / 1048576,
+                    )
                     if self.webdav is not None and self.webdav.enabled:
                         self.webdav.enqueue(final_out)
                 else:

@@ -91,7 +91,7 @@ export function DssQuickRecordButton({ cid }: { cid: string }) {
         method: "POST",
         credentials: "include",
         headers: { "Content-Type": "application/json" },
-        body: recording ? undefined : JSON.stringify({ cid, quality: "mid" }),
+        body: recording ? undefined : JSON.stringify({ cid, quality: "hd" }),
       });
       if (r.ok) {
         setRecording(!recording);
@@ -344,7 +344,7 @@ export function DssRecordPanel({ cameras }: { cameras: CamLike[] }) {
       method: "POST",
       credentials: "include",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ cid: selected, quality: "mid" }),
+      body: JSON.stringify({ cid: selected, quality: "hd" }),
     });
     const j = await r.json().catch(() => null);
     setMsg(r.ok ? "已在服务器后台开始录制（含音频），关闭网页也会继续。" : (j?.message || "启动录制失败"));
@@ -370,7 +370,7 @@ export function DssRecordPanel({ cameras }: { cameras: CamLike[] }) {
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div>
             <h2 className="text-sm font-semibold">服务器后台录制（含现场音频）</h2>
-            <p className="text-xs text-muted-foreground">录制在服务器独立运行，关闭网页或切后台均不中断；按 10 分钟分段自动保存。</p>
+            <p className="text-xs text-muted-foreground">录制在服务器独立运行，关闭网页或切后台均不中断；720p 高清高压缩存储（每 10 分钟一段约 25~45MB），音频中断自动重连补静音。</p>
           </div>
           <Button variant="outline" size="sm" onClick={() => void refresh()}>
             <RefreshCw className="size-3.5" /> 刷新
@@ -447,7 +447,11 @@ export function DssRecordPanel({ cameras }: { cameras: CamLike[] }) {
                 <div className="font-medium text-sm">
                   {f.label || f.cid} <span className="text-muted-foreground font-normal">{fmtTime(f.started_at_ms)}</span>
                   {!f.complete ? <span className="ml-1.5" style={{ color: "#d97706" }}>[录制中]</span> : null}
-                  {f.has_audio ? <span className="ml-1.5" style={{ color: "#059669" }}>[含声音]</span> : null}
+                  {f.has_audio ? (
+                    <span className="ml-1.5" style={{ color: "#059669" }}>[含声音]</span>
+                  ) : (
+                    <span className="ml-1.5" style={{ color: "#dc2626" }}>[无声音]</span>
+                  )}
                   {f.webdav ? <span className="ml-1.5" style={{ color: "#2563eb" }}>[WebDAV]</span> : null}
                 </div>
                 <div className="text-muted-foreground">{fmtSize(f.size_bytes)} · {f.name}</div>
