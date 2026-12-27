@@ -123,7 +123,7 @@ export function DssPage() {
     requestRef.current = ctrl;
     setRefreshing(true);
     setError(null);
-    const timer = window.setTimeout(() => ctrl.abort(), 12000);
+    const timer = window.setTimeout(() => ctrl.abort(), 15000);
     try {
       const req = { credentials: "include" as const, signal: ctrl.signal };
       void fetch("/api/v1/dss/status", req).then(async (response) => {
@@ -136,7 +136,15 @@ export function DssPage() {
       if (!response.ok || !Array.isArray(body?.data?.cameras)) {
         throw new Error(body?.message || `通道列表获取失败（${response.status}）`);
       }
-      if (requestRef.current === ctrl) setCameras(body.data.cameras);
+      const nextCams = body.data.cameras as DssCamera[];
+      if (requestRef.current === ctrl) {
+        if (nextCams.length === 0) {
+          // Never overwrite a previously loaded non-empty list with a transient empty response.
+          setError((prev) => prev || "暂时没有读取到通道，请点刷新列表重试");
+        } else {
+          setCameras(nextCams);
+        }
+      }
     } catch (e) {
       if (requestRef.current === ctrl) setError(ctrl.signal.aborted ? "读取超时，请点重试" : e instanceof Error ? e.message : "加载失败");
     } finally {
@@ -264,7 +272,7 @@ export function DssPage() {
       <div className="mt-4 space-y-5">
         {loading ? <LoadingBlock label="正在读取监控通道…" /> : null}
         {error ? <ErrorBlock message={cameras.length ? `保留上次加载的通道。${error}` : error} onRetry={() => void load()} /> : null}
-        {!loading && !error && cameras.length === 0 ? <EmptyBlock title="当前账号没有可见监控通道" /> : null}
+        {!loading && !error && cameras.length === 0 ? <EmptyBlock title="暂未读取到监控通道，请点右上角「刷新列表」重试" /> : null}
 
         {!loading && cameras.length > 0 ? (
           <div className="space-y-4">

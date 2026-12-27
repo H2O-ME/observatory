@@ -525,6 +525,7 @@ class DssPool:
         self._owners_loaded = False
         self._channels_path = Path(settings.data_dir) / "dss_channels_cache.json"
         self._list_lock = asyncio.Lock()
+        self._refresh_task: asyncio.Task[None] | None = None
 
     def _load_channels_disk(self) -> None:
         with contextlib.suppress(Exception):
@@ -597,11 +598,71 @@ class DssPool:
             "channels_cached": len(self._merged_cache),
         }
 
+    def _background_refresh_channels(self) -> None:
+        if self._refresh_task is not None and not self._refresh_task.done():
+            return
+
+        async def _job() -> None:
+            with contextlib.suppress(Exception):
+                await self.list_channels(force=True)
+
+        self._refresh_task = asyncio.create_task(_job(), name="dss-channel-refresh")
+
+    def _preserve_known_metadata(
+        self, merged: list[dict[str, Any]], owners: dict[str, str]
+    ) -> tuple[list[dict[str, Any]], dict[str, str]]:
+        """Keep known room names/floor groups and backfill failed accounts' cameras."""
+        known: dict[str, dict[str, Any]] = {}
+        with contextlib.suppress(Exception):
+            raw_disk = json.loads(self._channels_path.read_text(encoding="utf-8"))
+            for item in raw_disk.get("cameras") or []:
+                cid = str(item.get("id") or "")
+                if cid:
+                    known[cid] = item
+        for item in list(self._merged_cache or []):
+            cid = str(item.get("id") or "")
+            if cid:
+                known[cid] = item
+
+        valid_groups = {c.label for c in self.clients if c.label}
+        present = {str(ch.get("id") or "") for ch in merged}
+        for cid, prev in known.items():
+            grp = str(prev.get("group") or "")
+            if cid not in present and (grp in valid_groups or not grp):
+                merged.append(dict(prev))
+                present.add(cid)
+
+        label_by_user = {u: c.label for u, c in self._clients.items()}
+        for ch in merged:
+            cid = str(ch.get("id") or "")
+            prev = known.get(cid)
+            if prev:
+                old_name = str(prev.get("name") or "").strip()
+                new_name = str(ch.get("name") or "").strip()
+                if old_name and (not new_name or new_name == cid or "$" in new_name):
+                    ch["name"] = old_name
+                old_group = str(prev.get("group") or "").strip()
+                if old_group and len(old_group) > len(str(ch.get("group") or "")):
+                    ch["group"] = old_group
+                    old_org_path = str(prev.get("org_path") or "").strip()
+                    if old_org_path:
+                        ch["org_path"] = old_org_path
+            if cid not in owners and prev:
+                grp = str(prev.get("group") or "")
+                uname = next((u for u, lbl in label_by_user.items() if lbl and lbl == grp), "")
+                if uname:
+                    owners[cid] = uname
+        return merged, owners
+
     async def list_channels(self, *, force: bool = False) -> list[dict[str, Any]]:
         now = time.monotonic()
         if not self._merged_cache:
             self._load_channels_disk()
         if not force and self._merged_cache and now < self._merged_cache_until:
+            return self._merged_cache
+        if not force and self._merged_cache:
+            # Cached directory is always served immediately (<1s); refresh in background.
+            self._background_refresh_channels()
             return self._merged_cache
         clients = self.clients
         if not clients:
@@ -664,15 +725,18 @@ class DssPool:
                     owners[cid] = client.username
                     ch_org = str(ch.get("org") or group)
                     org_path = f"{group} · {ch_org}" if client.label else str(ch.get("org_path") or ch_org)
+                    ch_name = str(ch.get("name") or "").strip()
                     merged.append(
                         {
                             "id": cid,
-                            "name": str(ch.get("name") or ""),
+                            "name": ch_name,
                             "org": ch_org,
                             "group": group,
                             "org_path": org_path,
                         }
                     )
+
+            merged, owners = self._preserve_known_metadata(merged, owners)
 
             # Never degrade: if this refresh produced fewer cameras than the
             # known-good cached set and fewer accounts succeeded, keep the fuller set.
@@ -1557,11 +1621,26 @@ async def dss_cameras(request: Request, force: int = Query(default=0)) -> dict[s
     pool = get_pool(get_settings(request))
     pool.start_keepalive()
     # Keep default no-kwarg call so custom pools/fakes with list_channels(self) work.
-    channels = await pool.list_channels(force=True) if force else await pool.list_channels()
+    # Hard-cap total budget at 4s so a slow DSS tunnel never exceeds the 12s browser budget.
+    try:
+        channels = await asyncio.wait_for(
+            pool.list_channels(force=True) if force else pool.list_channels(), timeout=4.0
+        )
+    except Exception as exc:  # noqa: BLE001
+        pool._load_channels_disk()
+        channels = list(pool._merged_cache or [])
+        if not channels:
+            raise
+        log.info("dss /cameras using disk cache fallback after refresh error: %s", exc)
     from .dss_relay import manager as relay_mgr  # noqa: PLC0415
 
     if relay_mgr.online:
-        relay_cams = await relay_mgr.fetch_cameras(timeout=3.0)
+        relay_cams = relay_mgr.cameras_cache
+        if force or not channels or not relay_cams:
+            with contextlib.suppress(Exception):
+                fetched = await asyncio.wait_for(relay_mgr.fetch_cameras(timeout=1.5), timeout=2.0)
+                if fetched:
+                    relay_cams = fetched
         if relay_cams:
             channels = _merge_relay_cameras(channels, relay_cams)
     return {"cameras": channels}
@@ -1702,6 +1781,9 @@ async def dss_audio_ws(websocket: WebSocket, cid: str) -> None:
                 recv_task = asyncio.create_task(websocket.receive_text())
             done, _ = await asyncio.wait({task, recv_task}, return_when=asyncio.FIRST_COMPLETED)
             if task in done:
+                # Retrieve sender exception so asyncio never logs "Task exception was never retrieved".
+                with contextlib.suppress(asyncio.CancelledError):
+                    task.exception()
                 break
             if recv_task in done:
                 with contextlib.suppress(asyncio.TimeoutError):
@@ -1778,6 +1860,9 @@ async def dss_ws(websocket: WebSocket, cid: str, q: str = "mid") -> None:
                 recv_task = asyncio.create_task(websocket.receive_text())
             done, _ = await asyncio.wait({task, recv_task}, return_when=asyncio.FIRST_COMPLETED)
             if task in done:
+                # Retrieve sender exception so asyncio never logs "Task exception was never retrieved".
+                with contextlib.suppress(asyncio.CancelledError):
+                    task.exception()
                 break
             if recv_task in done:
                 with contextlib.suppress(asyncio.TimeoutError):

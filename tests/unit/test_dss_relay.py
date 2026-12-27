@@ -135,3 +135,60 @@ def test_remote_hub_never_mixes_two_agents_and_resets_on_new_init() -> None:
         assert ended == b""
 
     asyncio.run(run())
+
+
+def test_remote_hub_restarts_dead_stream_and_fails_over_agents(monkeypatch) -> None:
+    cmds: list[dict] = []
+
+    class _Mgr:
+        online = True
+        lane_agents = {1: "SEEWO", 2: "BAN8"}
+
+        def __init__(self) -> None:
+            self.hubs: dict = {}
+
+        def send_stream_cmd(self, cmd, cid, mode, q, **kw):
+            cmds.append({"cmd": cmd, "kw": kw})
+
+        def pick_agent_for(self, cid, mode, q, exclude=""):
+            for a in ("BAN8", "SEEWO"):
+                if a != exclude:
+                    return a
+            return "SEEWO"
+
+        def _register(self, hub):
+            self.hubs[hub.key] = hub
+
+        def _forget(self, hub):
+            self.hubs.pop(hub.key, None)
+
+    clock = {"t": 1000.0}
+
+    import observatory.console.dss_relay as mod
+
+    monkeypatch.setattr(mod, "_hub_monotonic", lambda: clock["t"])
+    orig_sleep = asyncio.sleep
+
+    async def tick(_s: float) -> None:
+        clock["t"] += 15.0
+        await orig_sleep(0.001)
+
+    monkeypatch.setattr(mod, "_hub_sleep", tick)
+    monkeypatch.setattr(mod.RemoteHub, "renew_loop", lambda self: orig_sleep(10))
+
+    async def run() -> None:
+        mgr = _Mgr()
+        hub = RemoteHub("1000043$1$0$0", "mp4", "mid", mgr)  # type: ignore[arg-type]
+        q = await hub.add_subscriber()
+        for _ in range(200):
+            await orig_sleep(0.01)
+            if hub.task is not None and hub.task.done():
+                break
+        assert hub.task is not None and hub.task.done()
+        restarts = [c for c in cmds if c["cmd"] == "restart"]
+        assert restarts, "stalled hub must command encoder restart on school agent"
+        starts_to_other = [c for c in cmds if c["cmd"] == "start" and c["kw"].get("pinned_agent")]
+        assert len({c["kw"]["pinned_agent"] for c in starts_to_other}) == 2
+        assert q.get_nowait() == b""
+
+    asyncio.run(run())

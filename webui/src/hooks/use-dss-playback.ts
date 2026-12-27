@@ -17,6 +17,70 @@ export function useDssForeground(): boolean {
   return true;
 }
 
+function boxType(buf: Uint8Array, offset: number): string {
+  if (offset + 8 > buf.length) return "";
+  return String.fromCharCode(buf[offset + 4], buf[offset + 5], buf[offset + 6], buf[offset + 7]);
+}
+
+/** Find first video box type in a relay fragment (moof+mdat). */
+function firstBoxType(data: ArrayBuffer): string {
+  return boxType(new Uint8Array(data), 0);
+}
+
+/** True if the fragment's trun sample-flags contain a keyframe (sync sample).
+ * Fallback: return true when we cannot parse flags so normal flow is unaffected. */
+function isLikelyKeyFragment(data: ArrayBuffer): boolean {
+  const u = new Uint8Array(data);
+  // Walk top-level boxes to find trun inside moof->traf->trun
+  let off = 0;
+  while (off + 8 <= u.length) {
+    let sz = (u[off] << 24 | u[off + 1] << 16 | u[off + 2] << 8 | u[off + 3]) >>> 0;
+    let hdr = 8;
+    if (sz === 1 && off + 16 <= u.length) {
+      sz = (u[off + 8] * 4294967296 + (u[off + 9] << 24 | u[off + 10] << 16 | u[off + 11] << 8 | u[off + 12])) >>> 0;
+      hdr = 16;
+    }
+    if (sz < hdr || off + sz > u.length) break;
+    const t = boxType(u, off);
+    if (t === "moof") {
+      const inner = findTrunKey(u, off + hdr, off + sz, 0);
+      if (inner !== null) return inner;
+    }
+    off += sz;
+  }
+  return true;
+}
+
+function findTrunKey(u: Uint8Array, start: number, end: number, depth: number): boolean | null {
+  if (depth > 4) return null;
+  let off = start;
+  while (off + 8 <= end) {
+    const sz = (u[off] << 24 | u[off + 1] << 16 | u[off + 2] << 8 | u[off + 3]) >>> 0;
+    if (sz < 8 || off + sz > end) break;
+    const t = boxType(u, off);
+    if (t === "traf" || t === "moof") {
+      const r = findTrunKey(u, off + 8, off + sz, depth + 1);
+      if (r !== null) return r;
+    } else if (t === "trun") {
+      const verFlags = (u[off + 8] << 16) | (u[off + 9] << 8) | u[off + 10];
+      let p = off + 12;
+      const sampleCount = (u[p] << 24 | u[p + 1] << 16 | u[p + 2] << 8 | u[p + 3]) >>> 0;
+      p += 4;
+      if (verFlags & 0x01) p += 4; // data_offset
+      if (verFlags & 0x04) p += 4; // first_sample_flags
+      if (sampleCount > 0 && (verFlags & 0x100)) {
+        const flags = (u[p] << 24 | u[p + 1] << 16 | u[p + 2] << 8 | u[p + 3]) >>> 0;
+        // sample_depends_on bits (24..25): 2 = non-key, 1 = key
+        const dep = (flags >>> 24) & 0x03;
+        return dep !== 2;
+      }
+      return null;
+    }
+    off += sz;
+  }
+  return null;
+}
+
 export function useDssVideo({ videoRef, url, onUnsupported }: {
   videoRef: RefObject<HTMLVideoElement>;
   url: string | undefined;
@@ -32,6 +96,10 @@ export function useDssVideo({ videoRef, url, onUnsupported }: {
     let retryTimer: number | undefined;
     let delay = 600;
     let failuresWithoutPlayback = 0;
+    // Keep the last painted frame on <video> during reconnect: assigning a new
+    // MediaSource object URL directly swaps frames only after the new first frame
+    // is decoded, avoiding the black flash caused by removeAttribute + load().
+    let hasEverPlayed = false;
 
     const reconnect = (message: string) => {
       if (disposed || retryTimer !== undefined) return;
@@ -58,7 +126,6 @@ export function useDssVideo({ videoRef, url, onUnsupported }: {
       let lastAppendEnd = 0;
       let lastProgress = performance.now();
       let lastSeekAt = 0;
-      let stableSince = 0;
       let playRequested = false;
       const pending: ArrayBuffer[] = [];
 
@@ -73,18 +140,15 @@ export function useDssVideo({ videoRef, url, onUnsupported }: {
       };
       const pump = () => {
         if (ended || !buffer || buffer.updating || media.readyState !== "open") return;
-        // Keep at most ~1 fragment queued in SourceBuffer so latency stays low
-        // without dropping reference frames mid-fragment.
         const ranges = buffer.buffered;
         if (ranges.length > 0) {
           const end = ranges.end(ranges.length - 1);
           const current = video.currentTime;
           const lag = end - current;
-          // Only jump FORWARD (never backwards, so frames never replay).
-          // After long background throttling catch up to near live edge.
           const nowPerf = performance.now();
           if (lag > 4.0 && nowPerf - lastSeekAt > 4000) {
             lastSeekAt = nowPerf;
+            // Seek to live edge (keyframe-aligned by MSE when seeking near segment start).
             video.currentTime = Math.max(current, end - 0.8);
           } else if (!video.paused && !video.seeking) {
             if (lag > 1.8) {
@@ -149,11 +213,21 @@ export function useDssVideo({ videoRef, url, onUnsupported }: {
         }
         const chunk = ev.data as ArrayBuffer;
         if (chunk.byteLength === 0) return;
+        if (firstBoxType(chunk) === "ftyp") {
+          // Never append a second init segment into an already-open SourceBuffer.
+          if (mime) return;
+        }
         pending.push(chunk);
-        // Bound memory; drop OLDEST queued fragments only when severely backed up.
-        // Never disconnect merely for a brief burst: server already resets slow subs.
-        if (pending.length > 45) {
-          pending.splice(0, pending.length - 25);
+        // Backpressure: NEVER slice arbitrary mid-GOP fragments (breaks reference
+        // chain -> frozen frame / green macroblocks). If queue is heavily backed
+        // up, reconnect cleanly for a fresh init segment instead.
+        if (pending.length > 60) {
+          reconnect("网络抖动缓冲积压，正在追平直播…");
+          return;
+        }
+        if (pending.length > 20 && isLikelyKeyFragment(chunk)) {
+          // At a keyframe boundary we can safely drop stale unappended frames.
+          while (pending.length > 3) pending.shift();
         }
         pump();
       };
@@ -169,28 +243,26 @@ export function useDssVideo({ videoRef, url, onUnsupported }: {
         lastProgress = performance.now();
         if (!playing) {
           playing = true;
-          stableSince = lastProgress;
+          hasEverPlayed = true;
           failuresWithoutPlayback = 0;
-          setNotice(null);
-        } else if (lastProgress - stableSince > 8000) {
           delay = 600;
+          setNotice(null);
         }
       };
       const watchdog = window.setInterval(() => {
         const nowPerf = performance.now();
-        // Distinguish: socket alive & fragments arriving (buffered growing) vs truly frozen.
         if (!playing) {
           if (nowPerf - lastProgress > 12000) {
             reconnect("首帧等待超时，正在重连…");
           }
           return;
         }
-        // If fragments are still being appended to SourceBuffer, never reconnect even
-        // when background tab throttles currentTime advancement.
-        const recentAppend = nowPerf - lastAppendEnd < 4000;
-        const limit = document.hidden ? 60000 : 8000;
-        if (!recentAppend && nowPerf - lastProgress > limit) {
+        // Real liveness = currentTime advancing (or seeking through buffered data).
+        // Merely appending bytes to SourceBuffer does NOT prove frames are decoding.
+        const limit = document.hidden ? 30000 : 7000;
+        if (nowPerf - lastProgress > limit) {
           reconnect("画面停滞，正在自动重连…");
+          return;
         }
         if (video.paused && !video.seeking) {
           void video.play().catch(() => {});
@@ -212,8 +284,12 @@ export function useDssVideo({ videoRef, url, onUnsupported }: {
         video.removeEventListener("error", onDecodeError);
         video.pause();
         video.playbackRate = 1.0;
-        video.removeAttribute("src");
-        try { video.load(); } catch { /* ignore */ }
+        if (!hasEverPlayed) {
+          video.removeAttribute("src");
+        }
+        if (media.readyState === "open") {
+          try { media.endOfStream(); } catch { /* ignore */ }
+        }
         URL.revokeObjectURL(objectUrl);
         pending.length = 0;
         disposeAttempt = undefined;
@@ -238,6 +314,7 @@ export function useDssVideo({ videoRef, url, onUnsupported }: {
       window.removeEventListener("online", onOnline);
       window.clearTimeout(retryTimer);
       disposeAttempt?.();
+      try { video.load(); } catch { /* ignore */ }
     };
   }, [videoRef, url, onUnsupported]);
   return notice;

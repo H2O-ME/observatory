@@ -25,6 +25,15 @@ from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 log = logging.getLogger(__name__)
 
 ws_router = APIRouter(prefix="/dss-relay", tags=["dss-relay"])
+HUB_CHECK_INTERVAL_S = 2.0
+
+
+async def _hub_sleep(seconds: float) -> None:
+    await asyncio.sleep(seconds)
+
+
+def _hub_monotonic() -> float:
+    return time.monotonic()
 
 
 class RemoteHub:
@@ -43,8 +52,8 @@ class RemoteHub:
         self.proc = None  # compatibility with callers inspecting proc
         self._stopping = False
         self._idle: asyncio.TimerHandle | None = None
-        self._started_mono = time.monotonic()
-        self._last_media_mono = time.monotonic()
+        self._started_mono = _hub_monotonic()
+        self._last_media_mono = _hub_monotonic()
         self._received_media = False
         self.pinned_agent: str | None = None
         self.source_agent: str | None = None
@@ -69,7 +78,7 @@ class RemoteHub:
         if self.task is None or self.task.done():
             self._stopping = False
             self._received_media = False
-            self._started_mono = time.monotonic()
+            self._started_mono = _hub_monotonic()
             self._last_media_mono = self._started_mono
             self.task = asyncio.create_task(self._run(), name=f"dss-relay-{self.mode}-{self.cid}")
         return q
@@ -108,7 +117,7 @@ class RemoteHub:
         self.mgr._forget(self)
 
     def feed(self, kind: int, payload: bytes, agent: str = "") -> None:
-        now = time.monotonic()
+        now = _hub_monotonic()
         # Single-source lock: never mix fragments from two independent encoders.
         if self.source_agent is not None and agent and agent != self.source_agent:
             if now - self._last_stray_stop_mono > 8.0:
@@ -199,35 +208,65 @@ class RemoteHub:
         self.pinned_agent = self.mgr.pick_agent_for(self.cid, self.mode, self.quality)
         self.mgr.send_stream_cmd("start", self.cid, self.mode, self.quality, pinned_agent=self.pinned_agent)
         renew_task = asyncio.create_task(self.renew_loop(), name=f"dss-relay-renew-{self.cid}")
+        tried_agents: set[str] = set()
+        if self.pinned_agent:
+            tried_agents.add(self.pinned_agent)
+        restart_count = 0
         try:
             while True:
-                await asyncio.sleep(3.0)
-                now = time.monotonic()
-                # Fail over only when the pinned source host has NO online lanes.
-                if (
+                await _hub_sleep(HUB_CHECK_INTERVAL_S)
+                now = _hub_monotonic()
+                online_agents = set(self.mgr.lane_agents.values())
+                # Fail over when the source host lost all lanes, or a full cycle of
+                # retries on the current agent produced no first frame / stalled.
+                agent_offline = (
                     self.source_agent
-                    and self.source_agent not in set(self.mgr.lane_agents.values())
-                    and now - self._last_media_mono > 10.0
-                ):
-                    log.info("dss relay source agent %s offline for hub %s %s; failing over", self.source_agent, self.mode, self.cid)
+                    and self.source_agent not in online_agents
+                    and now - self._last_media_mono > 8.0
+                )
+                first_budget = 12.0 if restart_count == 0 else 20.0
+                first_timeout = not self._received_media and now - self._started_mono > first_budget
+                media_stall = self._received_media and now - self._last_media_mono > 18.0
+                if agent_offline or first_timeout or media_stall:
+                    alt = self.mgr.pick_agent_for(self.cid, self.mode, self.quality, exclude=self.pinned_agent or "")
+                    fresh_candidates = [a for a in online_agents if a not in tried_agents]
+                    reason = (
+                        "source offline" if agent_offline else ("first-media timeout" if first_timeout else "media stalled")
+                    )
+                    # Prefer switching to an untried online agent; after all agents
+                    # have been tried once, restart once more on the same agent (local
+                    # encoder restart on the school box may just be slow to warm up).
+                    if restart_count >= 4 or (not fresh_candidates and not self.subs):
+                        log.info(
+                            "dss relay hub %s %s giving up (%s); ending subscribers",
+                            self.mode, self.cid, reason,
+                        )
+                        self._broadcast(b"")
+                        break
+                    target = (fresh_candidates or ([alt] if alt else []))[:1]
+                    new_agent = target[0] if target else self.pinned_agent
+                    if new_agent:
+                        tried_agents.add(new_agent)
+                    restart_count += 1
+                    log.info(
+                        "dss relay hub %s %s restarting (%s), switching %s -> %s (attempt %s)",
+                        self.mode, self.cid, reason, self.pinned_agent, new_agent, restart_count,
+                    )
+                    # Restart encoder on old agent too (stopStream shortens its lease so
+                    # a stale zombie encoder does not keep pushing kind=5 later).
+                    self.mgr.send_stream_cmd(
+                        "restart", self.cid, self.mode, self.quality, pinned_agent=self.pinned_agent
+                    )
                     self.source_agent = None
                     self.header = b""
                     self._received_media = False
                     self._started_mono = now
-                    self.pinned_agent = self.mgr.pick_agent_for(self.cid, self.mode, self.quality, exclude=self.pinned_agent or "")
+                    self._last_media_mono = now
+                    self.pinned_agent = new_agent
                     for q in list(self.subs):
                         with contextlib.suppress(asyncio.QueueFull):
                             q.put_nowait(b"")
                     self.mgr.send_stream_cmd("start", self.cid, self.mode, self.quality, pinned_agent=self.pinned_agent)
-                    continue
-                if not self._received_media and now - self._started_mono > 25.0:
-                    log.info("dss relay hub %s %s timed out waiting first media; broadcasting end", self.mode, self.cid)
-                    self._broadcast(b"")
-                    break
-                if self._received_media and now - self._last_media_mono > 30.0:
-                    log.info("dss relay hub %s %s media stalled; broadcasting end", self.mode, self.cid)
-                    self._broadcast(b"")
-                    break
         except asyncio.CancelledError:
             raise
         finally:
@@ -241,7 +280,8 @@ class RemoteHub:
                 if self.mgr.online:
                     self.mgr.send_stream_cmd("stop", self.cid, self.mode, self.quality, pinned_agent=self.pinned_agent)
                 self.mgr._forget(self)
-                self.subs.clear()
+                # Do NOT self.subs.clear(): remove_subscriber() on active WS handlers
+                # still relies on ref_count to drive idle cleanup and ownership.
 
 
 class RelayManager:
