@@ -1,7 +1,8 @@
 import { Suspense, lazy, useCallback, useEffect, useRef, useState } from "react";
-import { Cctv, Maximize, Minimize, Minus, Play, Plus, RefreshCw, RotateCcw, Volume2, VolumeX, X } from "lucide-react";
+import { ChevronLeft, Cctv, Maximize, Minimize, Minus, Play, Plus, RefreshCw, RotateCcw, X } from "lucide-react";
 
 import { EmptyBlock, ErrorBlock, LoadingBlock } from "@/components/async-state";
+import { DssAudioControl } from "@/components/dss-audio-control";
 import { DssCampus2D } from "@/components/dss-campus-2d";
 import { PageHeader } from "@/components/page-header";
 import { Button } from "@/components/ui/button";
@@ -250,33 +251,19 @@ export function DssPage() {
       : undefined;
 
   if (activeCam) {
-    const locFloorCams = activeFloorGroup?.cameras || [];
+    const locFloorCams =
+      activeFloorGroup?.cameras || groupEntries.find(([g]) => g === branchOf(activeCam))?.[1] || [];
     return (
-      <div className="space-y-3">
-        {locFloorCams.length > 1 ? (
-          <div className="flex flex-wrap items-center gap-1.5">
-            <span className="mr-1 text-xs text-muted-foreground">同层切换：</span>
-            {locFloorCams.map((c) => (
-              <Button
-                key={c.id}
-                size="sm"
-                variant={c.id === activeCam.id ? "default" : "outline"}
-                onClick={() => setActiveId(c.id)}
-              >
-                {shortName(c)}
-              </Button>
-            ))}
-          </div>
-        ) : null}
-        <StreamViewer
-          cam={activeCam}
-          quality={quality}
-          onQualityChange={setQuality}
-          mode={mode}
-          onModeChange={setMode}
-          onClose={() => setActiveId(null)}
-        />
-      </div>
+      <StreamViewer
+        cam={activeCam}
+        quality={quality}
+        onQualityChange={setQuality}
+        mode={mode}
+        onModeChange={setMode}
+        onClose={() => setActiveId(null)}
+        siblings={locFloorCams}
+        onSelectSibling={setActiveId}
+      />
     );
   }
 
@@ -457,6 +444,8 @@ function StreamViewer({
   mode,
   onModeChange,
   onClose,
+  siblings = [],
+  onSelectSibling,
 }: {
   cam: DssCamera;
   quality: Quality;
@@ -464,8 +453,9 @@ function StreamViewer({
   mode: Mode;
   onModeChange: (m: Mode) => void;
   onClose: () => void;
+  siblings?: DssCamera[];
+  onSelectSibling?: (id: string) => void;
 }) {
-  const [muted, setMuted] = useState(true);
   const [scale, setScale] = useState(1);
   const [tx, setTx] = useState(0);
   const [ty, setTy] = useState(0);
@@ -475,6 +465,7 @@ function StreamViewer({
   const [fallbackFs, setFallbackFs] = useState(false);
 
   const wrapRef = useRef<HTMLDivElement | null>(null);
+  const playerRef = useRef<HTMLDivElement | null>(null);
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const imgRef = useRef<HTMLImageElement | null>(null);
 
@@ -505,7 +496,7 @@ function StreamViewer({
   }, []);
 
   const toggleFullscreen = useCallback(async () => {
-    const el = wrapRef.current;
+    const el = playerRef.current;
     if (!el) return;
     if (fallbackFs) {
       setFallbackFs(false);
@@ -716,7 +707,7 @@ function StreamViewer({
         if (closed) return;
         tryCreateSourceBuffer();
       });
-      video.muted = muted;
+      video.muted = true;
       video.src = objectUrl;
 
       ws = new WebSocket(wsUrl);
@@ -814,10 +805,11 @@ function StreamViewer({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [cam.id, quality, mode, nonce, onModeChange]);
 
-  // Sync mute state onto video element.
+  // Video element always stays muted: sound is played via the dedicated PCM WebSocket
+  // (DssAudioControl) so missing camera audio never stalls video and never double-plays.
   useEffect(() => {
-    if (videoRef.current) videoRef.current.muted = muted;
-  }, [muted, mode]);
+    if (videoRef.current) videoRef.current.muted = true;
+  }, [mode]);
 
   // Mode 2: MJPEG stream (<img>) for watch / fallback.
   const mjpegSrc =
@@ -839,88 +831,197 @@ function StreamViewer({
 
   const isOverlay = fs || fallbackFs;
 
-  return (
-    <div className={cn(isOverlay && "fixed inset-0 z-50 flex flex-col bg-black p-2 sm:p-4")}>
-      <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
-        <Button variant="outline" size="sm" onClick={onClose}>
-          <X className="size-4" />
-          返回列表
-        </Button>
-        <div className="flex min-w-0 flex-col">
-          <span className={cn("truncate text-sm font-semibold", isOverlay && "text-white")}>{shortName(cam)}</span>
-          <span className={cn("truncate text-xs text-muted-foreground", isOverlay && "text-white/70")}>
-            {branchOf(cam)}
-          </span>
-        </div>
-      </div>
+  // CSS-fallback fullscreen (watches without Fullscreen API): ancestor .page-enter
+  // keeps `transform` forever via animation-fill-mode:both, which would otherwise
+  // trap position:fixed inside the content column. Disable that animation while open.
+  useEffect(() => {
+    if (!isOverlay) return;
+    const els = Array.from(document.querySelectorAll<HTMLElement>(".page-enter"));
+    const prev = els.map((el) => el.style.animation);
+    for (const el of els) el.style.animation = "none";
+    return () => {
+      els.forEach((el, i) => {
+        el.style.animation = prev[i] || "";
+      });
+    };
+  }, [isOverlay]);
 
-      <div className="mb-3 flex flex-wrap items-center gap-2">
-        {PRESETS.map((p) => (
-          <Button
-            key={p.key}
-            size="sm"
-            variant={p.key === quality ? "default" : "outline"}
-            onClick={() => onQualityChange(p.key)}
-          >
-            {p.label}
-          </Button>
-        ))}
-        {supportsMse() ? (
-          <Button
-            size="sm"
-            variant="secondary"
-            onClick={() => onModeChange(mode === "hd-low" ? "mjpeg" : "hd-low")}
-            title="低延迟模式流量更省且支持声音；兼容模式适配手表"
-          >
-            {mode === "hd-low" ? "切兼容模式" : "切低延迟模式"}
-          </Button>
-        ) : null}
-
-        <div className="ml-auto flex items-center gap-1">
-          {mode === "hd-low" ? (
-            <Button variant="outline" size="sm" onClick={() => setMuted((m) => !m)}>
-              {muted ? <VolumeX className="size-4" /> : <Volume2 className="size-4" />}
-              <span className="ml-1">{muted ? "开声音" : "静音"}</span>
-            </Button>
-          ) : null}
-          <Button variant="outline" size="icon-sm" aria-label="缩小" onClick={() => apply(scale / 1.5, tx / 1.5, ty / 1.5)}>
-            <Minus className="size-4" />
-          </Button>
-          <span className={cn("min-w-12 text-center text-xs tabular-nums", isOverlay && "text-white")}>{scale.toFixed(1)}x</span>
-          <Button variant="outline" size="icon-sm" aria-label="放大" onClick={() => apply(scale * 1.5, tx, ty)}>
-            <Plus className="size-4" />
-          </Button>
-          <Button variant="outline" size="icon-sm" aria-label="复位" onClick={() => apply(1, 0, 0)}>
-            <RotateCcw className="size-4" />
-          </Button>
-          <Button variant="outline" size="icon-sm" aria-label="全屏" onClick={() => void toggleFullscreen()}>
-            {isOverlay ? <Minimize className="size-4" /> : <Maximize className="size-4" />}
-          </Button>
+  const playerNode = (
+    <div
+      ref={playerRef}
+      data-testid="dss-player"
+      className={cn(
+        "rounded-xl border border-border bg-card shadow-sm",
+        isOverlay && "z-50 flex flex-col rounded-none border-0 bg-black p-2 sm:p-3",
+      )}
+      style={
+        isOverlay
+          ? { position: "fixed", top: 0, left: 0, right: 0, bottom: 0, width: "100vw", height: "100vh" }
+          : undefined
+      }
+    >
+      {/* Compact two-row toolbar card (replaces the previous 3 separate floating rows) */}
+      <div
+        className={cn("space-y-2 px-3 pt-2.5 pb-2.5", isOverlay && "rounded-lg")}
+        style={isOverlay ? { backgroundColor: "rgba(24, 24, 27, 0.92)" } : undefined}
+      >
+        <div className="flex flex-wrap items-center gap-2">
           <Button
             variant="outline"
             size="icon-sm"
-            aria-label="重连"
-            onClick={() => {
-              setError(null);
-              setNonce((n) => n + 1);
-            }}
+            onClick={onClose}
+            aria-label="返回列表"
+            title="返回列表"
           >
-            <RefreshCw className="size-4" />
+            {isOverlay ? <X className="size-4" /> : <ChevronLeft className="size-4" />}
           </Button>
+          <div className="flex min-w-0 items-baseline gap-2">
+            <span className={cn("text-base font-semibold tracking-tight", isOverlay && "text-white")}>
+              {shortName(cam)}
+            </span>
+            <span className={cn("truncate rounded bg-muted px-1.5 py-0.5 text-[11px]", isOverlay && "bg-white/10 text-white/70")}>
+              {branchOf(cam)}
+            </span>
+          </div>
+
+          {siblings.length > 1 && onSelectSibling ? (
+            <div className="flex min-w-0 w-full flex-1 items-center sm:w-auto sm:justify-end">
+              <div className="flex max-w-full items-center gap-0.5 overflow-x-auto rounded-lg border border-border bg-muted p-0.5">
+                {siblings.map((c) => {
+                  const selected = c.id === cam.id;
+                  return (
+                    <button
+                      key={c.id}
+                      type="button"
+                      onClick={() => onSelectSibling(c.id)}
+                      className={cn(
+                        "shrink-0 rounded-md px-2 py-1 text-xs font-medium tabular-nums transition-colors",
+                        selected
+                          ? "bg-primary text-primary-foreground shadow-xs"
+                          : "text-muted-foreground hover:text-foreground",
+                      )}
+                    >
+                      {shortName(c)}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          ) : null}
+        </div>
+
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center gap-2">
+            {/* Segmented quality preset */}
+            <div className="flex items-center rounded-lg border border-border bg-muted p-0.5">
+              {PRESETS.map((p) => (
+                <button
+                  key={p.key}
+                  type="button"
+                  onClick={() => onQualityChange(p.key)}
+                  className={cn(
+                    "rounded-md px-2.5 py-1 text-xs font-medium transition-colors",
+                    p.key === quality
+                      ? "bg-primary text-primary-foreground shadow-xs"
+                      : "text-muted-foreground hover:text-foreground",
+                  )}
+                >
+                  {p.label}
+                </button>
+              ))}
+            </div>
+            {supportsMse() ? (
+              <button
+                type="button"
+                onClick={() => onModeChange(mode === "hd-low" ? "mjpeg" : "hd-low")}
+                title="低延迟模式流量更省；兼容模式适配手表但无声音"
+                className={cn(
+                  "h-8 rounded-md border px-2.5 text-xs font-medium transition-colors",
+                  mode === "mjpeg"
+                    ? "border-border bg-accent text-foreground"
+                    : "border-border bg-card text-muted-foreground hover:text-foreground",
+                )}
+              >
+                {mode === "hd-low" ? "兼容模式" : "低延迟模式"}
+              </button>
+            ) : null}
+          </div>
+
+          <div className="flex flex-wrap items-center gap-1.5">
+            {mode === "hd-low" ? (
+              <DssAudioControl camId={cam.id} active={mode === "hd-low"} overlay={isOverlay} />
+            ) : null}
+            <div className="flex items-center rounded-lg border border-border bg-card p-0.5">
+              <button
+                type="button"
+                aria-label="缩小"
+                title="缩小"
+                onClick={() => apply(scale / 1.5, tx / 1.5, ty / 1.5)}
+                className="inline-flex size-7 items-center justify-center rounded text-muted-foreground hover:bg-muted hover:text-foreground"
+              >
+                <Minus className="size-3.5" />
+              </button>
+              <span className="min-w-10 text-center text-xs tabular-nums text-muted-foreground">{scale.toFixed(1)}x</span>
+              <button
+                type="button"
+                aria-label="放大"
+                title="放大"
+                onClick={() => apply(scale * 1.5, tx, ty)}
+                className="inline-flex size-7 items-center justify-center rounded text-muted-foreground hover:bg-muted hover:text-foreground"
+              >
+                <Plus className="size-3.5" />
+              </button>
+            </div>
+            <div className="flex items-center rounded-lg border border-border bg-card p-0.5">
+              <button
+                type="button"
+                aria-label="复位"
+                title="复位缩放"
+                onClick={() => apply(1, 0, 0)}
+                className="inline-flex size-7 items-center justify-center rounded text-muted-foreground hover:bg-muted hover:text-foreground"
+              >
+                <RotateCcw className="size-3.5" />
+              </button>
+              <button
+                type="button"
+                aria-label="重连"
+                title="重新连接"
+                onClick={() => {
+                  setError(null);
+                  setNonce((n) => n + 1);
+                }}
+                className="inline-flex size-7 items-center justify-center rounded text-muted-foreground hover:bg-muted hover:text-foreground"
+              >
+                <RefreshCw className="size-3.5" />
+              </button>
+              <button
+                type="button"
+                aria-label="全屏"
+                title={isOverlay ? "退出全屏" : "全屏（含工具栏，可开关声音）"}
+                onClick={() => void toggleFullscreen()}
+                className="inline-flex size-7 items-center justify-center rounded text-muted-foreground hover:bg-muted hover:text-foreground"
+              >
+                {isOverlay ? <Minimize className="size-3.5" /> : <Maximize className="size-3.5" />}
+              </button>
+            </div>
+          </div>
         </div>
       </div>
 
       <div
         ref={wrapRef}
-        className={cn("relative flex w-full items-center justify-center overflow-hidden rounded-lg border border-border bg-black select-none", isOverlay ? "min-h-0 flex-1" : "aspect-video")}
-        style={{ touchAction: "none" }}
+        className={cn(
+          "relative mx-3 mb-3 flex items-center justify-center overflow-hidden rounded-lg border border-border bg-black select-none",
+          isOverlay && "m-0 min-h-0 flex-1 border-0 rounded-none",
+        )}
+        style={{ aspectRatio: isOverlay ? undefined : "16 / 9", touchAction: "none" }}
       >
         {mode === "hd-low" ? (
           <video
             ref={videoRef}
             playsInline
             autoPlay
-            muted={muted}
+            muted
             controls={false}
             onClick={() => {
               if (videoRef.current && videoRef.current.paused) {
@@ -949,21 +1050,8 @@ function StreamViewer({
           <div className="pointer-events-none absolute left-3 top-3 z-10 rounded bg-black/80 px-3 py-1.5 text-xs text-white">{error}</div>
         ) : null}
       </div>
-
-      {mode === "hd-low" && muted && !isOverlay ? (
-        <div className="mt-2">
-          <Button size="sm" variant="default" onClick={() => setMuted(false)}>
-            <Volume2 className="size-4" />
-            开启现场声音
-          </Button>
-        </div>
-      ) : null}
-
-      <p className={cn("mt-2 text-xs text-muted-foreground", isOverlay && "hidden")}>
-        {mode === "hd-low"
-          ? "低延迟模式（H.264，流量比 MJPEG 省约 70%，画面更顺滑）：双指捏合或按钮缩放、双击 1x/2x 放大、单指平移，支持全屏。"
-          : "兼容模式（MJPEG，适配手表）：不带声音，流量较高；双指捏合/按钮缩放、双击放大。离开页面或返回列表即停止取流。"}
-      </p>
     </div>
   );
+
+  return playerNode;
 }

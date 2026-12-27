@@ -193,3 +193,65 @@ def test_dss_pool_merges_accounts_and_routes_start_video_by_owner(tmp_path, monk
 
     st = pool.status()
     assert st["accounts_total"] == 2 and st["configured"] is True
+
+
+def test_audio_hub_broadcasts_pcm_and_closes_on_silent_stream(monkeypatch, tmp_path) -> None:
+    from observatory.console import dss as dss_mod
+
+    settings = Settings(secret_key="x" * 32, admin_password="pw", data_dir=tmp_path)
+    captured_cmd: list[str] = []
+
+    class _FakeProc:
+        returncode = None
+        stdout = None
+
+        async def wait(self) -> int:
+            return 0
+
+        def kill(self) -> None:
+            self.returncode = -9
+
+    class _FakeStdout:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        async def read(self, _n: int) -> bytes:
+            self.calls += 1
+            if self.calls == 1:
+                return bytes([0, 1]) * 160
+            raise TimeoutError()
+
+    async def fake_exec(*cmd, **_kw):
+        captured_cmd.extend(cmd)
+        proc = _FakeProc()
+        proc.stdout = _FakeStdout()
+        return proc
+
+    class _Pool:
+        async def start_video(self, cid: str) -> str:
+            return f"rtsp://127.0.0.1:19100/{cid}"
+
+    class _Bridge:
+        async def ensure(self, _s) -> None:
+            return None
+
+        async def close(self) -> None:
+            return None
+
+    monkeypatch.setattr(dss_mod, "_bridge", _Bridge())
+    monkeypatch.setattr(dss_mod, "get_pool", lambda _s: _Pool())
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_exec)
+
+    async def run() -> None:
+        hub, q = await dss_mod.acquire_audio_hub("1000035$1$0$0", settings)
+        assert hub.ref_count == 1
+        data = await asyncio.wait_for(q.get(), timeout=1)
+        assert len(data) == 320
+        assert "-an" not in captured_cmd and "-vn" in captured_cmd and "pcm_s16le" in captured_cmd
+        assert "-ar" in captured_cmd and str(dss_mod.AUDIO_PCM_RATE) in captured_cmd
+        # Timeout sentinel (empty bytes) is broadcast so WS can report silent/unavailable.
+        assert await asyncio.wait_for(q.get(), timeout=2) == b""
+        hub._kill()
+        await dss_mod.close_dss(None)
+
+    asyncio.run(run())

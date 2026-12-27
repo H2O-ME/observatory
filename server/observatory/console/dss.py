@@ -7,10 +7,11 @@ Architecture:
     does NOT trigger a fresh login; only a rejected token causes re-login.
   * Stream fan-out: one ffmpeg pull per (channel, mode, quality) shared by all
     viewers; the last viewer leaving stops the pull after an idle grace period.
-  * Low-latency path: H.264 + AAC (audio!) packed as fragmented MP4 and pushed
-    over WebSocket to a MediaSource Extensions (<video>) player — much lower
-    bandwidth than MJPEG, supports sound, full-screen, and drops stale chunks
-    instead of buffering latency.
+  * Low-latency path: pure H.264 packed as fragmented MP4 over WebSocket to a
+    MediaSource Extensions (<video>) player — video stays independent of camera
+    audio quirks so cameras that advertise AAC but send no RTP never stall video.
+  * Live audio path: separate PCM s16le (16 kHz mono) over WebSocket on demand,
+    shared per channel, started only when a viewer enables sound.
   * Compatibility path (Chromium 81 watch): MJPEG with a bounded latest-frame
     queue so frames are dropped rather than queued when the link is slow.
 """
@@ -704,10 +705,9 @@ _bridge = BridgeManager()
 class StreamHub:
     """One ffmpeg process per channel, fanning out to multiple viewers.
 
-    MJPEG mode: each subscriber keeps only a 2-frame queue so slow clients drop
-    stale frames instead of building up latency.
-    MP4 mode: fragmented MP4 over fMP4 (moov once + moof/mdat segments); each
-    subscriber queues segments bounded to 64, dropping old segments if behind.
+    A hub owns one encoder generation. All subscriber and timer changes are
+    synchronous on the event loop; a replacement waits for this worker to exit.
+    MP4 queues hold a complete init and recent independently decodable fragments.
     """
 
     def __init__(self, cid: str, mode: str, quality: str, settings: Any) -> None:
@@ -719,56 +719,93 @@ class StreamHub:
         self.task: asyncio.Task[None] | None = None
         self.subs: set[asyncio.Queue[bytes]] = set()
         self.header = b""  # fMP4 init segment (ftyp+moov) for late joiners
-        self.mime = MP4_MIME
-        self.ref_count = 0
-        self.lock = asyncio.Lock()
+        self.latest = b""
+        self._idle: asyncio.TimerHandle | None = None
+        self._stopping = False
 
     @property
     def key(self) -> tuple[str, str, str]:
         return (self.cid, self.mode, self.quality)
 
+    @property
+    def ref_count(self) -> int:
+        return len(self.subs)
+
+    def _cancel_idle(self) -> None:
+        if self._idle is not None:
+            self._idle.cancel()
+            self._idle = None
+
     async def add_subscriber(self) -> asyncio.Queue[bytes]:
-        q: asyncio.Queue[bytes] = asyncio.Queue(maxsize=48 if self.mode == "mp4" else 2)
-        async with self.lock:
-            if self.header and self.mode == "mp4":
-                with contextlib.suppress(asyncio.QueueFull):
-                    q.put_nowait(self.header)
-            self.subs.add(q)
-            self.ref_count += 1
-            if self.task is None or self.task.done():
-                self.task = asyncio.create_task(self._run(), name=f"dss-{self.mode}-{self.cid}")
+        if self._stopping:
+            raise RuntimeError("video encoder is stopping")
+        self._cancel_idle()
+        q: asyncio.Queue[bytes] = asyncio.Queue(maxsize=3 if self.mode == "mp4" else 2)
+        if self.header:
+            q.put_nowait(self.header)
+            if self.latest:
+                q.put_nowait(self.latest)
+        self.subs.add(q)
+        if self.task is None:
+            self.task = asyncio.create_task(self._run(), name=f"dss-{self.mode}-{self.cid}")
+            # Also runs if cancelled before the coroutine first gets scheduled.
+            self.task.add_done_callback(self._finished)
         return q
 
     async def remove_subscriber(self, q: asyncio.Queue[bytes]) -> None:
-        async with self.lock:
-            self.subs.discard(q)
-            self.ref_count = max(0, self.ref_count - 1)
-            if self.ref_count == 0:
-                asyncio.get_event_loop().call_later(IDLE_STOP_GRACE_S, self._stop_if_idle_sync)
+        if q not in self.subs:
+            return
+        self.subs.remove(q)
+        if not self.subs and not self._stopping:
+            self._idle = asyncio.get_running_loop().call_later(IDLE_STOP_GRACE_S, self.stop)
 
-    def _stop_if_idle_sync(self) -> None:
-        if self.ref_count == 0:
-            t = self.task
-            self.task = None
-            p = self.proc
-            self.proc = None
-            if p is not None and p.returncode is None:
-                with contextlib.suppress(ProcessLookupError):
-                    p.kill()
-            if t is not None and not t.done():
-                t.cancel()
+    def stop(self) -> None:
+        self._cancel_idle()
+        if not self._stopping and self.task is not None:
+            self._stopping = True
+            self.task.cancel()
+
+    def _finished(self, task: asyncio.Task[None]) -> None:
+        self._stopping = True
+        self._cancel_idle()
+        self._broadcast(b"")
+        self.subs.clear()
+        self.header = self.latest = b""
+        self.task = None
+        if _hubs.get(self.key) is self:
+            del _hubs[self.key]
 
     def _broadcast(self, data: bytes) -> None:
-        for q in list(self.subs):
-            while q.full():
-                with contextlib.suppress(asyncio.QueueEmpty):
+        for q in self.subs:
+            if q.full():
+                first = q.get_nowait()
+                if first is self.header and self.header:
+                    # Init is still unread. Keep it and the newest queued GOP,
+                    # even when the incoming item is the end sentinel.
                     q.get_nowait()
-            with contextlib.suppress(asyncio.QueueFull):
-                q.put_nowait(data)
+                    newest = q.get_nowait()
+                    q.put_nowait(first)
+                    q.put_nowait(newest)
+            q.put_nowait(data)
 
-    def _emit_init_box(self, box: bytes, typ: bytes) -> None:
-        self.header += box
-        self._broadcast(box)
+    @staticmethod
+    def _mp4_output(width: int, fps: int, crf: int) -> list[str]:
+        # Limit before scaling. Avoid duplicating frames on low-rate sources;
+        # the time-based IDR also bounds the GOP when below the nominal rate.
+        gop = (fps + 1) // 2
+        vf = (
+            f"fps='if(gt(source_fps,0),min(source_fps,{fps}),{fps})',"
+            f"scale='trunc(min(iw,{width})/2)*2':-2"
+        )
+        return [
+            "-an", "-vf", vf, "-pix_fmt", "yuv420p",
+            "-c:v", "libx264", "-threads", "2", "-preset", "veryfast",
+            "-profile:v", "baseline", "-tune", "zerolatency", "-crf", str(crf),
+            "-g", str(gop), "-sc_threshold", "0", "-forced-idr", "1",
+            "-force_key_frames", f"expr:gte(t,n_forced*{gop}/{fps})",
+            "-f", "mp4", "-movflags", "+frag_keyframe+empty_moov+default_base_moof",
+            "-flush_packets", "1", "pipe:1",
+        ]
 
     async def _run(self) -> None:
         try:
@@ -776,7 +813,7 @@ class StreamHub:
             pool = get_pool(self.settings)
             url = await pool.start_video(self.cid)
             ffmpeg = shutil.which("ffmpeg") or "ffmpeg"
-            w, fps, crf = {"low": ("480", 8, "30"), "mid": ("854", 15, "28"), "hd": ("1280", 20, "26")}[self.quality]
+            w, fps, crf = {"low": (480, 8, 29), "mid": (854, 15, 27), "hd": (1280, 20, 23)}[self.quality]
 
             if self.mode == "mp4":
                 # Pure video: some DSS cameras advertise an AAC track in SDP but
@@ -957,11 +994,171 @@ async def acquire_hub(cid: str, mode: str, quality: str, settings: Any) -> tuple
     return hub, q
 
 
+# ---------------------------------------------------------------------------
+# Independent live audio fan-out (PCM s16le 16kHz mono over WebSocket)
+# ---------------------------------------------------------------------------
+
+
+AUDIO_PCM_RATE = 16000
+AUDIO_START_TIMEOUT_S = 12.0
+AUDIO_IDLE_READ_TIMEOUT_S = 15.0
+
+
+class AudioHub:
+    """One audio-only ffmpeg pull per channel, shared by all sound-enabled viewers.
+
+    Raw s16le PCM is muxer-free, so cameras whose audio track is silent or absent
+    can never block video playback. Viewers that lag drop stale audio chunks.
+    """
+
+    def __init__(self, cid: str, settings: Any) -> None:
+        self.cid = cid
+        self.settings = settings
+        self.proc: asyncio.subprocess.Process | None = None
+        self.task: asyncio.Task[None] | None = None
+        self.subs: set[asyncio.Queue[bytes]] = set()
+        self.ref_count = 0
+        self.lock = asyncio.Lock()
+
+    async def add_subscriber(self) -> asyncio.Queue[bytes]:
+        q: asyncio.Queue[bytes] = asyncio.Queue(maxsize=20)
+        async with self.lock:
+            self.subs.add(q)
+            self.ref_count += 1
+            if self.task is None or self.task.done():
+                self.task = asyncio.create_task(self._run(), name=f"dss-audio-{self.cid}")
+        return q
+
+    async def remove_subscriber(self, q: asyncio.Queue[bytes]) -> None:
+        async with self.lock:
+            self.subs.discard(q)
+            self.ref_count = max(0, self.ref_count - 1)
+            if self.ref_count == 0:
+                asyncio.get_event_loop().call_later(IDLE_STOP_GRACE_S, self._stop_if_idle_sync)
+
+    def _stop_if_idle_sync(self) -> None:
+        if self.ref_count == 0:
+            self._kill()
+
+    def _kill(self) -> None:
+        t = self.task
+        self.task = None
+        p = self.proc
+        self.proc = None
+        if p is not None and p.returncode is None:
+            with contextlib.suppress(ProcessLookupError):
+                p.kill()
+        if t is not None and not t.done():
+            t.cancel()
+
+    def _broadcast(self, data: bytes) -> None:
+        for q in list(self.subs):
+            while q.full():
+                with contextlib.suppress(asyncio.QueueEmpty):
+                    q.get_nowait()
+            with contextlib.suppress(asyncio.QueueFull):
+                q.put_nowait(data)
+
+    async def _run(self) -> None:
+        try:
+            await _bridge.ensure(self.settings)
+            pool = get_pool(self.settings)
+            url = await pool.start_video(self.cid)
+            ffmpeg = shutil.which("ffmpeg") or "ffmpeg"
+            cmd = [
+                ffmpeg,
+                "-threads",
+                "1",
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-rtsp_transport",
+                "tcp",
+                "-analyzeduration",
+                "2000000",
+                "-probesize",
+                "2000000",
+                "-i",
+                url,
+                "-vn",
+                "-ac",
+                "1",
+                "-ar",
+                str(AUDIO_PCM_RATE),
+                "-acodec",
+                "pcm_s16le",
+                "-f",
+                "s16le",
+                "pipe:1",
+            ]
+            self.proc = await asyncio.create_subprocess_exec(
+                *cmd,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                limit=1024 * 1024,
+            )
+            assert self.proc.stdout is not None
+            stdout = self.proc.stdout
+            first_timeout = True
+            empty_rounds = 0
+            while True:
+                try:
+                    timeout = AUDIO_START_TIMEOUT_S if first_timeout else 10.0
+                    chunk = await asyncio.wait_for(stdout.read(3200), timeout=timeout)
+                except TimeoutError:
+                    first_timeout = False
+                    empty_rounds += 1
+                    if empty_rounds >= 6:
+                        break
+                    # Empty chunk = heartbeat "no audio packets right now" (silent).
+                    self._broadcast(b"")
+                    continue
+                empty_rounds = 0
+                first_timeout = False
+                if not chunk:
+                    break
+                self._broadcast(chunk)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - notify subscribers stream ended
+            log.debug("dss audio %s stopped: %s", self.cid, exc)
+        finally:
+            # Empty sentinel tells WS senders to report "no audio / ended" to clients.
+            self._broadcast(b"")
+            p = self.proc
+            self.proc = None
+            if p is not None and p.returncode is None:
+                with contextlib.suppress(ProcessLookupError):
+                    p.kill()
+                with contextlib.suppress(Exception):
+                    await asyncio.wait_for(p.wait(), timeout=3.0)
+
+
+_audio_hubs: dict[str, AudioHub] = {}
+
+
+async def acquire_audio_hub(cid: str, settings: Any) -> tuple[AudioHub, asyncio.Queue[bytes]]:
+    for k in list(_audio_hubs):
+        h = _audio_hubs[k]
+        if h.ref_count == 0 and (h.task is None or h.task.done()):
+            h._stop_if_idle_sync()
+            _audio_hubs.pop(k, None)
+    hub = _audio_hubs.get(cid)
+    if hub is None:
+        hub = AudioHub(cid, settings)
+        _audio_hubs[cid] = hub
+    q = await hub.add_subscriber()
+    return hub, q
+
+
 async def close_dss(app: Any) -> None:
     for hub in list(_hubs.values()):
         if hub.task and not hub.task.done():
             hub.task.cancel()
     _hubs.clear()
+    for hub in list(_audio_hubs.values()):
+        hub._kill()
+    _audio_hubs.clear()
     for p in list(_pools.values()):
         await p.stop_keepalive()
     await _bridge.close()
@@ -1023,14 +1220,11 @@ async def dss_stream(
     return StreamingResponse(generate(), headers=headers)
 
 
-@ws_router.websocket("/ws/{cid}")
-async def dss_ws(websocket: WebSocket, cid: str, q: str = "mid") -> None:
-    """Low-latency fMP4 (H.264 + AAC audio) push over WebSocket (auth via session cookie)."""
-
+async def _authorize_dss_ws(websocket: WebSocket) -> bool:
     settings = websocket.app.state.settings
     token = websocket.cookies.get(SESSION_COOKIE) or ""
     if not token:
-        # Fallback to header/query for non-cookie clients.
+        # Fallback to header for non-cookie clients.
         auth = websocket.headers.get("authorization", "")
         if auth.lower().startswith("bearer "):
             token = auth[7:].strip()
@@ -1041,7 +1235,7 @@ async def dss_ws(websocket: WebSocket, cid: str, q: str = "mid") -> None:
     )
     if payload is None:
         await websocket.close(code=4401)
-        return
+        return False
     if str(payload.get("role") or "admin") != "admin":
         database = getattr(websocket.app.state, "db", None)
         allowed = False
@@ -1061,7 +1255,89 @@ async def dss_ws(websocket: WebSocket, cid: str, q: str = "mid") -> None:
                         allowed = "dss" in user_features(user)
         if not allowed:
             await websocket.close(code=4403)
-            return
+            return False
+    return True
+
+
+@ws_router.websocket("/ws-audio/{cid}")
+async def dss_audio_ws(websocket: WebSocket, cid: str) -> None:
+    """Live audio push: PCM s16le 16 kHz mono binary frames, independent of video."""
+
+    settings = websocket.app.state.settings
+    if not await _authorize_dss_ws(websocket):
+        return
+    if not CHANNEL_ID_RE.match(cid):
+        await websocket.close(code=4400)
+        return
+
+    await websocket.accept()
+    get_pool(settings).start_keepalive()
+    hub, queue = await acquire_audio_hub(cid, settings)
+
+    async def sender() -> None:
+        await websocket.send_json({"type": "init", "format": "pcm_s16le", "sampleRate": AUDIO_PCM_RATE})
+        silent_since: float | None = None
+        silent_reported = False
+        while True:
+            try:
+                data = await asyncio.wait_for(queue.get(), timeout=AUDIO_IDLE_READ_TIMEOUT_S)
+            except TimeoutError:
+                data = b""
+            now = time.monotonic()
+            if not data:
+                if silent_since is None:
+                    silent_since = now
+                quiet_for = now - silent_since
+                # Within first 12s without any audio: still starting up.
+                if quiet_for >= 12.0 and not silent_reported:
+                    silent_reported = True
+                    with contextlib.suppress(Exception):
+                        await websocket.send_json({"type": "status", "state": "silent"})
+                # After 70s completely silent hub (hub kills itself at ~60s), close cleanly.
+                if quiet_for >= 70.0:
+                    with contextlib.suppress(Exception):
+                        await websocket.send_json({"type": "status", "state": "unavailable"})
+                        await websocket.close(code=1000)
+                    return
+                continue
+            silent_since = None
+            silent_reported = False
+            await websocket.send_bytes(data)
+
+    task = asyncio.create_task(sender())
+    recv_task: asyncio.Task[Any] | None = None
+    try:
+        while not task.done():
+            if recv_task is None:
+                recv_task = asyncio.create_task(websocket.receive_text())
+            done, _ = await asyncio.wait({task, recv_task}, return_when=asyncio.FIRST_COMPLETED)
+            if task in done:
+                break
+            if recv_task in done:
+                with contextlib.suppress(asyncio.TimeoutError):
+                    msg = recv_task.exception()
+                    if msg is not None:
+                        break
+                recv_task = None
+    except (WebSocketDisconnect, asyncio.TimeoutError, asyncio.CancelledError, RuntimeError):
+        log.debug("dss audio ws exited normally")
+    finally:
+        tasks_to_reap = [task]
+        if recv_task is not None and not recv_task.done():
+            recv_task.cancel()
+            tasks_to_reap.append(recv_task)
+        task.cancel()
+        await asyncio.gather(*tasks_to_reap, return_exceptions=True)
+        await hub.remove_subscriber(queue)
+
+
+@ws_router.websocket("/ws/{cid}")
+async def dss_ws(websocket: WebSocket, cid: str, q: str = "mid") -> None:
+    """Low-latency fMP4 (H.264 video) push over WebSocket (auth via session cookie)."""
+
+    settings = websocket.app.state.settings
+    if not await _authorize_dss_ws(websocket):
+        return
     if not CHANNEL_ID_RE.match(cid) or q not in ("low", "mid", "hd"):
         await websocket.close(code=4400)
         return
