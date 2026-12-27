@@ -188,10 +188,10 @@ export function DssPage() {
     if (viewport === "watch") setMode("mjpeg");
   }, [viewport]);
 
-  const load = useCallback(async () => {
+  const load = useCallback(async (manual = false) => {
     const cached = readCachedCameras();
     if (cached.length > 0) {
-      setCameras(cached);
+      setCameras((prev) => (prev.length > cached.length ? prev : cached));
       setLoading(false);
       setRefreshing(true);
     } else {
@@ -199,21 +199,29 @@ export function DssPage() {
     }
     setError(null);
     const ctrl = new AbortController();
-    const timer = window.setTimeout(() => ctrl.abort(), 12000);
+    const timer = window.setTimeout(() => ctrl.abort(), 60000);
     try {
       void fetch("/api/v1/dss/status", { credentials: "include", signal: ctrl.signal })
         .then(async (sr) => {
           if (sr.ok) setStatus((await sr.json()).data as DssStatus);
         })
         .catch(() => {});
-      const cr = await fetch("/api/v1/dss/cameras", { credentials: "include", signal: ctrl.signal });
+      const cr = await fetch(`/api/v1/dss/cameras${manual ? "?force=1" : ""}`, {
+        credentials: "include",
+        signal: ctrl.signal,
+      });
       if (!cr.ok) {
         const body = await cr.json().catch(() => ({}));
         throw new Error(body?.message || `通道列表获取失败（${cr.status}）`);
       }
       const list = ((await cr.json()).data as { cameras: DssCamera[] }).cameras || [];
-      setCameras(list);
-      writeCachedCameras(list);
+      // Guard against partial refreshes wiping out a fuller list on screen.
+      setCameras((prev) => {
+        if (list.length === 0) return prev.length ? prev : list;
+        if (prev.length >= 20 && list.length < prev.length * 0.7) return prev;
+        writeCachedCameras(list);
+        return list;
+      });
     } catch (e) {
       if (cached.length === 0) {
         setError(e instanceof Error ? (e.name === "AbortError" ? "读取超时，请点重试" : e.message) : "加载失败");
@@ -294,7 +302,7 @@ export function DssPage() {
                 </button>
               ))}
             </div>
-            <Button variant="outline" size="sm" onClick={() => void load()} disabled={loading || refreshing}>
+            <Button variant="outline" size="sm" onClick={() => void load(true)} disabled={loading || refreshing}>
               <RefreshCw className={cn("size-4", (loading || refreshing) && "animate-spin")} />
               刷新列表
             </Button>

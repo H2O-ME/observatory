@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -361,4 +362,34 @@ def test_api_json_reuses_persistent_https_connection(monkeypatch, tmp_path) -> N
     for _ in range(3):
         d = client._api_json("POST", "/admin/API/MTS/Video/StartVideo?token=t", {"a": 1}, "t")
         assert d["code"] == 1000
-    assert len(made) == 1 and made[0].requests == 3
+    assert len(made) == 3 and all(c.sock is None for c in made)
+
+
+def test_pool_partial_refresh_never_wipes_full_cache(monkeypatch, tmp_path) -> None:
+    from observatory.console import dss as dss_mod
+
+    settings = SimpleNamespace(
+        dss_api_base="https://dss-public-test.example.com",
+        dss_accounts_json='{"accounts":[{"username":"u1","password":"p1","label":"一段一楼"},'
+        '{"username":"u2","password":"p2","label":"三段五楼"}]}',
+        data_dir=tmp_path,
+    )
+    pool = dss_mod.DssPool(settings)
+    full = [
+        {"id": "1000035$1$0$0", "name": "1-102", "group": "一段一楼", "org": "1段", "org_path": "一段一楼 · 1段"},
+        {"id": "1000107$1$0$0", "name": "3-503", "group": "三段五楼", "org": "5段", "org_path": "三段五楼 · 5段"},
+    ]
+    pool._merged_cache = list(full)
+    pool._merged_cache_until = time.monotonic() - 1  # expired -> triggers refresh
+    pool._clients["u1"]._cam_cache = [full[0]]
+    pool._clients["u2"]._cam_cache = [full[1]]
+
+    async def fake_list(self):
+        if self.username == "u1":
+            raise AppError.internal("timeout")  # segment-1 account times out
+        return [{"id": "1000107$1$0$0", "name": "3-503", "org": "5段"}]
+
+    monkeypatch.setattr(dss_mod.DssClient, "list_channels", fake_list)
+    monkeypatch.setattr(pool, "start_keepalive", lambda: None)
+    got = asyncio.run(pool.list_channels(force=True))
+    assert len(got) == 2, f"partial refresh must not shrink list: {got}"

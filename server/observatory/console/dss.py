@@ -280,50 +280,38 @@ class DssClient:
         until = time.monotonic() + max(300.0, dur_min * 60 - 120)
         return str(tok), until
 
-    def _get_http_conn(self, timeout: float = 15.0) -> http.client.HTTPSConnection:
-        if self._http_conn is None:
-            u = urllib.parse.urlparse(self.base)
-            self._http_conn = http.client.HTTPSConnection(
-                u.hostname,
-                u.port or 443,
-                timeout=timeout,
-                context=ssl.create_default_context(),
-            )
-        return self._http_conn
-
-    def _close_http_conn(self) -> None:
-        if self._http_conn is not None:
-            with contextlib.suppress(Exception):
-                self._http_conn.close()
-            self._http_conn = None
-
     def _api_json(self, method: str, path: str, body: dict[str, Any] | None, tok: str) -> dict[str, Any]:
+        # One private socket per request, ALWAYS closed in finally. Sharing a
+        # single HTTPSConnection across asyncio.to_thread workers caused response
+        # interleaving/cross-talk when a caller timed out while the thread still
+        # owned the socket (14/15 accounts timed out). Fresh TLS is ~0.4s here.
         data = json.dumps(body).encode("utf-8") if body is not None else None
         headers = {"Content-Type": "application/json", "User-Agent": HTTP_UA, "X-Subject-Token": tok}
-        with self._http_lock:
-            for attempt in (0, 1):
-                conn = self._get_http_conn(timeout=12.0)
-                try:
-                    conn.request(method, path, body=data, headers=headers)
-                    resp = conn.getresponse()
-                    raw_bytes = resp.read()
-                    if resp.status == 401:
-                        raise _DssAuthRejected("token rejected (401)")
-                    if resp.status >= 400:
-                        raise AppError.internal(f"DSS 接口返回 {resp.status}: {raw_bytes.decode('utf-8', 'replace')[:200]}")
-                    return json.loads(raw_bytes.decode("utf-8") or "{}")
-                except _DssAuthRejected:
+        u = urllib.parse.urlparse(self.base)
+        for attempt in (0, 1):
+            conn = http.client.HTTPSConnection(
+                u.hostname,
+                u.port or 443,
+                timeout=9.0,
+                context=ssl.create_default_context(),
+            )
+            try:
+                conn.request(method, path, body=data, headers=headers)
+                resp = conn.getresponse()
+                raw_bytes = resp.read()
+                if resp.status == 401:
+                    raise _DssAuthRejected("token rejected (401)")
+                if resp.status >= 400:
+                    raise AppError.internal(f"DSS 接口返回 {resp.status}: {raw_bytes.decode('utf-8', 'replace')[:200]}")
+                return json.loads(raw_bytes.decode("utf-8") or "{}")
+            except (_DssAuthRejected, AppError):
+                raise
+            except Exception:
+                if attempt == 1:
                     raise
-                except AppError:
-                    # Server answered with non-2xx JSON; connection is still healthy unless closed.
-                    if self._http_conn and self._http_conn.sock is None:
-                        self._close_http_conn()
-                    raise
-                except Exception:
-                    # Stale half-closed keep-alive socket or network reset: reconnect once.
-                    self._close_http_conn()
-                    if attempt == 1:
-                        raise
+            finally:
+                with contextlib.suppress(Exception):
+                    conn.close()
 
     async def list_channels(self) -> list[dict[str, Any]]:
         now = time.monotonic()
@@ -529,6 +517,29 @@ class DssPool:
         self._merged_cache_until = 0.0
         self._owners_path = Path(settings.data_dir) / "dss_owners_cache.json"
         self._owners_loaded = False
+        self._channels_path = Path(settings.data_dir) / "dss_channels_cache.json"
+        self._list_lock = asyncio.Lock()
+
+    def _load_channels_disk(self) -> None:
+        with contextlib.suppress(Exception):
+            data = json.loads(self._channels_path.read_text(encoding="utf-8"))
+            cams = data.get("cameras")
+            if isinstance(cams, list) and cams:
+                self._merged_cache = cams
+                self._merged_cache_until = time.monotonic() + 60.0
+                for ch in cams:
+                    cid = str(ch.get("id") or "")
+                    grp = str(ch.get("group") or "")
+                    for uname, c in self._clients.items():
+                        if c.label and grp.startswith(c.label):
+                            self._owners.setdefault(cid, uname)
+                            break
+
+    def _save_channels_disk(self) -> None:
+        with contextlib.suppress(Exception):
+            tmp = self._channels_path.with_suffix(".json.tmp")
+            tmp.write_text(json.dumps({"saved_at": time.time(), "cameras": self._merged_cache}, ensure_ascii=False), encoding="utf-8")
+            tmp.replace(self._channels_path)
 
     def _load_owners_disk(self) -> None:
         if self._owners_loaded:
@@ -580,52 +591,104 @@ class DssPool:
             "channels_cached": len(self._merged_cache),
         }
 
-    async def list_channels(self) -> list[dict[str, Any]]:
+    async def list_channels(self, *, force: bool = False) -> list[dict[str, Any]]:
         now = time.monotonic()
-        if self._merged_cache and now < self._merged_cache_until:
+        if not self._merged_cache:
+            self._load_channels_disk()
+        if not force and self._merged_cache and now < self._merged_cache_until:
             return self._merged_cache
         clients = self.clients
         if not clients:
             raise AppError.internal("DSS 账号未配置（需设置 OBS_DSS_ACCOUNTS_JSON 或 OBS_DSS_USERNAME）")
         self.start_keepalive()
-        results = await asyncio.gather(
-            *(asyncio.wait_for(c.list_channels(), timeout=22.0) for c in clients),
-            return_exceptions=True,
-        )
-        merged: list[dict[str, Any]] = []
-        owners: dict[str, str] = {}
-        for client, res in zip(clients, results, strict=False):
-            if isinstance(res, Exception):
-                log.warning("dss account %s channel fetch failed: %s", client.username, res)
-                continue
-            for ch in res or []:
-                cid = str(ch.get("id") or "")
-                if not cid or cid in owners:
+
+        # Serialize refreshes and cap concurrency at 4 accounts at a time. Firing
+        # 15 concurrent directory-tree requests across the school tunnel caused
+        # mass timeouts and partial caches.
+        async with self._list_lock:
+            if not force and self._merged_cache and time.monotonic() < self._merged_cache_until:
+                return self._merged_cache
+            sem = asyncio.Semaphore(4)
+
+            async def fetch_one(c: DssClient):
+                async with sem:
+                    return await c.list_channels()
+
+            results = await asyncio.gather(*(fetch_one(c) for c in clients), return_exceptions=True)
+
+            # Build candidate per account, falling back to that account's last
+            # known good channel list (from memory or disk snapshot) on failure.
+            merged: list[dict[str, Any]] = []
+            owners: dict[str, str] = {}
+            ok_accounts = 0
+            disk_by_account: dict[str, list[dict[str, Any]]] = {}
+            with contextlib.suppress(Exception):
+                raw_disk = json.loads(self._channels_path.read_text(encoding="utf-8"))
+                for item in raw_disk.get("cameras") or []:
+                    disk_by_account.setdefault(str(item.get("group") or ""), []).append(item)
+
+            for client, res in zip(clients, results, strict=False):
+                source: list[dict[str, Any]] | None = None
+                if not isinstance(res, Exception) and res:
+                    ok_accounts += 1
+                    source = list(res)
+                elif client._cam_cache:
+                    source = client._cam_cache
+                else:
+                    group_key = client.label
+                    disk_items = disk_by_account.get(group_key)
+                    if disk_items:
+                        source = [
+                            {
+                                "id": str(x.get("id") or ""),
+                                "name": str(x.get("name") or ""),
+                                "org": str(x.get("org") or group_key),
+                            }
+                            for x in disk_items
+                        ]
+                if not source:
+                    if isinstance(res, Exception):
+                        log.warning("dss account %s channel fetch failed: %s", client.username, res)
                     continue
-                owners[cid] = client.username
-                group = client.label or str(ch.get("org") or "监控")
-                org_path = str(ch.get("org_path") or ch.get("org") or "监控")
-                if client.label:
-                    org_path = f"{client.label} · {org_path}"
-                merged.append(
-                    {
-                        "id": cid,
-                        "name": str(ch.get("name") or ""),
-                        "org": str(ch.get("org") or group),
-                        "group": group,
-                        "org_path": org_path,
-                    }
+                group = client.label or "监控"
+                for ch in source:
+                    cid = str(ch.get("id") or "")
+                    if not cid or cid in owners:
+                        continue
+                    owners[cid] = client.username
+                    ch_org = str(ch.get("org") or group)
+                    org_path = f"{group} · {ch_org}" if client.label else str(ch.get("org_path") or ch_org)
+                    merged.append(
+                        {
+                            "id": cid,
+                            "name": str(ch.get("name") or ""),
+                            "org": ch_org,
+                            "group": group,
+                            "org_path": org_path,
+                        }
+                    )
+
+            # Never degrade: if this refresh produced fewer cameras than the
+            # known-good cached set and fewer accounts succeeded, keep the fuller set.
+            if self._merged_cache and len(merged) < len(self._merged_cache) and ok_accounts < len(clients):
+                log.warning(
+                    "dss partial refresh (%s cams from %s/%s accounts) ignored; keeping %s cached",
+                    len(merged), ok_accounts, len(clients), len(self._merged_cache),
                 )
-        if not merged and self._merged_cache:
-            return self._merged_cache
-        if not merged and results and all(isinstance(r, Exception) for r in results):
-            raise AppError.internal("所有 DSS 账号均读取通道失败，请稍后重试")
-        self._owners.update(owners)
-        self._owners_loaded = True
-        self._save_owners_disk()
-        self._merged_cache = merged
-        self._merged_cache_until = time.monotonic() + CAMERA_CACHE_TTL_S
-        return merged
+                self._merged_cache_until = time.monotonic() + 60.0
+                return self._merged_cache
+            if not merged:
+                if self._merged_cache:
+                    return self._merged_cache
+                raise AppError.internal("暂时读取不到监控通道，请点刷新重试")
+
+            self._owners.update(owners)
+            self._owners_loaded = True
+            self._save_owners_disk()
+            self._merged_cache = merged
+            self._merged_cache_until = time.monotonic() + CAMERA_CACHE_TTL_S
+            self._save_channels_disk()
+            return merged
 
     async def start_video(self, cid: str) -> str:
         if not CHANNEL_ID_RE.match(cid):
@@ -1276,10 +1339,10 @@ async def dss_status(request: Request) -> dict[str, Any]:
 
 
 @router.get("/cameras")
-async def dss_cameras(request: Request) -> dict[str, Any]:
+async def dss_cameras(request: Request, force: int = Query(default=0)) -> dict[str, Any]:
     pool = get_pool(get_settings(request))
     pool.start_keepalive()
-    channels = await pool.list_channels()
+    channels = await pool.list_channels(force=bool(force))
     return {"cameras": channels}
 
 
