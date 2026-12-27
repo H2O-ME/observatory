@@ -123,7 +123,6 @@ export function useDssVideo({ videoRef, url, onUnsupported }: {
       let mime: string | undefined;
       let ended = false;
       let playing = false;
-      let lastAppendEnd = 0;
       let lastProgress = performance.now();
       let lastSeekAt = 0;
       let playRequested = false;
@@ -177,7 +176,6 @@ export function useDssVideo({ videoRef, url, onUnsupported }: {
         if (!next) return;
         try {
           buffer.appendBuffer(next);
-          lastAppendEnd = performance.now();
         } catch {
           reconnect("视频缓冲异常，正在重连…");
         }
