@@ -4,7 +4,7 @@ import { ChevronLeft, Cctv, Maximize, Minimize, Minus, Play, Plus, RefreshCw, Ro
 import { EmptyBlock, ErrorBlock, LoadingBlock } from "@/components/async-state";
 import { DssAudioControl } from "@/components/dss-audio-control";
 import { DssCampus2D } from "@/components/dss-campus-2d";
-import { DssQuickRecordButton, DssRecordPanel } from "@/components/dss-record-panel";
+import { DssQuickRecordButton } from "@/components/dss-record-panel";
 import { PageHeader } from "@/components/page-header";
 import { Button } from "@/components/ui/button";
 import { supportsDssMse, useDssVideo, type DssMode as Mode, type DssQuality as Quality } from "@/hooks/use-dss-playback";
@@ -85,8 +85,6 @@ export function DssPage() {
   const [viewMode, setViewMode] = useState<CampusViewMode>(() => defaultCampusView(isWatch));
   const [selectedSeg, setSelectedSeg] = useState<number | null>(null);
   const [selectedFloor, setSelectedFloor] = useState<number | null>(null);
-  const [showRecords, setShowRecords] = useState(false);
-
   const switchViewMode = (next: CampusViewMode) => {
     const target = isWatch && next === "campus3d" ? "campus2d" : next;
     setViewMode(target);
@@ -244,9 +242,9 @@ export function DssPage() {
                 </button>
               ))}
             </div>
-            <Button variant={showRecords ? "default" : "outline"} size="sm" onClick={() => setShowRecords((v) => !v)}>
-              {showRecords ? "返回监控" : "后台录制"}
-            </Button>
+            <a href="/recordings" className="inline-flex h-8 items-center rounded-md border border-border px-2.5 text-xs font-medium hover:bg-accent">
+              去录制中心
+            </a>
             <Button variant="outline" size="sm" onClick={() => void load()} disabled={loading || refreshing}>
               <RefreshCw className={cn("size-4", (loading || refreshing) && "animate-spin")} />
               刷新列表
@@ -264,11 +262,6 @@ export function DssPage() {
         }
       />
 
-      {showRecords ? (
-        <div className="mt-4">
-          <DssRecordPanel cameras={cameras} />
-        </div>
-      ) : (
       <div className="mt-4 space-y-5">
         {loading ? <LoadingBlock label="正在读取监控通道…" /> : null}
         {error ? <ErrorBlock message={cameras.length ? `保留上次加载的通道。${error}` : error} onRetry={() => void load()} /> : null}
@@ -376,7 +369,6 @@ export function DssPage() {
           </div>
         ) : null}
       </div>
-      )}
     </div>
   );
 }

@@ -129,7 +129,9 @@ class WebDavStorage:
             "username": str(self.cfg.get("username") or ""),
             "has_password": bool(self.cfg.get("password")),
             "remote_dir": str(self.cfg.get("remote_dir") or "dss-recordings"),
-            "keep_local": bool(self.cfg.get("keep_local")),
+            # Local copies are always deleted after a verified upload;
+            # keep_local is retained in config only for backward compat.
+            "keep_local": False,
             "allow_private": bool(self.cfg.get("allow_private")),
             "upload_mbps": int(self.cfg.get("upload_mbps") or 8),
             "status": dict(self.status, pending=self._queue.qsize() if self._queue else 0, uploaded_count=len(self.uploaded)),
@@ -163,7 +165,8 @@ class WebDavStorage:
             "username": str(body.get("username", self.cfg.get("username", ""))).strip()[:120],
             "password": password,
             "remote_dir": remote_dir,
-            "keep_local": bool(body.get("keep_local", self.cfg.get("keep_local", False))),
+            # Uploaded recordings never linger locally (verified-remote delete).
+            "keep_local": False,
             "allow_private": allow_private,
             "upload_mbps": upload_mbps,
         }
@@ -305,12 +308,13 @@ class WebDavStorage:
                     self._save_index()
                     self.status["last_upload_at_ms"] = int(time.time() * 1000)
                     self.status["last_error"] = ""
-                    if not self.cfg.get("keep_local"):
-                        with contextlib.suppress(OSError):
-                            path.unlink()
-                        marker = path.with_suffix("").as_posix() + ".audio"
-                        with contextlib.suppress(OSError):
-                            Path(marker).unlink(missing_ok=True)
+                    # Verified upload: delete local copy unconditionally so
+                    # disk only holds not-yet-uploaded segments.
+                    with contextlib.suppress(OSError):
+                        path.unlink()
+                    marker = path.with_suffix("").as_posix() + ".audio"
+                    with contextlib.suppress(OSError):
+                        Path(marker).unlink(missing_ok=True)
             finally:
                 self._in_flight.discard(path.name)
                 self.status["pending"] = self._queue.qsize()

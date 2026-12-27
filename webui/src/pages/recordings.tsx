@@ -16,6 +16,7 @@ import {
 
 import { EmptyBlock, ErrorBlock, LoadingBlock } from "@/components/async-state";
 import { DssCampus2D } from "@/components/dss-campus-2d";
+import { WebDavSettings } from "@/components/dss-record-panel";
 import { PageHeader } from "@/components/page-header";
 import { Button } from "@/components/ui/button";
 import { useViewport } from "@/hooks/use-viewport";
@@ -344,6 +345,15 @@ export function RecordingsPage() {
     void refresh();
   };
 
+  const dismiss = async (cid: string) => {
+    try {
+      await fetch(`/api/v1/dss/record/dismiss?cid=${encodeURIComponent(cid)}`, { method: "POST", credentials: "include" });
+    } catch {
+      setErrMsg("清除已完成记录失败");
+    }
+    void refresh();
+  };
+
   const remove = async (name: string) => {
     try {
       await fetch(`/api/v1/dss/record/files/${encodeURIComponent(name)}`, { method: "DELETE", credentials: "include" });
@@ -358,6 +368,7 @@ export function RecordingsPage() {
   };
 
   const activeTasks = tasks.filter((t) => t.running);
+  const doneTasks = tasks.filter((t) => !t.running && (t.state === "done" || t.state === "error"));
   const totalLocal = files.reduce((s, f) => s + (f.size_bytes || 0), 0);
 
   return (
@@ -365,7 +376,7 @@ export function RecordingsPage() {
       <PageHeader
         title="录制中心"
         eyebrow="服务器后台录制"
-        description="和视频监控同一套楼层平面 / 3D 导览 / 分组卡片选通道：点房间就是选中/取消，反复点不影响正在录的。选好画质、时长（或预约），下方实时估算文件大小；WebDAV 凭据仍仅管理员可见。"
+        description="和视频监控同一套楼层平面 / 3D 导览 / 分组卡片选通道：点房间就是选中/取消，反复点不影响正在录的。选好画质、时长（或预约），下方实时估算文件大小；WebDAV 配置在本页底部（仅管理员）。"
         actions={
           <>
             <div className="flex rounded-lg border border-border bg-card p-1">
@@ -812,6 +823,43 @@ export function RecordingsPage() {
         )}
       </section>
 
+      {/* 已完成（自然录完/到时结束，保留可见直到手动清除，不再直接消失） */}
+      {doneTasks.length > 0 ? (
+        <section className="rounded-xl border border-border bg-card p-3 sm:p-4 space-y-2">
+          <h2 className="text-sm font-semibold">已完成（{doneTasks.length}）</h2>
+          <p className="text-xs text-muted-foreground">录完的任务会留在这里方便确认，点「清除」即从列表移除（录像文件不受影响）。</p>
+          <div className="space-y-2">
+            {doneTasks.map((t) => {
+              const cam = cameras.find((c) => c.id === t.cid);
+              const name = cam ? shortCamName(cam) : t.label || t.cid;
+              const isError = t.state === "error";
+              return (
+                <div key={t.cid} className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border px-3 py-2 text-xs">
+                  <div className="min-w-0">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span className="size-2 shrink-0 rounded-full" style={{ backgroundColor: isError ? "#dc2626" : "#059669" }} />
+                      <span className="font-medium text-sm">{name}</span>
+                      <span className="rounded border border-border px-1.5 py-0.5 text-[11px] text-muted-foreground">
+                        {isError ? "录制失败" : "已完成"}
+                      </span>
+                      <span className="text-muted-foreground">{t.quality_label || t.quality}{t.with_audio ? " · 含音频" : " · 无音频"}</span>
+                    </div>
+                    <div className="mt-0.5 text-muted-foreground">
+                      {fmtTime(t.record_started_at_ms || t.start_at_ms)} 开始 · 时长 {fmtDur(t.duration_s)}
+                      {t.segments_done > 0 ? <> · 已合成 {t.segments_done} 段</> : null}
+                      {t.last_error ? <span style={{ color: "#dc2626" }}> · {t.last_error}</span> : null}
+                    </div>
+                  </div>
+                  <Button variant="outline" size="sm" onClick={() => void dismiss(t.cid)}>
+                    <X className="size-3.5" /> 清除
+                  </Button>
+                </div>
+              );
+            })}
+          </div>
+        </section>
+      ) : null}
+
       {/* 回放 */}
       {playSrc ? (
         <section className="rounded-xl border border-border bg-card p-3 space-y-2">
@@ -879,13 +927,9 @@ export function RecordingsPage() {
         )}
       </section>
 
-      {!isAdmin ? (
+      {isAdmin ? <WebDavSettings /> : (
         <p className="text-xs text-muted-foreground">
           WebDAV 存储配置仅管理员可见；你拥有「视频监控」权限即可新建、停止录制和删除录像。
-        </p>
-      ) : (
-        <p className="text-xs text-muted-foreground">
-          WebDAV 配置在视频监控页的「后台录制」面板里维护（仅管理员可见）。
         </p>
       )}
     </div>

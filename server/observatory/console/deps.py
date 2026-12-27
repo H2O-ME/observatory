@@ -271,7 +271,7 @@ async def require_console_access(request: Request) -> dict:
             return user_payload
         # DSS recording control & file cleanup are open to accounts granted the dss feature.
         if "dss" in perms and feature == "dss":
-            if method == "POST" and rel in (["dss", "record", "start"], ["dss", "record", "stop"]):
+            if method == "POST" and rel in (["dss", "record", "start"], ["dss", "record", "stop"], ["dss", "record", "dismiss"]):
                 return user_payload
             if (
                 method == "DELETE"

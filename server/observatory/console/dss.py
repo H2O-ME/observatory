@@ -2002,6 +2002,13 @@ async def dss_record_stop(request: Request, cid: str = Query(...)) -> dict[str, 
     return {"ok": ok}
 
 
+@router.post("/record/dismiss")
+async def dss_record_dismiss(request: Request, cid: str = Query(...)) -> dict[str, Any]:
+    rec_mgr = _ensure_recorder(request)
+    ok = rec_mgr.dismiss(cid)
+    return {"ok": ok}
+
+
 @router.get("/record/tasks")
 async def dss_record_tasks(request: Request) -> dict[str, Any]:
     rec_mgr = _ensure_recorder(request)

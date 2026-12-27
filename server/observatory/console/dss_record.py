@@ -694,9 +694,15 @@ class DssRecorderManager:
         return task
 
     def _on_task_done(self, cid: str, task: RecorderTask) -> None:
-        if self._tasks.get(cid) is task and not task.stopping:
-            # Auto-remove completed/expired scheduled tasks once cleanup finished.
-            self._tasks.pop(cid, None)
+        # Natural completion (duration reached / finished) keeps the task in
+        # the registry as a visible "done" record until the user dismisses it,
+        # instead of vanishing silently. User-stopped tasks set `stopping`
+        # and are still removed immediately by stop().
+        if task.stopping:
+            return
+        if self._tasks.get(cid) is task:
+            if task.state not in ("done", "error"):
+                task.state = "done"
             self._persist_schedule()
 
     async def stop(self, cid: str) -> bool:
@@ -716,10 +722,24 @@ class DssRecorderManager:
         out = []
         for t in list(self._tasks.values()):
             d = t.to_dict()
-            if d["running"]:
+            # Include naturally finished tasks (done/error) so completed
+            # recordings stay visible until dismissed; stop() removes its
+            # own task, dismissed ones are dropped from the registry.
+            if d["running"] or d["state"] in ("done", "error"):
                 out.append(d)
-        out.sort(key=lambda x: (0 if not x["scheduled"] else 1, x["start_at_ms"]))
+        out.sort(key=lambda x: (0 if x["running"] and not x["scheduled"] else 1 if x["running"] else 2, x["start_at_ms"]))
         return out
+
+    def dismiss(self, cid: str) -> bool:
+        """Remove a finished/error task record from the list (no-op if running)."""
+        task = self._tasks.get(cid)
+        if task is None:
+            return False
+        if task.task is not None and not task.task.done():
+            return False
+        self._tasks.pop(cid, None)
+        self._persist_schedule()
+        return True
 
     def storage_info(self) -> dict[str, Any]:
         try:
