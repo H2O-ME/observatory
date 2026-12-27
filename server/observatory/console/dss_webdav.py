@@ -399,7 +399,11 @@ class WebDavStorage:
             if k in resp.headers:
                 out_headers[k] = resp.headers[k]
         if download:
-            out_headers["Content-Disposition"] = f'attachment; filename="{name}"'
+            ascii_fallback = name.encode("ascii", "ignore").decode() or "recording.mp4"
+            out_headers["Content-Disposition"] = (
+                f'attachment; filename="{ascii_fallback}"; '
+                f"filename*=UTF-8''{urllib.parse.quote(name, safe='')}"
+            )
 
         async def gen():
             try:

@@ -22,6 +22,7 @@ import re
 import shutil
 import struct
 import time
+import urllib.parse
 from pathlib import Path
 from typing import Any, IO
 
@@ -40,11 +41,31 @@ AUDIO_GAP_FILL_AFTER_S = 3.0  # fill silence after 3 s audio outage to keep A/V 
 MIN_AUDIO_BYTES_FOR_TRACK = 16000  # >= 0.5 s of real PCM (excluding silence padding)
 
 SAFE_CID_RE = re.compile(r"^\d{4,12}(\$\d{1,3}){1,4}$")
-SAFE_FILE_RE = re.compile(r"^\d{13}_\d+-\d+-\d+-\d+\.mp4$")
+# New human-friendly: 2026-12-27_20-05-30_1-301.mp4 (label percent-encoded; never contains raw '_')
+SAFE_FILE_NEW_RE = re.compile(r"^(\d{4})-(\d{2})-(\d{2})_(\d{2})-(\d{2})-(\d{2})_([A-Za-z0-9%.-]+?)(?:_r(\d{1,2}))?\.mp4$")
+# Legacy: 1798372271135_1000043-1-0-0.mp4
+SAFE_FILE_OLD_RE = re.compile(r"^(\d{13})_(\d+-\d+-\d+-\d+)\.mp4$")
+SAFE_FILE_RE = re.compile(
+    r"^(?:\d{4}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2}_[A-Za-z0-9%.-]+(?:_r\d{1,2})?|\d{13}_\d+-\d+-\d+-\d+)\.mp4$"
+)
 PART_V_RE = re.compile(r"^rec_\d{13}_[\d-]+\.video\.part$")
 PART_A_RE = re.compile(r"^rec_\d{13}_[\d-]+\.audio\.part$")
-BUILDING_RE = re.compile(r"^\d{13}_[\d-]+\.building\.mp4$")
-MARKER_RE = re.compile(r"^\d{13}_[\d-]+\.audio$")
+BUILDING_RE = re.compile(r"^build_[\w%.\-]+\.building\.mp4$")
+MARKER_RE = re.compile(r"^[\w%.\-]+\.audio$")
+
+
+def _safe_label(label: str, cid: str) -> str:
+    s = (label or "").strip()
+    if not s or s == cid or re.search(r"\d{7}\$\d", s):
+        s = "cam-" + cid.split("$", 1)[0]
+    enc = urllib.parse.quote(s, safe="-")
+    return enc[:80] or "camera"
+
+
+def _pretty_name(start_ms: int, label: str, cid: str) -> str:
+    t = time.localtime(start_ms / 1000.0)
+    stamp = time.strftime("%Y-%m-%d_%H-%M-%S", t)
+    return f"{stamp}_{_safe_label(label, cid)}.mp4"
 
 
 def _cid_dash(cid: str) -> str:
@@ -56,6 +77,26 @@ def _dash_cid(tag: str) -> str:
     if len(parts) == 4 and all(p.isdigit() for p in parts):
         return f"{parts[0]}${parts[1]}${parts[2]}${parts[3]}"
     return tag
+
+
+def _file_meta(name: str, lm: dict[str, str]) -> tuple[str, str, int]:
+    """Return (cid, label, started_at_ms) for legacy or human-friendly MP4 names."""
+    old = SAFE_FILE_OLD_RE.fullmatch(name)
+    if old:
+        ms = int(old.group(1))
+        cid = _dash_cid(old.group(2))
+        return cid, lm.get(cid) or cid, ms
+    m = SAFE_FILE_NEW_RE.fullmatch(name)
+    if m:
+        y, mo, d, hh, mm, ss, raw_label, _suffix = m.groups()
+        try:
+            ts = round(time.mktime((int(y), int(mo), int(d), int(hh), int(mm), int(ss), 0, 0, -1)) * 1000)
+        except (OverflowError, ValueError):
+            ts = 0
+        label = urllib.parse.unquote(raw_label)
+        cid = next((c for c, v in lm.items() if v == label), "") or label
+        return cid, label, ts
+    return "", name, 0
 
 
 def _safe_child(root: Path, filename: str, pattern: re.Pattern[str]) -> Path:
@@ -148,7 +189,15 @@ class RecorderTask:
 
     def _names(self, start_ms: int) -> tuple[str, str, str]:
         dash = _cid_dash(self.cid)
-        return f"rec_{start_ms}_{dash}.video.part", f"rec_{start_ms}_{dash}.audio.part", f"{start_ms}_{dash}.mp4"
+        vn, an = f"rec_{start_ms}_{dash}.video.part", f"rec_{start_ms}_{dash}.audio.part"
+        base = _pretty_name(start_ms, self.label, self.cid)[:-4]
+        out_name = base + ".mp4"
+        idx = 2
+        while self.mgr._output_name_taken(out_name) and idx <= 20:
+            out_name = f"{base}_r{idx}.mp4"
+            idx += 1
+        self.mgr._reserved_names.add(out_name)
+        return vn, an, out_name
 
     async def run(self) -> None:
         settings = self.mgr.settings
@@ -377,6 +426,7 @@ class DssRecorderManager:
         self._remux_worker: asyncio.Task[None] | None = None
         self._janitor: asyncio.Task[None] | None = None
         self._labels: dict[str, str] = {}
+        self._reserved_names: set[str] = set()
         self._init_done = False
         self.webdav: Any = None
 
@@ -404,9 +454,20 @@ class DssRecorderManager:
                     m = re.match(r"^rec_(\d{13})_([\d-]+)\.video\.part$", p.name)
                     if m:
                         ap_name = p.name.replace(".video.part", ".audio.part")
-                        out_name = f"{m.group(1)}_{m.group(2)}.mp4"
+                        ms = int(m.group(1))
+                        cid = _dash_cid(m.group(2))
+                        label = self._labels.get(cid) or cid
+                        out_name = _pretty_name(ms, label, cid)
+                        idx = 2
+                        while (self.rec_dir / out_name).exists() or out_name in self._reserved_names:
+                            out_name = _pretty_name(ms, label, cid)[:-4] + f"_r{idx}.mp4"
+                            idx += 1
+                        self._reserved_names.add(out_name)
                         ap_safe = _safe_child(self.rec_dir, ap_name, PART_A_RE)
                         self._enqueue_remux(p, ap_safe if ap_safe.exists() else None, out_name, "", None)
+
+    def _output_name_taken(self, name: str) -> bool:
+        return name in self._reserved_names or (self.rec_dir / name).exists()
 
     def segments_note(self, cid: str) -> None:
         task = self._tasks.get(cid)
@@ -471,9 +532,9 @@ class DssRecorderManager:
                 continue
             with contextlib.suppress(Exception):
                 st = p.stat()
-                dash = p.name.split("_", 1)[1][:-4]
-                cid = _dash_cid(dash)
-                label = lm.get(cid) or cid
+                cid, label, start_ms = _file_meta(p.name, lm)
+                if not label or label == p.name:
+                    label = lm.get(cid) or cid
                 has_a = False
                 with contextlib.suppress(ValueError):
                     has_a = _safe_child(self.rec_dir, Path(p.name).stem + ".audio", MARKER_RE).exists()
@@ -481,21 +542,23 @@ class DssRecorderManager:
                     "name": p.name,
                     "cid": cid,
                     "label": label,
-                    "started_at_ms": int(st.st_mtime * 1000),
+                    "started_at_ms": start_ms or int(st.st_mtime * 1000),
                     "size_bytes": st.st_size,
                     "has_audio": has_a,
                     "complete": True,
                 })
+        local_by_name = {f["name"]: f for f in files}
         if self.webdav is not None:
             for w in self.webdav.remote_files():
                 name = str(w.get("name") or "")
                 if not SAFE_FILE_RE.fullmatch(name):
                     continue
-                cid = name.split("_", 1)[1][:-4]
-                cid = _dash_cid(cid)
-                existing = next((f for f in files if f["name"] == name), None)
+                cid, label, start_ms = _file_meta(name, lm)
+                existing = local_by_name.get(name)
                 if existing is not None:
                     existing["webdav"] = True
+                    if "has_audio" in w:
+                        existing["has_audio"] = bool(w["has_audio"])
                     continue
                 has_a_remote = False
                 with contextlib.suppress(ValueError):
@@ -504,8 +567,8 @@ class DssRecorderManager:
                     {
                         "name": name,
                         "cid": cid,
-                        "label": lm.get(cid) or cid,
-                        "started_at_ms": int(w.get("started_at_ms") or 0),
+                        "label": lm.get(cid) or label,
+                        "started_at_ms": start_ms or int(w.get("started_at_ms") or 0),
                         "size_bytes": int(w.get("size_bytes") or 0),
                         "has_audio": bool(w.get("has_audio", has_a_remote)),
                         "complete": True,
@@ -572,7 +635,7 @@ class DssRecorderManager:
         while True:
             vp, ap, out_name, _label, has_real_audio = await self._remux_queue.get()
             stem = Path(out_name).stem
-            tmp_name = stem + ".building.mp4"
+            tmp_name = "build_" + stem + ".building.mp4"
             try:
                 tmp_out = _safe_child(root, tmp_name, BUILDING_RE)
                 final_out = _safe_child(root, out_name, SAFE_FILE_RE)

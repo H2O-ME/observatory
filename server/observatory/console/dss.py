@@ -1899,7 +1899,13 @@ def _stream_file_range(path: Path, request: Request, download: bool, filename: s
         "Cache-Control": "private, max-age=0",
     }
     if download:
-        headers["Content-Disposition"] = f'attachment; filename="{filename}"'
+        import urllib.parse
+
+        ascii_fallback = filename.encode("ascii", "ignore").decode() or "recording.mp4"
+        headers["Content-Disposition"] = (
+            f'attachment; filename="{ascii_fallback}"; '
+            f"filename*=UTF-8''{urllib.parse.quote(filename, safe='')}"
+        )
     if status == 206 and length > 0:
         headers["Content-Range"] = f"bytes {start}-{end}/{size}"
     return StreamingResponse(iter_chunks(), status_code=status, headers=headers)

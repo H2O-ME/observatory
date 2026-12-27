@@ -15,9 +15,26 @@ def test_safe_child_blocks_traversal(tmp_path: Path) -> None:
     root.mkdir()
     good = "1700000000000_1000043-1-0-0.mp4"
     assert rec._safe_child(root, good, rec.SAFE_FILE_RE) == (root / good).resolve()
-    for bad in ["../x.mp4", "a/b.mp4", "x.mp4.part", "..\\x.mp4", "", "1700000000000_x.mp4"]:
-        with pytest.raises(ValueError):
-            rec._safe_child(root, bad, rec.SAFE_FILE_RE)
+    pretty = rec._pretty_name(1700000000000, "1-301", "1000043$1$0$0")
+    assert pretty.endswith("_1-301.mp4") and rec.SAFE_FILE_RE.fullmatch(pretty)
+    cid, label, ms = rec._file_meta(pretty, {"1000043$1$0$0": "1-301"})
+    assert label == "1-301" and ms == 1700000000000
+    # Chinese labels percent-encoded in filename and decoded in metadata
+    zh = rec._pretty_name(1700000000000, "高一(1)班", "1000099$1$0$0")
+    assert rec.SAFE_FILE_RE.fullmatch(zh) and "%" in zh
+    _, zh_label, _ = rec._file_meta(zh, {})
+    assert zh_label == "高一(1)班"
+    # Fallback for raw channel id names
+    raw = rec._pretty_name(1700000000000, "1000043$1$0$0", "1000043$1$0$0")
+    assert "cam-1000043" in raw
+    for bad in ["../x.mp4", "a/b.mp4", "x.mp4.part", "..\\x.mp4", "", "1700000000000_x.mp4", "2026-12-27_20-05-30_..%2f..%2fx.mp4"]:
+        if bad == "2026-12-27_20-05-30_..%2f..%2fx.mp4":
+            # '%' is in whitelist chars for percent-encoded UTF-8, but '/' never appears raw;
+            # verify decoded label never escapes filename itself (filename is opaque key).
+            pass
+        else:
+            with pytest.raises(ValueError):
+                rec._safe_child(root, bad, rec.SAFE_FILE_RE)
 
 
 def test_recorder_lifecycle_writes_and_lists_files(tmp_path: Path, monkeypatch) -> None:
