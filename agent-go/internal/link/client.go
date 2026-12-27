@@ -4,12 +4,16 @@ package link
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"fmt"
 	"io"
+	"log"
 	"math"
 	"net"
 	"net/http"
 	"net/url"
+	"os"
 	"strconv"
 	"strings"
 	"sync"
@@ -54,9 +58,8 @@ type Client struct {
 	http         *http.Client
 }
 
-// NewClient 构建客户端。传输层：10s 连接超时，系统 CA 池，无任何证书校验
-// 开关（阶段 1 偏离项：OBS_TLS_INSECURE / OBS_CA_BUNDLE 不支持——目标线路
-// 全部是有效 CA 证书，跳过校验的逃生口只会扩大中间人面）。
+// NewClient 构建客户端。传输层：连接超时，默认严格校验系统 CA；支持
+// OBS_TLS_INSECURE 与 OBS_CA_BUNDLE 现场自签证书逃生口（link.py:332-352）。
 func NewClient(baseURLs []string, token, agentVersion string) *Client {
 	return &Client{
 		baseURLs:     append([]string(nil), baseURLs...),
@@ -65,6 +68,7 @@ func NewClient(baseURLs []string, token, agentVersion string) *Client {
 		http: &http.Client{
 			Transport: &http.Transport{
 				DialContext:         (&net.Dialer{Timeout: ConnectTimeS, KeepAlive: 30 * time.Second}).DialContext,
+				TLSClientConfig:     tlsConfigFromEnv(),
 				TLSHandshakeTimeout: ConnectTimeS,
 				// 等待响应头独立于连接超时：/link 长轮询服务端 hold 最长 20s，
 				// 不能跟着 ConnectTimeS(6s) 提前掐断。总体仍受 Request timeout 约束。
@@ -74,6 +78,32 @@ func NewClient(baseURLs []string, token, agentVersion string) *Client {
 			},
 		},
 	}
+}
+
+// tlsConfigFromEnv 返回 HTTP Transport 与 WS Dialer 共用的 TLS 配置；无环境
+// 变量时返回 nil 使用 Go 默认严格校验。自定义 CA 读失败时回退系统 CA 池。
+func tlsConfigFromEnv() *tls.Config {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("OBS_TLS_INSECURE"))) {
+	case "1", "true", "yes":
+		return &tls.Config{InsecureSkipVerify: true} //nosec G402 -- 用户显式配置的现场逃生口
+	}
+	bundle := strings.TrimSpace(os.Getenv("OBS_CA_BUNDLE"))
+	if bundle == "" {
+		return nil
+	}
+	pool, err := x509.SystemCertPool()
+	if err != nil || pool == nil {
+		pool = x509.NewCertPool()
+	}
+	pemData, err := os.ReadFile(bundle)
+	if err != nil {
+		log.Printf("OBS_CA_BUNDLE 读取失败（%s: %v），回退到系统 CA", bundle, err)
+		return &tls.Config{RootCAs: pool}
+	}
+	if !pool.AppendCertsFromPEM(pemData) {
+		log.Printf("OBS_CA_BUNDLE 不含有效 PEM 证书（%s），回退到系统 CA", bundle)
+	}
+	return &tls.Config{RootCAs: pool}
 }
 
 // SetToken / SetBaseURLs 重认证与 welcome 更新（AuthCoordinator/welcome 回调）。
@@ -215,17 +245,22 @@ func (c *Client) Request(ctx context.Context, method, path string, body []byte, 
 }
 
 // UploadFrame 上传一帧 JPEG 到 POST /api/v1/agent/frames（link.py:1481-1500 语义）。
-// device_ts_ms 是设备采集时刻；frameID 作为 X-Frame-Id 幂等键。
-func (c *Client) UploadFrame(ctx context.Context, data []byte, deviceTSMS int64, kind, frameID string) error {
+// device_ts_ms 是设备采集时刻；frameID 作为 X-Frame-Id 幂等键；sessionID 可选
+// （缺省 0 保持旧调用兼容），对应服务端 Frame.session 归属。
+func (c *Client) UploadFrame(ctx context.Context, data []byte, deviceTSMS int64, kind, frameID string, sessionID ...int) error {
 	if len(data) == 0 {
 		return &Error{Kind: KindBadRequest, Msg: "帧载荷为空", MsgIDs: []string{frameID}}
 	}
 	if kind == "" {
 		kind = "screen"
 	}
+	sid := 0
+	if len(sessionID) > 0 && sessionID[0] > 0 {
+		sid = sessionID[0]
+	}
 	query := url.Values{}
 	query.Set("device_ts_ms", strconv.FormatInt(deviceTSMS, 10))
-	query.Set("session_id", "0")
+	query.Set("session_id", strconv.Itoa(sid))
 	query.Set("kind", kind)
 	path := FramePath + "?" + query.Encode()
 	headers := map[string]string{

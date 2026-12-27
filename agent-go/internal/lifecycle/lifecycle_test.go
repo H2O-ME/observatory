@@ -44,10 +44,20 @@ func TestLogTailReturnsLastLinesAndValidatesRole(t *testing.T) {
 	if bad.OK || bad.ErrorCode != command.ERROR_BAD_REQUEST || !strings.Contains(bad.Error, "非法的日志角色") {
 		t.Fatalf("非法角色应 BAD_REQUEST: %+v", bad)
 	}
+	badSep := d.Dispatch(&command.Command{ID: "log-2b", Type: "log_tail", Payload: map[string]any{"role": `worker\1`}})
+	if badSep.OK || badSep.ErrorCode != command.ERROR_BAD_REQUEST {
+		t.Fatalf("含路径分隔符角色应 BAD_REQUEST: %+v", badSep)
+	}
+	other := d.Dispatch(&command.Command{ID: "log-2c", Type: "log_tail", Payload: map[string]any{"role": "update"}})
+	if other.OK || other.ErrorCode != command.ERROR_BAD_REQUEST || !strings.Contains(other.Error, "不支持的日志角色") {
+		t.Fatalf("其他非 agent 角色应明确 BAD_REQUEST: %+v", other)
+	}
 
+	// 隔离 SystemDrive，避免命中宿主真实用户 profile 下的 worker 日志。
+	t.Setenv("SystemDrive", t.TempDir())
 	worker := d.Dispatch(&command.Command{ID: "log-3", Type: "log_tail", Payload: map[string]any{"role": "worker-1"}})
 	if !worker.OK {
-		t.Fatalf("worker 角色应按缺失日志返回空: %+v", worker)
+		t.Fatalf("缺失 worker 日志应返回空列表: %+v", worker)
 	}
 	if got, _ := worker.Result["lines"].([]string); len(got) != 0 {
 		t.Fatalf("worker 角色应返回空列表: %#v", got)
@@ -60,6 +70,46 @@ func TestLogTailReturnsLastLinesAndValidatesRole(t *testing.T) {
 	}
 	if got, _ := resMissing.Result["lines"].([]string); len(got) != 0 {
 		t.Fatalf("日志缺失应返回空列表: %#v", got)
+	}
+}
+
+func TestLogTailWorkerRoleReadsUserProfileLog(t *testing.T) {
+	drive := t.TempDir()
+	logDir := filepath.Join(drive, "Users", "alice", "AppData", "Local", "Observatory", "logs")
+	if err := os.MkdirAll(logDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	workerLog := filepath.Join(logDir, "worker-7.log")
+	if err := os.WriteFile(workerLog, []byte("w-line-1\r\nw-line-2\r\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("SystemDrive", drive)
+
+	d := newDispatcher(Options{LogPath: filepath.Join(t.TempDir(), "agent.log")})
+	res := d.Dispatch(&command.Command{ID: "log-worker-7", Type: "log_tail", Payload: map[string]any{
+		"role": "worker-7", "lines": int64(1),
+	}})
+	if !res.OK {
+		t.Fatalf("worker-7 日志应可读取: %+v", res)
+	}
+	got, _ := res.Result["lines"].([]string)
+	if len(got) != 1 || got[0] != "w-line-2" {
+		t.Fatalf("worker 日志尾部不符: %#v", got)
+	}
+
+	// 不存在的 worker-N：保持 Python 语义返回空列表（ok=true）。
+	missing := d.Dispatch(&command.Command{ID: "log-worker-8", Type: "log_tail", Payload: map[string]any{"role": "worker-8"}})
+	if !missing.OK {
+		t.Fatalf("缺失 worker 日志应成功空列表: %+v", missing)
+	}
+	if lines, _ := missing.Result["lines"].([]string); len(lines) != 0 {
+		t.Fatalf("缺失 worker 日志应返回空列表: %#v", lines)
+	}
+
+	// 非 worker-N 格式的 worker 角色（worker-abc）应 BAD_REQUEST。
+	badWorker := d.Dispatch(&command.Command{ID: "log-worker-bad", Type: "log_tail", Payload: map[string]any{"role": "worker-abc"}})
+	if badWorker.OK || badWorker.ErrorCode != command.ERROR_BAD_REQUEST {
+		t.Fatalf("worker-abc 应 BAD_REQUEST: %+v", badWorker)
 	}
 }
 

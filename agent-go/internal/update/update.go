@@ -32,6 +32,7 @@ import (
 const (
 	ExeName     = "observatory-agent.exe"
 	VersionFile = "VERSION"
+	MarkerFile  = "GOAGENT"
 
 	RC_OK               = 0
 	RC_PAYLOAD_MISSING  = 2
@@ -178,7 +179,7 @@ func ExtractPayload(archive, destination string, maxEntries int, maxBytes int64)
 	// 防错包互换：Python onedir 包与 Go 包同名 observatory-agent.exe、同名
 	// VERSION，--version/--update-helper 也都存在，若误把 Python 包塞给 Go
 	// 会把整个目录换成 Python 运行时。Python 包必含 _internal/ 或 .pyd /
-	// python3xx.dll，直接拒绝；Go 包则可携带 GOAGENT 标识文件。
+	// python3xx.dll，直接拒绝；Go 包必须与 exe 同目录携带 GOAGENT 标识文件。
 	for _, f := range reader.File {
 		norm := strings.ToLower(strings.TrimPrefix(filepath.ToSlash(f.Name), "./"))
 		base := filepath.Base(norm)
@@ -261,7 +262,7 @@ func ExtractPayload(archive, destination string, maxEntries int, maxBytes int64)
 		extracted += n
 	}
 	if fileExists(filepath.Join(rootAbs, ExeName)) {
-		return rootAbs, nil
+		return checkedGoRoot(rootAbs)
 	}
 	entries, _ := os.ReadDir(rootAbs)
 	for _, entry := range entries {
@@ -270,10 +271,19 @@ func ExtractPayload(archive, destination string, maxEntries int, maxBytes int64)
 		}
 		candidate := filepath.Join(rootAbs, entry.Name())
 		if fileExists(filepath.Join(candidate, ExeName)) {
-			return candidate, nil
+			return checkedGoRoot(candidate)
 		}
 	}
 	return "", fmt.Errorf("安装包里找不到 %s", ExeName)
+}
+
+// checkedGoRoot 要求与 exe 同目录存在 GOAGENT 标记（CI 与 build.ps1 均写入），
+// 防止不含 _internal/.pyd/python3*.dll 的纯 zip 包与 Go 包互换。
+func checkedGoRoot(root string) (string, error) {
+	if !fileExists(filepath.Join(root, MarkerFile)) {
+		return "", fmt.Errorf("安装包缺少 Go 标记文件 %s，拒绝升级", MarkerFile)
+	}
+	return root, nil
 }
 
 // ---------------------------------------------------------------- staging ----
@@ -395,16 +405,12 @@ func stagingFallbacks(primary, installDir string) []string {
 	if local := strings.TrimSpace(os.Getenv("LOCALAPPDATA")); local != "" {
 		add(filepath.Join(local, "Temp", stagingFallbackName))
 	}
+	// 只使用本进程/当前账户 TEMP、LOCALAPPDATA\Temp 与系统 Windows\Temp。
+	// 绝不枚举其他用户 Profile 下的 Temp：SYSTEM 更新若落入普通用户可写
+	// 目录会形成本地提权面。
 	systemDrive := strings.TrimRight(os.Getenv("SystemDrive"), `\/`)
 	if systemDrive == "" {
 		systemDrive = `C:`
-	}
-	if profiles, err := os.ReadDir(systemDrive + `\Users`); err == nil {
-		for _, profile := range profiles {
-			if profile.IsDir() {
-				add(filepath.Join(systemDrive+`\Users`, profile.Name(), "AppData", "Local", "Temp", stagingFallbackName))
-			}
-		}
 	}
 	add(systemDrive + `\Windows\Temp\` + stagingFallbackName)
 	return candidates

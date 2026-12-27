@@ -9,6 +9,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/H2O-ME/observatory/agent-go/internal/envelope"
@@ -17,6 +19,13 @@ import (
 
 // PollInterval pending 队列的轮询间隔；命令到达到起跑的最坏延迟。
 const PollInterval = 200 * time.Millisecond
+
+// workerConcurrency 当前 pending 快照的最大并发执行数（对齐 Python worker
+// ThreadPoolExecutor(max_workers=3)）。state.Store 的 Update/CompleteCommand
+// 在互斥锁内完成"结果入 outbox + 移除 pending"的单次原子提交，游标只由
+// ReceiveCommand/ConsumeDownlink 推进，因此并发完成各条命令不会破坏状态
+// 原子性或游标顺序；同一 command_id 仍由 Dispatcher.inflight 去重。
+const workerConcurrency = 3
 
 // handlerWatchdog 单条命令处理器的最长等待（Python 0.3.21
 // COMMAND_HANDLER_WATCHDOG_S=660s 同语义）：处理器挂死（例如网络盘 IO 卡死）
@@ -59,50 +68,77 @@ func (w *Worker) executePending() bool {
 	return w.executePendingCtx(context.Background())
 }
 
-// executePendingCtx 执行全部 pending；ctx 取消时停止派发新命令并立即返回
-// （当前未完成的命令保留 pending，下次启动重放——已接受边界）。
+// executePendingCtx 执行当前 pending 快照（最多 workerConcurrency 个并发）；
+// ctx 取消时停止派发新命令并立即返回（当前未完成的命令保留 pending，下次
+// 启动重放——已接受边界）。
 func (w *Worker) executePendingCtx(ctx context.Context) bool {
 	snap := w.store.Snapshot()
 	if len(snap.PendingCommands) == 0 {
 		return false
 	}
-	handled := false
+	var (
+		handled atomic.Bool
+		wg      sync.WaitGroup
+		sem     = make(chan struct{}, workerConcurrency)
+	)
+dispatchLoop:
 	for _, pc := range snap.PendingCommands {
 		if ctx.Err() != nil {
-			return handled
+			break
 		}
-		body, err := parsePendingBody(pc)
-		if err != nil {
-			log.Printf("pending %s 解析失败（%v），按 BAD_REQUEST 消化", pc.EnvelopeID, err)
-			w.finishBody(pc, (&Result{OK: false, Error: err.Error(), ErrorCode: ERROR_BAD_REQUEST}).ToBody(pc.CommandID, time.Now().UnixMilli(), 0))
-			handled = true
-			continue
+		select {
+		case sem <- struct{}{}:
+		case <-ctx.Done():
+			break dispatchLoop
 		}
-		cmd, err := ParseCommand(body, time.Now().UnixMilli())
-		if err != nil {
-			log.Printf("pending %s 命令解析失败（%v）", pc.EnvelopeID, err)
-			w.finishBody(pc, (&Result{OK: false, Error: err.Error(), ErrorCode: ERROR_BAD_REQUEST}).ToBody(pc.CommandID, time.Now().UnixMilli(), 0))
-			handled = true
-			continue
+		if ctx.Err() != nil {
+			<-sem
+			break
 		}
-		// A6：执行前预算检查——已超预算直接 TIMEOUT 回执，绝不执行动作。
-		var result *Result
-		var elapsed int64
-		if cmd.IsExpired(time.Now().UnixMilli()) {
-			result = ExpiredResult(cmd)
-		} else {
-			started := time.Now()
-			var completed bool
-			result, completed = w.dispatchWithWatchdog(ctx, cmd)
-			if !completed {
-				return handled
+		wg.Add(1)
+		go func(pc state.PendingCommand) {
+			defer wg.Done()
+			defer func() { <-sem }()
+			if w.processPending(ctx, pc) {
+				handled.Store(true)
 			}
-			elapsed = time.Since(started).Milliseconds()
-		}
-		w.finishBody(pc, result.ToBody(cmd.ID, time.Now().UnixMilli(), elapsed))
-		handled = true
+		}(pc)
 	}
-	return handled
+	wg.Wait()
+	return handled.Load()
+}
+
+// processPending 处理单条 pending 命令；返回是否已产出并提交回执（ctx 取消
+// 未完成返回 false，pending 保留待重放）。
+func (w *Worker) processPending(ctx context.Context, pc state.PendingCommand) bool {
+	body, err := parsePendingBody(pc)
+	if err != nil {
+		log.Printf("pending %s 解析失败（%v），按 BAD_REQUEST 消化", pc.EnvelopeID, err)
+		w.finishBody(pc, (&Result{OK: false, Error: err.Error(), ErrorCode: ERROR_BAD_REQUEST}).ToBody(pc.CommandID, time.Now().UnixMilli(), 0))
+		return true
+	}
+	cmd, err := ParseCommand(body, time.Now().UnixMilli())
+	if err != nil {
+		log.Printf("pending %s 命令解析失败（%v）", pc.EnvelopeID, err)
+		w.finishBody(pc, (&Result{OK: false, Error: err.Error(), ErrorCode: ERROR_BAD_REQUEST}).ToBody(pc.CommandID, time.Now().UnixMilli(), 0))
+		return true
+	}
+	// A6：执行前预算检查——已超预算直接 TIMEOUT 回执，绝不执行动作。
+	var result *Result
+	var elapsed int64
+	if cmd.IsExpired(time.Now().UnixMilli()) {
+		result = ExpiredResult(cmd)
+	} else {
+		started := time.Now()
+		var completed bool
+		result, completed = w.dispatchWithWatchdog(ctx, cmd)
+		if !completed {
+			return false
+		}
+		elapsed = time.Since(started).Milliseconds()
+	}
+	w.finishBody(pc, result.ToBody(cmd.ID, time.Now().UnixMilli(), elapsed))
+	return true
 }
 
 // dispatchWithWatchdog 在独立 goroutine 执行处理器并限时等待；超时回

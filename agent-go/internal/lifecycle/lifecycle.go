@@ -2,9 +2,10 @@
 // restart_agent / reboot / poweroff（agent Python runtime.py 同名处理器对齐）。
 //
 // 语义要点：
-//   - log_tail：读 %ProgramData%\ObservatoryGo\logs\agent.log 尾部，返回
-//     {"lines": [...]}；role 只支持 agent（Go 无 worker 日志角色），非法角色
-//     按 BAD_REQUEST 拒绝（与 Python 角色白名单同口径）。
+//   - log_tail：读 agent.log 尾部，返回 {"lines": [...]}；role=agent 读
+//     LogPath，role=worker-<n> 按 %SystemDrive%\Users\*\AppData\Local\
+//     Observatory\logs\worker-<n>.log 查找存在文件（对齐 Python
+//     runtime.py:1465-1487）；其他角色或非法角色按 BAD_REQUEST 拒绝。
 //   - reload_config：返回当前生效设置快照 {"config": {...}}（Python 同语义）。
 //   - restart_agent：先登记重启机制（SCM failure recovery + 一次性计划任务），
 //     至少一个成功才回 ok；等回执落盘发出后以非 0 退出码退出，交给 SCM 重启。
@@ -37,7 +38,10 @@ const (
 	defaultPowerWait = 30 * time.Second
 )
 
-var roleRE = regexp.MustCompile(`^[A-Za-z0-9._-]{1,40}$`)
+var (
+	roleRE       = regexp.MustCompile(`^[A-Za-z0-9._-]{1,40}$`)
+	workerRoleRE = regexp.MustCompile(`^worker-(\d+)$`)
+)
 
 // RestartOutcome 重启机制提交结果（对应 Python commit_restart 返回）。
 type RestartOutcome struct {
@@ -104,10 +108,11 @@ func Register(d *command.Dispatcher, opts Options) {
 
 func handleLogTail(cmd *command.Command, opts Options) *command.Result {
 	lines := clampLines(intValue(cmd.Payload["lines"], DefaultTailLines))
-	role := strings.TrimSpace(stringValue(cmd.Payload["role"]))
-	if role == "" {
-		role = "agent"
+	rawRole := stringValue(cmd.Payload["role"])
+	if rawRole == "" {
+		rawRole = "agent"
 	}
+	role := strings.TrimSpace(rawRole)
 	if !roleRE.MatchString(role) {
 		return &command.Result{
 			OK:        false,
@@ -115,16 +120,68 @@ func handleLogTail(cmd *command.Command, opts Options) *command.Result {
 			ErrorCode: command.ERROR_BAD_REQUEST,
 		}
 	}
-	// Go 受控端只有单进程 agent 日志；旧的 worker-N 角色按缺失文件语义返回空。
-	if role != "agent" {
-		return &command.Result{OK: true, Result: map[string]any{"lines": []string{}}}
+	if role == "agent" {
+		output, err := ReadTail(opts.LogPath, lines)
+		if err != nil {
+			log.Printf("读取日志尾部失败 %s: %v", opts.LogPath, err)
+			return &command.Result{OK: true, Result: map[string]any{"lines": []string{}}}
+		}
+		return &command.Result{OK: true, Result: map[string]any{"lines": output}}
 	}
-	output, err := ReadTail(opts.LogPath, lines)
+	matched := workerRoleRE.FindStringSubmatch(role)
+	if matched == nil {
+		return &command.Result{
+			OK:        false,
+			Error:     fmt.Sprintf("不支持的日志角色: %q", role),
+			ErrorCode: command.ERROR_BAD_REQUEST,
+		}
+	}
+	sessionID, err := strconv.Atoi(matched[1])
 	if err != nil {
-		log.Printf("读取日志尾部失败 %s: %v", opts.LogPath, err)
-		return &command.Result{OK: true, Result: map[string]any{"lines": []string{}}}
+		return &command.Result{
+			OK:        false,
+			Error:     fmt.Sprintf("非法的日志角色: %q", role),
+			ErrorCode: command.ERROR_BAD_REQUEST,
+		}
+	}
+	output := []string{}
+	for _, candidate := range workerLogCandidates(sessionID) {
+		tail, readErr := ReadTail(candidate, lines)
+		if readErr != nil {
+			log.Printf("读取 worker 日志尾部失败 %s: %v", candidate, readErr)
+			continue
+		}
+		if len(tail) > 0 {
+			output = tail
+			break
+		}
 	}
 	return &command.Result{OK: true, Result: map[string]any{"lines": output}}
+}
+
+// workerLogCandidates 返回 worker-<n> 日志候选路径：对齐 Python 用户 profile
+// 还原思路，在 %SystemDrive%\Users\*\AppData\Local\Observatory\logs\ 下查找
+// 存在的 worker-<n>.log（SystemDrive 缺失时回退 C:）。
+func workerLogCandidates(sessionID int) []string {
+	drive := strings.TrimSpace(os.Getenv("SystemDrive"))
+	if drive == "" {
+		drive = "C:"
+	}
+	pattern := filepath.Join(
+		drive, "Users", "*", "AppData", "Local", "Observatory", "logs",
+		fmt.Sprintf("worker-%d.log", sessionID),
+	)
+	matches, err := filepath.Glob(pattern)
+	if err != nil {
+		return nil
+	}
+	out := make([]string, 0, len(matches))
+	for _, match := range matches {
+		if info, statErr := os.Stat(match); statErr == nil && info.Mode().IsRegular() {
+			out = append(out, match)
+		}
+	}
+	return out
 }
 
 func handleReloadConfig(opts Options) *command.Result {

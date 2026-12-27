@@ -4,9 +4,13 @@
 package command
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"log"
+	"math"
+	"strconv"
+	"strings"
 	"sync"
 )
 
@@ -35,12 +39,65 @@ type Command struct {
 }
 
 // commandEnvelope 下行 command 信封 body 的原始形态。
+// DeadlineMS 用 RawMessage 容错：字段类型不符（字符串/小数/bool/对象）时
+// 只视为无预算，绝不能让整个命令解析失败（commands.py:78-81 同语义）。
 type commandEnvelope struct {
-	CommandID  string         `json:"command_id"`
-	ID         string         `json:"id"`
-	Type       string         `json:"type"`
-	Payload    map[string]any `json:"payload"`
-	DeadlineMS int64          `json:"deadline_ms"`
+	CommandID  string          `json:"command_id"`
+	ID         string          `json:"id"`
+	Type       string          `json:"type"`
+	Payload    map[string]any  `json:"payload"`
+	DeadlineMS json.RawMessage `json:"deadline_ms"`
+}
+
+// parseDeadlineMS 从原始 JSON 值容错解析正整数预算；任何非正整数或类型
+// 不符（字符串 "30000"、小数 30000.5、bool、<=0、null）一律返回 0=无预算。
+func parseDeadlineMS(raw json.RawMessage) int64 {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return 0
+	}
+	decoder := json.NewDecoder(bytes.NewReader(trimmed))
+	decoder.UseNumber()
+	var value any
+	if err := decoder.Decode(&value); err != nil {
+		return 0
+	}
+	positiveInt := func(f float64) int64 {
+		if f <= 0 || math.IsNaN(f) || math.IsInf(f, 0) || math.Trunc(f) != f || f >= float64(math.MaxInt64) {
+			return 0
+		}
+		return int64(f)
+	}
+	switch v := value.(type) {
+	case json.Number:
+		text := v.String()
+		if strings.ContainsAny(text, ".eE") {
+			f, err := strconv.ParseFloat(text, 64)
+			if err != nil {
+				return 0
+			}
+			return positiveInt(f)
+		}
+		i, err := strconv.ParseInt(text, 10, 64)
+		if err != nil || i <= 0 {
+			return 0
+		}
+		return i
+	case float64:
+		return positiveInt(v)
+	case int64:
+		if v > 0 {
+			return v
+		}
+		return 0
+	case int:
+		if v > 0 {
+			return int64(v)
+		}
+		return 0
+	default:
+		return 0
+	}
 }
 
 // ParseCommand 从信封 body 构造；结构错误抛错（commands.py:64-88 同语义）。
@@ -73,22 +130,23 @@ func ParseCommand(body map[string]any, receivedAt int64) (*Command, error) {
 		ID:         id,
 		Type:       raw.Type,
 		Payload:    raw.Payload,
-		DeadlineMS: raw.DeadlineMS,
+		DeadlineMS: parseDeadlineMS(raw.DeadlineMS),
 		ReceivedAt: receivedAt,
 	}, nil
 }
 
-// RemainingMS 距离预算耗尽的毫秒数；无预算返回 -1。
+// RemainingMS 距离预算耗尽的毫秒数；无预算或缺少接收时刻返回 -1。
 func (c *Command) RemainingMS(nowMS int64) int64 {
-	if c.DeadlineMS <= 0 {
+	if c.DeadlineMS <= 0 || c.ReceivedAt <= 0 {
 		return -1
 	}
 	return max(0, c.ReceivedAt+c.DeadlineMS-nowMS)
 }
 
-// IsExpired 是否已超出执行预算（A6：预算是硬上限）。
+// IsExpired 是否已超出执行预算（A6：预算是硬上限）；无预算或缺少接收时刻
+// 一律不视为过期（commands.py:91-97 同语义）。
 func (c *Command) IsExpired(nowMS int64) bool {
-	if c.DeadlineMS <= 0 {
+	if c.DeadlineMS <= 0 || c.ReceivedAt <= 0 {
 		return false
 	}
 	return nowMS > c.ReceivedAt+c.DeadlineMS

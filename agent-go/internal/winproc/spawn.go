@@ -14,19 +14,20 @@ import (
 	"golang.org/x/sys/windows"
 )
 
-// ProcessAlive 查询 pid 是否仍在运行；OpenProcess 失败（不存在/无权限）按不存在处理。
+// ProcessAlive 保守查询 pid 是否仍在运行：只有明确打不开（ERROR_INVALID_PARAMETER，
+// 进程不存在）才判 false；权限不足或查询失败一律按存活处理，避免误判 helper 已死。
 func ProcessAlive(pid int) bool {
 	if pid <= 0 {
 		return false
 	}
 	h, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, uint32(pid))
 	if err != nil {
-		return false
+		return err != windows.ERROR_INVALID_PARAMETER
 	}
 	defer windows.CloseHandle(h)
 	var code uint32
 	if err := windows.GetExitCodeProcess(h, &code); err != nil {
-		return false
+		return true
 	}
 	return code == stillActive
 }

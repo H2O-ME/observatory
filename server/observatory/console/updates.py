@@ -238,12 +238,18 @@ class PackageService:
                 return None
             if not can_self_update(device.agent_version):
                 return None
-            host = await host_of_go(session, device)
+            host = await host_of_go(session, device, include_uninstalled=True)
             if host is not None:
                 host_values = await store().effective(session, host.settings or {})
-                if "update" not in go_features(host_values.get("go_features", "")):
+                # Python 已软卸载（纯 Go 接管）时不再要求 go_features=update；
+                # 仅临时离线时仍归 Python 所有，避免并存期两端同时自动更新。
+                if not host.uninstalled_at_ms and "update" not in go_features(host_values.get("go_features", "")):
                     return None
-                if not update_rollout_allows(host_values, str(host.uid or "")):
+                host_uid = str(host.uid or go_host_uid(device) or "")
+                if not (
+                    update_rollout_allows(host_values, host_uid)
+                    or update_rollout_allows(host_values, str(device.uid or ""))
+                ):
                     return None
                 if not bool(host_values.get("auto_update", True)):
                     return None

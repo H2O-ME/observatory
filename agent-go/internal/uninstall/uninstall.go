@@ -239,46 +239,80 @@ func PerformRemote(ctx context.Context, opts PerformOptions, commandID string) (
 		"--confirm-file", statusPath,
 	}
 	logPath := filepath.Join(staged, "purge.log")
-	pid, err := winproc.SpawnDetached(filepath.Join(staged, ExeName), args, staged, logPath)
+	pid, err := spawnUninstallHelper(filepath.Join(staged, ExeName), args, staged, logPath)
 	if err != nil {
 		return 0, fmt.Errorf("无法启动卸载 helper: %w", err)
 	}
 	log.Printf("uninstall helper started pid=%d (log %s)", pid, logPath)
-	if err := awaitConfirmation(ctx, statusPath, pid, logPath, ConfirmationS); err != nil {
+	if err := confirmUninstallHelper(ctx, statusPath, pid, logPath, ConfirmationS); err != nil {
 		return 0, err
 	}
 	log.Printf("uninstall helper confirmed pid=%d status=%s", pid, statusPath)
-	if opts.Ack != nil {
-		var err error
-		// 最多尝试 3 次 HTTP 直连确认（2s/4s 退避），仍失败再走长连接信封兜底。
-		for attempt := 1; attempt <= 3; attempt++ {
-			ackCtx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
-			err = opts.Ack(ackCtx, commandID, pid)
-			cancel()
-			if err == nil {
-				break
-			}
-			log.Printf("卸载 HTTP 回执第 %d 次失败：%v", attempt, err)
-			if attempt < 3 {
-				time.Sleep(time.Duration(attempt) * time.Second)
-			}
+	if err := acknowledgeUninstall(opts.Ack, opts.UplinkAck, commandID, pid, time.Sleep); err != nil {
+		// 中止已等待中的 helper：否则它在 WaitPIDTimeoutS 超时后仍会按原逻辑
+		// “继续清理”停服删目录，造成未获服务端确认的幽灵机。
+		if termErr := terminateHelperProcess(pid); termErr != nil {
+			log.Printf("终止未获服务端确认的卸载 helper pid=%d 失败: %v", pid, termErr)
 		}
-		if err != nil && opts.UplinkAck != nil {
-			upCtx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
-			uerr := opts.UplinkAck(upCtx, commandID)
-			cancel()
-			if uerr != nil {
-				log.Printf("卸载上行信封兜底回执也失败（继续停服）：%v", uerr)
-			} else {
-				log.Printf("卸载上行信封兜底回执已送达")
-			}
-		}
+		return 0, err
 	}
 	return pid, nil
 }
 
+// acknowledgeUninstall 先 HTTP ack（最多 3 次，1s/2s 退避），失败再走 UplinkAck
+// 兜底。两者最终都失败时必须返回 error 中止停服，绝不在服务端未确认时把设备
+// 清空成幽灵机（先确认再停服铁律）。
+func acknowledgeUninstall(
+	ack func(ctx context.Context, commandID string, helperPID int) error,
+	uplinkAck func(ctx context.Context, commandID string) error,
+	commandID string,
+	helperPID int,
+	sleep func(time.Duration),
+) error {
+	var httpErr error
+	if ack == nil {
+		httpErr = errors.New("卸载 HTTP 回执函数未配置")
+	} else {
+		for attempt := 1; attempt <= 3; attempt++ {
+			ackCtx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+			httpErr = ack(ackCtx, commandID, helperPID)
+			cancel()
+			if httpErr == nil {
+				return nil
+			}
+			log.Printf("卸载 HTTP 回执第 %d 次失败：%v", attempt, httpErr)
+			if attempt < 3 && sleep != nil {
+				sleep(time.Duration(attempt) * time.Second)
+			}
+		}
+	}
+	if uplinkAck != nil {
+		upCtx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+		uerr := uplinkAck(upCtx, commandID)
+		cancel()
+		if uerr == nil {
+			log.Printf("卸载上行信封兜底回执已送达")
+			return nil
+		}
+		log.Printf("卸载上行信封兜底回执也失败：%v", uerr)
+		return fmt.Errorf("卸载服务端确认失败（HTTP 回执与上行信封均失败，已中止停服）：HTTP=%v；Uplink=%w", httpErr, uerr)
+	}
+	return fmt.Errorf("卸载 HTTP 回执失败且无可用上行信封兜底，已中止停服：%w", httpErr)
+}
+
 // readStatusForConfirm 状态文件读取入口（单测可注入以覆盖瞬时 IO 错误重试）。
-var readStatusForConfirm = ReadStatus
+var (
+	readStatusForConfirm   = ReadStatus
+	spawnUninstallHelper   = winproc.SpawnDetached
+	confirmUninstallHelper = awaitConfirmation
+	terminateHelperProcess = func(pid int) error {
+		proc, err := os.FindProcess(pid)
+		if err != nil {
+			return err
+		}
+		return proc.Kill()
+	}
+)
 
 func awaitConfirmation(ctx context.Context, statusPath string, helperPID int, logPath string, timeout time.Duration) error {
 	deadline := time.Now().Add(timeout)
@@ -348,9 +382,10 @@ type Options struct {
 type Manager struct {
 	opts    Options
 	running atomic.Bool
+	perform func(context.Context, PerformOptions, string) (int, error)
 }
 
-func NewManager(opts Options) *Manager { return &Manager{opts: opts} }
+func NewManager(opts Options) *Manager { return &Manager{opts: opts, perform: PerformRemote} }
 
 // Handle 立即返回 {started:true}，后台执行远程卸载；失败上报 uninstall_failed。
 func (m *Manager) Handle(cmd *command.Command) *command.Result {
@@ -376,7 +411,11 @@ func (m *Manager) run(commandID string) {
 			m.opts.Unlock()
 		}
 	}()
-	pid, err := PerformRemote(context.Background(), PerformOptions{
+	perform := m.perform
+	if perform == nil {
+		perform = PerformRemote
+	}
+	pid, err := perform(context.Background(), PerformOptions{
 		InstallDir: m.opts.InstallDir,
 		DataDir:    m.opts.DataDir,
 		CurrentPID: m.opts.CurrentPID,
@@ -406,7 +445,8 @@ type PurgeOptions struct {
 	DataDir     string
 	ConfirmFile string
 	Service     serviceOps
-	ExitProcess func(int) // 测试注入；nil = 直接返回
+	RunCommand  commandRunner // 测试注入；nil = 默认外部命令执行
+	ExitProcess func(int)     // 测试注入；nil = 直接返回
 	Now         func() time.Time
 	Sleep       func(time.Duration)
 }
@@ -484,6 +524,7 @@ func runPurgeHelper(opts PurgeOptions) int {
 			sleep(500 * time.Millisecond)
 		}
 	}
+	removeFootprint(opts.InstallDir, opts.DataDir, opts.RunCommand)
 	if !removeTree(opts.InstallDir, sleep) {
 		status = RC_REMOVE_FAILED
 	}
@@ -518,6 +559,82 @@ func runPurgeHelper(opts PurgeOptions) int {
 		opts.ExitProcess(status)
 	}
 	return status
+}
+
+// commandRunner 执行外部命令；超时通过 ctx 与 RunExe 双重限制，防止清理卡死。
+type commandRunner func(ctx context.Context, exe string, args ...string) (string, error)
+
+func defaultFootprintCommandRunner(ctx context.Context, exe string, args ...string) (string, error) {
+	timeout := 20 * time.Second
+	if deadline, ok := ctx.Deadline(); ok {
+		if remaining := time.Until(deadline); remaining > 0 && remaining < timeout {
+			timeout = remaining
+		}
+	}
+	out, code, err := winproc.RunExe(exe, args, timeout)
+	if err != nil {
+		return out, err
+	}
+	if code != 0 {
+		return out, fmt.Errorf("退出码 %d: %s", code, out)
+	}
+	return out, nil
+}
+
+func psSingleQuoted(value string) string {
+	return "'" + strings.ReplaceAll(value, "'", "''") + "'"
+}
+
+func powershellPath() string {
+	systemRoot := strings.TrimRight(os.Getenv("SystemRoot"), "\\/")
+	if systemRoot == "" {
+		systemRoot = "C:\\Windows"
+	}
+	return filepath.Join(systemRoot, "System32", "WindowsPowerShell", "v1.0", "powershell.exe")
+}
+
+// removeFootprint 清理 Go 安装器/运行期留下的防火墙、Defender 排除项和注册表键。
+// 每一步均 best-effort（失败只记日志），单步 20s 超时防卡死。
+func removeFootprint(installDir, dataDir string, run commandRunner) {
+	if run == nil {
+		run = defaultFootprintCommandRunner
+	}
+	psExe := powershellPath()
+	steps := []struct {
+		name   string
+		script string
+	}{
+		{
+			name: "firewall rules",
+			script: "Get-NetFirewallRule -ErrorAction SilentlyContinue | " +
+				"Where-Object { $_.DisplayName -like '*Observatory*' -or $_.Name -like '*Observatory*' } | " +
+				"Remove-NetFirewallRule -ErrorAction SilentlyContinue",
+		},
+		{
+			// 仅当排除路径精确等于 Go InstallDir/DataDir（忽略大小写与末尾斜杠）时移除，
+			// 绝不按 Observatory 模糊匹配，避免误删 Python 版或其它目录排除项。
+			name: "defender exclusions",
+			script: "$targets = @(" + psSingleQuoted(installDir) + ", " + psSingleQuoted(dataDir) + ") | " +
+				"Where-Object { $_ -and $_.Length -gt 3 }; " +
+				"$prefs = Get-MpPreference -ErrorAction SilentlyContinue; " +
+				"foreach ($p in @($prefs.ExclusionPath)) { if ($p) { $norm = $p.TrimEnd([char]92); " +
+				"foreach ($t in $targets) { if ($norm -ieq $t.TrimEnd([char]92)) { " +
+				"Remove-MpPreference -ExclusionPath $p -ErrorAction SilentlyContinue } } } }",
+		},
+		{
+			name: "registry keys",
+			script: "Remove-Item -LiteralPath 'HKLM:\\SOFTWARE\\ObservatoryGo' -Recurse -Force -ErrorAction SilentlyContinue; " +
+				"Remove-Item -LiteralPath 'HKLM:\\SOFTWARE\\WOW6432Node\\ObservatoryGo' -Recurse -Force -ErrorAction SilentlyContinue",
+		},
+	}
+	for _, step := range steps {
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		out, err := run(ctx, psExe, "-NoProfile", "-NonInteractive", "-Command", step.script)
+		cancel()
+		if err != nil {
+			log.Printf("purge footprint cleanup (%s) failed (best-effort): %v %s", step.name, err, strings.TrimSpace(out))
+		}
+	}
 }
 
 func removeTree(root string, sleep func(time.Duration)) bool {

@@ -8,17 +8,22 @@ package frameq
 import (
 	"encoding/json"
 	"fmt"
+	"log"
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 
 	"github.com/H2O-ME/observatory/agent-go/internal/capture"
 )
 
-// DefaultMaxEntries 队列上限（约 8 帧；断网/长期离线时丢最旧）。
-const DefaultMaxEntries = 16
+// 队列上限与 Python outbox 对齐（core/outbox.py OutboxLimits 默认值）。
+const (
+	DefaultMaxEntries = 2048
+	DefaultMaxBytes   = 32 * 1024 * 1024
+)
 
 // Entry 一帧待上传图像与元数据（落盘 .json 内容）。
 type Entry struct {
@@ -27,27 +32,54 @@ type Entry struct {
 	Kind       string `json:"kind"`
 	Width      int    `json:"width,omitempty"`
 	Height     int    `json:"height,omitempty"`
+	SessionID  int    `json:"session_id,omitempty"`
 	Base       string `json:"-"` // 文件名前缀（不落盘，读盘时重建）
 	Data       []byte `json:"-"`
 }
 
 // Queue 磁盘队列。
 type Queue struct {
-	mu   sync.Mutex
-	dir  string
-	max  int
-	wake chan struct{}
+	mu       sync.Mutex
+	dir      string
+	max      int
+	maxBytes int64
+	wake     chan struct{}
 }
 
-// New 打开/创建队列目录。
+// New 打开/创建队列目录（maxEntries<=0 取默认条数，字节上限取默认值并支持
+// 环境变量覆盖）。
 func New(dir string, maxEntries int) (*Queue, error) {
+	return NewWithLimits(dir, maxEntries, 0)
+}
+
+// NewWithLimits 指定条数与字节双上限；非正值回落默认，环境变量
+// OBS_OUTBOX_MAX_ITEMS / OBS_OUTBOX_MAX_BYTES（正整数）覆盖对应上限。
+func NewWithLimits(dir string, maxEntries int, maxBytes int64) (*Queue, error) {
 	if maxEntries <= 0 {
 		maxEntries = DefaultMaxEntries
 	}
+	if maxBytes <= 0 {
+		maxBytes = DefaultMaxBytes
+	}
+	maxEntries = envPositiveInt("OBS_OUTBOX_MAX_ITEMS", maxEntries)
+	maxBytes = int64(envPositiveInt("OBS_OUTBOX_MAX_BYTES", int(maxBytes)))
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, fmt.Errorf("创建帧队列目录失败: %w", err)
 	}
-	return &Queue{dir: dir, max: maxEntries, wake: make(chan struct{}, 1)}, nil
+	return &Queue{dir: dir, max: maxEntries, maxBytes: maxBytes, wake: make(chan struct{}, 1)}, nil
+}
+
+func envPositiveInt(name string, fallback int) int {
+	raw := strings.TrimSpace(os.Getenv(name))
+	if raw == "" {
+		return fallback
+	}
+	value, err := strconv.Atoi(raw)
+	if err != nil || value <= 0 {
+		log.Printf("环境变量 %s=%q 不是正整数，使用默认 %d", name, raw, fallback)
+		return fallback
+	}
+	return value
 }
 
 // Wake 通知等待方有新帧（非阻塞）。
@@ -81,6 +113,7 @@ func (q *Queue) Enqueue(frame capture.Frame) error {
 		Kind:       kind,
 		Width:      frame.Width,
 		Height:     frame.Height,
+		SessionID:  frame.SessionID,
 		Base:       base,
 	}
 	metaBlob, err := json.Marshal(entry)
@@ -102,11 +135,28 @@ func (q *Queue) Enqueue(frame capture.Frame) error {
 	return nil
 }
 
+// trimLocked 按条数与总字节双上限从最旧开始淘汰（至少保留最新一条，避免
+// 单条异常大的帧把队列清空后连自身也删掉）。字节数直接统计落盘 .jpg 大小，
+// 重启恢复后无需额外索引也准确。
 func (q *Queue) trimLocked() {
 	bases := q.basesLocked()
-	for len(bases) > q.max {
-		q.removeLocked(bases[0])
-		bases = bases[1:]
+	sizes := make([]int64, len(bases))
+	var total int64
+	for i, base := range bases {
+		if st, err := os.Stat(filepath.Join(q.dir, base+".jpg")); err == nil {
+			sizes[i] = st.Size()
+		}
+		total += sizes[i]
+	}
+	removed := 0
+	for removed < len(bases) {
+		remain := len(bases) - removed
+		if remain <= q.max && (q.maxBytes <= 0 || total <= q.maxBytes || remain <= 1) {
+			break
+		}
+		q.removeLocked(bases[removed])
+		total -= sizes[removed]
+		removed++
 	}
 }
 

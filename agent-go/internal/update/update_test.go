@@ -118,6 +118,7 @@ func TestReadPackageVersionAndExtractPayload(t *testing.T) {
 	archive := makeZip(t, map[string]string{
 		ExeName:     "fake-exe",
 		VersionFile: "0.3.38\n",
+		MarkerFile:  "observatory-goagent\n",
 	})
 	if got := ReadPackageVersion(archive); got != "0.3.38" {
 		t.Fatalf("包内版本读取错误: %q", got)
@@ -147,7 +148,8 @@ func TestExtractPayloadRejectsTraversal(t *testing.T) {
 
 func TestExtractPayloadFindsNestedRoot(t *testing.T) {
 	archive := makeZip(t, map[string]string{
-		"bundle/" + ExeName: "fake-exe",
+		"bundle/" + ExeName:    "fake-exe",
+		"bundle/" + MarkerFile: "observatory-goagent\n",
 	})
 	root, err := ExtractPayload(archive, filepath.Join(t.TempDir(), "p"), 100, 1<<20)
 	if err != nil {
@@ -155,6 +157,53 @@ func TestExtractPayloadFindsNestedRoot(t *testing.T) {
 	}
 	if filepath.Base(root) != "bundle" {
 		t.Fatalf("应返回嵌套 exe 所在目录: %s", root)
+	}
+}
+
+func TestExtractPayloadRequiresGoMarker(t *testing.T) {
+	cases := []map[string]string{
+		{ExeName: "fake-exe", VersionFile: "0.3.38"},
+		{"bundle/" + ExeName: "fake-exe", MarkerFile: "observatory-goagent\n"},
+	}
+	for i, files := range cases {
+		archive := makeZip(t, files)
+		if _, err := ExtractPayload(archive, filepath.Join(t.TempDir(), "p"), 100, 1<<20); err == nil || !strings.Contains(err.Error(), MarkerFile) {
+			t.Fatalf("case %d: 缺少同目录 GOAGENT 标记必须拒绝: %v", i, err)
+		}
+	}
+}
+
+func TestStagingFallbacksExcludeOtherUserProfiles(t *testing.T) {
+	volume := filepath.VolumeName(os.TempDir())
+	if volume == "" {
+		t.Skip("当前平台无盘符卷名")
+	}
+	t.Setenv("SystemDrive", volume)
+	tempDir := filepath.Join(volume+`\`, "Users", "CurrentUser", "AppData", "Local", "Temp")
+	localAppData := filepath.Join(volume+`\`, "Users", "CurrentUser", "AppData", "Local")
+	t.Setenv("TEMP", tempDir)
+	t.Setenv("TMP", tempDir)
+	t.Setenv("LOCALAPPDATA", localAppData)
+	installDir := filepath.Join(volume+`\`, "Program Files", "ObservatoryGo")
+
+	got := stagingFallbacks(filepath.Join(installDir, "staging"), installDir)
+	allowed := map[string]bool{
+		filepath.Join(tempDir, stagingFallbackName):              true,
+		filepath.Join(localAppData, "Temp", stagingFallbackName): true,
+		volume + `\Windows\Temp\` + stagingFallbackName:          true,
+	}
+	if len(got) != len(allowed) {
+		t.Fatalf("回退目录数量不符（期望仅进程 Temp/LocalAppData Temp/Windows Temp）: %v", got)
+	}
+	usersPrefix := strings.ToLower(volume + `\Users\`)
+	for _, dir := range got {
+		if !allowed[dir] {
+			t.Fatalf("非预期回退目录: %s", dir)
+		}
+		lower := strings.ToLower(dir)
+		if strings.HasPrefix(lower, usersPrefix) && lower != strings.ToLower(filepath.Join(tempDir, stagingFallbackName)) && lower != strings.ToLower(filepath.Join(localAppData, "Temp", stagingFallbackName)) {
+			t.Fatalf("回退目录不得来自其他用户 Profile: %s", dir)
+		}
 	}
 }
 

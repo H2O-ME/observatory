@@ -563,7 +563,6 @@ func TestLinkControlHealthTracksSendMSAndDrops(t *testing.T) {
 	}
 }
 
-
 func TestLinkOnDownlinkDedupsRetransmittedCommandEnvelope(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusOK)
@@ -586,6 +585,143 @@ func TestLinkOnDownlinkDedupsRetransmittedCommandEnvelope(t *testing.T) {
 	snap := store.Snapshot()
 	if len(snap.PendingCommands) != 1 || snap.DownCursor != "srv-exec-1" {
 		t.Fatalf("重传命令必须去重且游标推进: pending=%d cursor=%s", len(snap.PendingCommands), snap.DownCursor)
+	}
+}
+
+func TestLinkSendAddsDeviceTimeMS(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+	link, store := newTestLink(t, &fakeServer{srv: srv})
+	body := map[string]any{"k": "v"}
+	if err := link.Send("event", body); err != nil {
+		t.Fatal(err)
+	}
+	if err := link.Send("event", map[string]any{"device_time_ms": int64(12345)}); err != nil {
+		t.Fatal(err)
+	}
+	outbox := store.Snapshot().Outbox
+	if len(outbox) != 2 {
+		t.Fatalf("outbox 应为 2 条，实际 %d", len(outbox))
+	}
+	gotMS, ok := outbox[0].Body["device_time_ms"].(int64)
+	if !ok || gotMS <= 0 {
+		t.Fatalf("Send 应自动附 device_time_ms，实际 %+v", outbox[0].Body)
+	}
+	if got := outbox[1].Body["device_time_ms"]; got != int64(12345) {
+		t.Fatalf("已有 device_time_ms 不应被覆盖，实际 %v", got)
+	}
+	// clock 为 nil 的裸构造兼容。
+	rawLink := &Link{store: store, wake: newWake()}
+	if err := rawLink.Send("event", nil); err != nil {
+		t.Fatalf("nil clock/nil body 不应失败: %v", err)
+	}
+}
+
+func TestLinkWSBusinessDownlinkRepliesPongWithoutSelfLoop(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+	link, store := newTestLink(t, &fakeServer{srv: srv})
+
+	sendWS := func(id, typ string, body map[string]any) {
+		raw, err := json.Marshal(downEnv(id, typ, body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		link.handleWSMessage(raw)
+	}
+	countPongs := func() []map[string]any {
+		var pongs []map[string]any
+		for _, env := range store.Snapshot().Outbox {
+			if env.Type == "pong" {
+				pongs = append(pongs, env.Body)
+			}
+		}
+		return pongs
+	}
+
+	// ping 由 onDownlink 回一条 pong，handleWSMessage 不重复回。
+	sendWS("d-ping-2", "ping", nil)
+	if pongs := countPongs(); len(pongs) != 1 {
+		t.Fatalf("ping 应恰好回 1 条 pong，实际 %d", len(pongs))
+	}
+	// 服务端 pong 绝不回复，防自激。
+	sendWS("d-pong-1", "pong", nil)
+	if pongs := countPongs(); len(pongs) != 1 {
+		t.Fatalf("服务端 pong 不应触发新 pong，实际 %d", len(pongs))
+	}
+	// update_offer 推进游标后立即回一条带新 last_ack_id 与 device_time_ms 的 pong。
+	sendWS("d-offer-1", "update_offer", map[string]any{"version": "9.9.9"})
+	pongs := countPongs()
+	if len(pongs) != 2 {
+		t.Fatalf("update_offer 后应累计 2 条 pong，实际 %d", len(pongs))
+	}
+	last := pongs[len(pongs)-1]
+	if last["last_ack_id"] != "d-offer-1" {
+		t.Fatalf("pong.last_ack_id 应为 d-offer-1，实际 %v", last["last_ack_id"])
+	}
+	if ms, ok := last["device_time_ms"].(int64); !ok || ms <= 0 {
+		t.Fatalf("pong 应带有效 device_time_ms: %+v", last)
+	}
+	// 命令类业务下行同样回 pong。
+	sendWS("d-cmd-2", "command", map[string]any{"command_id": "c-2", "type": "exec"})
+	pongs = countPongs()
+	if len(pongs) != 3 || pongs[2]["last_ack_id"] != "d-cmd-2" {
+		t.Fatalf("命令下行后 pong 不符: %+v", pongs)
+	}
+}
+
+func TestSendControlFrameOverwriteIncrementsDrops(t *testing.T) {
+	l := &Link{carrier: "ws", ctrlWake: newWake()}
+	l.ctrlMu.Lock()
+	l.recordCtrlSendLocked(50)
+	l.ctrlMu.Unlock()
+
+	if !l.SendControlFrame("s1", []byte("frame-1"), 1) {
+		t.Fatal("首帧应接受")
+	}
+	if _, drops, _ := l.ControlHealth(); drops != 0 {
+		t.Fatalf("首帧不应丢帧，实际 drops=%d", drops)
+	}
+	// 同会话合并/覆盖、跨会话覆盖都算槽位丢帧。
+	l.SendControlFrame("s1", []byte("frame-2"), 2)
+	l.SendControlFrame("s2", []byte("frame-3"), 3)
+	_, drops, ok := l.ControlHealth()
+	if !ok || drops != 2 {
+		t.Fatalf("两次覆盖应新增 2 次丢帧，实际 drops=%d ok=%v", drops, ok)
+	}
+	if _, dropsAgain, _ := l.ControlHealth(); dropsAgain != 0 {
+		t.Fatalf("丢帧游标消费后不应重复报告: %d", dropsAgain)
+	}
+}
+
+func TestProbeWSOnceAuthTriggersReauth(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusUnauthorized)
+	}))
+	defer srv.Close()
+	dir := t.TempDir()
+	store, err := state.Open(filepath.Join(dir, "st.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	reauthCalls := 0
+	auth := NewAuthCoordinator(func(ctx context.Context) error {
+		reauthCalls++
+		return nil
+	})
+	link := New(Options{
+		Client: NewClient([]string{srv.URL}, "bad-tok", "test"),
+		Store:  store, Auth: auth, HeartbeatS: 20,
+	})
+	if link.probeWSOnce(context.Background()) {
+		t.Fatal("401 探测应返回 false")
+	}
+	if reauthCalls != 1 {
+		t.Fatalf("probeWSOnce 遇 401 应触发一次 Reauth，实际 %d", reauthCalls)
 	}
 }
 

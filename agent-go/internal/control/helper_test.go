@@ -5,12 +5,30 @@ import (
 	"image"
 	"image/color"
 	"io"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/H2O-ME/observatory/agent-go/internal/capture"
 	"github.com/H2O-ME/observatory/agent-go/internal/controlframe"
 )
+
+type lockedBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *lockedBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *lockedBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
 
 type nopWriteCloser struct{ io.Writer }
 
@@ -83,6 +101,31 @@ func TestRunHelperStopsOnLeaseExpiry(t *testing.T) {
 		t.Fatal("租约到期后 helper 未退出")
 	}
 	close(reader.ch)
+}
+
+func TestRunHelperLeaseRenewExtendsLease(t *testing.T) {
+	reader := newSlowReader()
+	var stderr lockedBuffer
+	done := make(chan error, 1)
+	go func() {
+		done <- RunHelper(HelperOptions{FPS: 8, Quality: 40, MaxWidth: 1024, Video: false, LeaseMS: 250}, reader, io.Discard, &stderr)
+	}()
+	// 初始租约 250ms；每 100ms 续期一次，跨过原租约点也不应退出。
+	for i := 0; i < 4; i++ {
+		time.Sleep(100 * time.Millisecond)
+		reader.ch <- `{"control":"lease","lease_ms":400}`
+	}
+	select {
+	case err := <-done:
+		t.Fatalf("续租后 helper 不应提前退出: err=%v stderr=%s", err, stderr.String())
+	default:
+	}
+	close(reader.ch)
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("关闭 stdin 后 helper 未退出")
+	}
 }
 
 func newSolidRGBA(w, h int) *image.RGBA {

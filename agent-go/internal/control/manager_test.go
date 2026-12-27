@@ -408,3 +408,142 @@ func TestManagerAdaptQualityDownAndUp(t *testing.T) {
 		t.Fatalf("丢帧应立即降到 54: %d", sess.abr.quality)
 	}
 }
+
+// 重复 start 只续租约（支持 ttl_s 与 lease_ms）并向 helper stdin 发租约消息。
+func TestDuplicateStartRenewsLeaseAndNotifiesHelper(t *testing.T) {
+	started := make(chan *capture.UserProcess, 4)
+	sender := &fakeSender{}
+	m := NewManager(Options{ExePath: "x", Local: true, Sender: sender, Launch: launchFixture(started)})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go m.Run(ctx)
+
+	m.Submit(startBody("T1", true))
+	proc := <-started
+
+	// 等会话注册完成：用 ttl_s=120 重复 start，租约应推到约 120s。
+	body := startBody("T1", true)
+	body["ttl_s"] = float64(120)
+	m.Submit(body)
+	// helper fixture 会把收到的 lease 控制行回显成帧。
+	waitFrames(t, sender, 1)
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		sender.mu.Lock()
+		found := false
+		for _, f := range sender.frames {
+			if strings.Contains(f, `"control":"lease"`) {
+				found = true
+			}
+		}
+		sender.mu.Unlock()
+		if found {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("helper stdin 未收到租约续期消息")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	// 再验 lease_ms 优先于 ttl_s，且不重启 helper。
+	body2 := startBody("T1", true)
+	body2["ttl_s"] = float64(600)
+	body2["lease_ms"] = float64(90_000)
+	m.Submit(body2)
+	m.Submit(stopBody("T1"))
+	waitClosed(t, proc.Done(), "stop 未结束原 helper")
+	select {
+	case <-started:
+		t.Fatal("重复 start 不应重启 helper")
+	default:
+	}
+}
+
+// inputs FIFO 塞满时，keyframe 走高优先级通道立即送达且不占用 inputs。
+func TestKeyframeSurvivesFullInputQueue(t *testing.T) {
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	sess := &activeSession{
+		ctx:         ctx,
+		cancel:      cancel,
+		token:       "T1",
+		proc:        &capture.UserProcess{Stdin: w},
+		inputs:      make(chan []byte, 16),
+		keyframeCh:  make(chan struct{}, 1),
+		leaseCh:     make(chan []byte, 4),
+		stdinClosed: make(chan struct{}),
+		deadline:    time.Now().Add(time.Minute),
+	}
+	for i := 0; i < cap(sess.inputs); i++ {
+		sess.inputs <- []byte(`{"kind":"mouse"}`)
+	}
+
+	m := NewManager(Options{})
+	m.current = sess
+	// 先投递 keyframe 再启动 inputWriter，验证它优先于塞满的 FIFO 写出。
+	m.handleInput(map[string]any{"action": "keyframe", "session": "T1"})
+	if len(sess.inputs) != 16 {
+		t.Fatalf("keyframe 不应进入 inputs 队列: len=%d", len(sess.inputs))
+	}
+	go m.inputWriter(sess)
+
+	lineCh := make(chan string, 1)
+	go func() {
+		line, _ := bufio.NewReader(r).ReadString('\n')
+		lineCh <- line
+	}()
+	select {
+	case line := <-lineCh:
+		if strings.TrimSpace(line) != `{"control":"keyframe"}` {
+			t.Fatalf("第一条写出的应为 keyframe，实际 %q", line)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("inputs 满时 keyframe 未写出")
+	}
+	cancel()
+	w.Close()
+}
+
+func TestLaunchScopeOptions(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		scope func() string
+		want  string
+	}{
+		{"nil 默认 session", nil, "session"},
+		{"空串回落 session", func() string { return "  " }, "session"},
+		{"console", func() string { return "console" }, "console"},
+	} {
+		gotScope := ""
+		m := NewManager(Options{
+			Scope: tc.scope,
+			LaunchScope: func(_ string, _ []string, _ bool, scope string) (*capture.UserProcess, error) {
+				gotScope = scope
+				return nil, errFixture
+			},
+		})
+		if _, err := m.launchHelper(nil); err != errFixture || gotScope != tc.want {
+			t.Fatalf("%s: scope=%q err=%v，期望 %q", tc.name, gotScope, err, tc.want)
+		}
+	}
+
+	// 旧测试只注入 Launch 时仍调用 Launch。
+	calledLegacy := false
+	m := NewManager(Options{
+		Scope: func() string { return "console" },
+		Launch: func(string, []string, bool) (*capture.UserProcess, error) {
+			calledLegacy = true
+			return nil, errFixture
+		},
+	})
+	_, _ = m.launchHelper(nil)
+	if !calledLegacy {
+		t.Fatal("仅注入 Launch 时应兼容调用旧签名")
+	}
+}

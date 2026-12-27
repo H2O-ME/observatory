@@ -3,6 +3,7 @@ package link
 import (
 	"context"
 	"encoding/json"
+	"encoding/pem"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -10,6 +11,10 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/gorilla/websocket"
+
+	"github.com/H2O-ME/observatory/agent-go/internal/state"
 )
 
 func statusServer(status int, body string) *httptest.Server {
@@ -265,6 +270,100 @@ func TestDownloadResetsOnRange416(t *testing.T) {
 	got, err := os.ReadFile(dst)
 	if err != nil || string(got) != string(body) {
 		t.Fatalf("重下结果不符: err=%v got=%q", err, got)
+	}
+}
+
+func TestTLSConfigFromEnvEscapeHatches(t *testing.T) {
+	t.Run("default strict nil", func(t *testing.T) {
+		t.Setenv("OBS_TLS_INSECURE", "")
+		t.Setenv("OBS_CA_BUNDLE", "")
+		if cfg := tlsConfigFromEnv(); cfg != nil {
+			t.Fatalf("默认应返回 nil 使用严格系统校验，实际 %+v", cfg)
+		}
+	})
+	for _, val := range []string{"1", "true", "TRUE"} {
+		t.Run("insecure "+val, func(t *testing.T) {
+			t.Setenv("OBS_TLS_INSECURE", val)
+			t.Setenv("OBS_CA_BUNDLE", "")
+			cfg := tlsConfigFromEnv()
+			if cfg == nil || !cfg.InsecureSkipVerify {
+				t.Fatalf("OBS_TLS_INSECURE=%s 应跳过校验: %+v", val, cfg)
+			}
+		})
+	}
+
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Upgrade") != "" {
+			upgrader := websocket.Upgrader{}
+			ws, err := upgrader.Upgrade(w, r, nil)
+			if err != nil {
+				return
+			}
+			_ = ws.Close()
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer srv.Close()
+
+	// 不信任自签证书时请求失败；insecure 后 HTTP 与 WS 均成功。
+	strictClient := NewClient([]string{srv.URL}, "tok", "test")
+	if _, err := strictClient.Request(context.Background(), http.MethodGet, "/", nil, 2*time.Second, nil); err == nil {
+		t.Fatal("未配置逃生口时自签证书请求应失败")
+	}
+	t.Setenv("OBS_TLS_INSECURE", "1")
+	insecureClient := NewClient([]string{srv.URL}, "tok", "test")
+	resp, err := insecureClient.Request(context.Background(), http.MethodGet, "/", nil, 2*time.Second, nil)
+	if err != nil || resp.Status != 200 {
+		t.Fatalf("OBS_TLS_INSECURE=1 后 HTTP 请求应成功: resp=%+v err=%v", resp, err)
+	}
+	dir := t.TempDir()
+	store, err := state.Open(filepath.Join(dir, "st.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	link := New(Options{Client: insecureClient, Store: store, HeartbeatS: 20})
+	ws, err := link.openWS(context.Background())
+	if err != nil {
+		t.Fatalf("OBS_TLS_INSECURE=1 后 WSS 连接应成功: %v", err)
+	}
+	_ = ws.Close()
+
+	// OBS_CA_BUNDLE 指向自签 CA PEM：HTTP 与 WSS 严格校验均通过。
+	pemPath := filepath.Join(dir, "ca.pem")
+	pemBytes := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: srv.Certificate().Raw})
+	if err := os.WriteFile(pemPath, pemBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("OBS_TLS_INSECURE", "")
+	t.Setenv("OBS_CA_BUNDLE", pemPath)
+	caClient := NewClient([]string{srv.URL}, "tok", "test")
+	if _, err := caClient.Request(context.Background(), http.MethodGet, "/", nil, 2*time.Second, nil); err != nil {
+		t.Fatalf("OBS_CA_BUNDLE 后 HTTP 请求应成功: %v", err)
+	}
+	store2, _ := state.Open(filepath.Join(dir, "st2.json"))
+	link2 := New(Options{Client: caClient, Store: store2, HeartbeatS: 20})
+	ws2, err := link2.openWS(context.Background())
+	if err != nil {
+		t.Fatalf("OBS_CA_BUNDLE 后 WSS 连接应成功: %v", err)
+	}
+	_ = ws2.Close()
+
+	// 路径不存在或 PEM 损坏：不 panic，回退系统 CA（自签服务器请求应失败）。
+	for _, bad := range []string{filepath.Join(dir, "missing.pem"), pemPath + ".bad"} {
+		if bad == pemPath+".bad" {
+			_ = os.WriteFile(bad, []byte("not a pem"), 0o600)
+		}
+		t.Setenv("OBS_CA_BUNDLE", bad)
+		cfg := tlsConfigFromEnv()
+		if cfg == nil || cfg.RootCAs == nil || cfg.InsecureSkipVerify {
+			t.Fatalf("坏 CA 应回退非空 RootCAs 且不跳过校验: %+v", cfg)
+		}
+		fallbackClient := NewClient([]string{srv.URL}, "tok", "test")
+		if _, err := fallbackClient.Request(context.Background(), http.MethodGet, "/", nil, 2*time.Second, nil); err == nil {
+			t.Fatalf("坏 CA 回退系统池后不应信任自签证书: %s", bad)
+		}
 	}
 }
 

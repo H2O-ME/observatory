@@ -31,7 +31,7 @@ type AuthCoordinator struct {
 	retryS  time.Duration
 	reuseS  time.Duration
 	maxS    time.Duration
-	sleepFn func(d time.Duration) // 可注入的睡眠（测试用）
+	sleepFn func(d time.Duration) // 非 nil 时替代 timer 的退避等待（测试注入，不真睡）
 }
 
 // NewAuthCoordinator 构建协调器。
@@ -41,7 +41,6 @@ func NewAuthCoordinator(reenroll func(ctx context.Context) error) *AuthCoordinat
 		retryS:   ReauthRetryS,
 		reuseS:   ReauthResultReuseS,
 		maxS:     ReauthBackoffMaxS,
-		sleepFn:  time.Sleep,
 	}
 }
 
@@ -58,15 +57,22 @@ func (a *AuthCoordinator) Reauth(ctx context.Context) error {
 		if delay > a.maxS || delay <= 0 {
 			delay = a.maxS
 		}
-		// 锁内退避：排队的调用方落到同一次退避之后。
-		a.mu.Unlock()
-		select {
-		case <-time.After(delay):
-		case <-ctx.Done():
-			a.mu.Lock()
-			return ctx.Err()
+		// 全程持锁退避：若退避时释放锁，并发 401 会同时醒来各自 ReEnroll，
+		// 破坏单飞。注入 sleepFn 仅供测试免真睡，生产用 select timer + ctx.Done。
+		if a.sleepFn != nil {
+			a.sleepFn(delay)
+		} else {
+			timer := time.NewTimer(delay)
+			defer timer.Stop()
+			select {
+			case <-timer.C:
+			case <-ctx.Done():
+				return ctx.Err()
+			}
 		}
-		a.mu.Lock()
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 	}
 	if err := a.ReEnroll(ctx); err != nil {
 		a.failures++

@@ -266,6 +266,18 @@ func TestBaseUrlsEnvOverride(t *testing.T) {
 	}
 }
 
+func TestBaseUrlsEnvSplitsSemicolonAndNewline(t *testing.T) {
+	t.Setenv("OBS_BASE_URLS", "https://a.example/;\n https://b.example\t; https://c.example")
+	cfg, err := Load(Paths{ConfigPath: filepath.Join(t.TempDir(), "cfg.json")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(cfg.BaseUrls) != 3 || cfg.BaseUrls[0] != "https://a.example" ||
+		cfg.BaseUrls[1] != "https://b.example" || cfg.BaseUrls[2] != "https://c.example" {
+		t.Fatalf("分号/换行/空白分隔应全部解析: %v", cfg.BaseUrls)
+	}
+}
+
 func TestLoadRecoversFromBackupWhenPrimaryCorrupt(t *testing.T) {
 	disableACL(t)
 	dir := t.TempDir()

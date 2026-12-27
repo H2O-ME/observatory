@@ -5,6 +5,7 @@ package command
 import (
 	"fmt"
 	"log"
+	"strconv"
 	"strings"
 	"time"
 
@@ -35,16 +36,15 @@ func RegisterExec(d *Dispatcher, enabled ExecEnabled) {
 		if text == "" {
 			return &Result{OK: false, Error: "exec 命令缺少 command 字段", ErrorCode: ERROR_BAD_REQUEST}
 		}
-		timeoutS := clampTimeout(intField(cmd.Payload, "timeout_s"))
-		// 预算兜底（A6）：即使预算异常紧也不能让命令跑飞。小剩余时间不钳回
-		// 下限——IsExpired 已在前置检查处理过期；这里只收紧、不放宽。
+		timeoutS := parseTimeoutS(cmd.Payload["timeout_s"])
+		// 预算兜底对齐 Python exec.py:262-265：budget_s 至少为 MIN_TIMEOUT_S。
 		if remaining := cmd.RemainingMS(time.Now().UnixMilli()); remaining >= 0 {
 			budgetS := int(remaining / 1000)
+			if budgetS < MinTimeoutS {
+				budgetS = MinTimeoutS
+			}
 			if budgetS < timeoutS {
 				timeoutS = budgetS
-			}
-			if timeoutS < 1 {
-				timeoutS = 1 // 剩余不足 1s：贴地执行，立即给回执窗口
 			}
 		}
 		outcome := winproc.Run(text, time.Duration(timeoutS)*time.Second)
@@ -70,11 +70,28 @@ func RegisterExec(d *Dispatcher, enabled ExecEnabled) {
 	})
 }
 
-// clampTimeout timeout_s 钳到 5..600；非法回落默认（exec.py:54-61）。
-func clampTimeout(v int) int {
-	if v == 0 {
-		return DefaultTimeout
+// parseTimeoutS 对齐 Python clamp_timeout_s：缺失/非法类型回落默认 60，
+// 数值 0 与负数是合法整数，钳到 MinTimeoutS。
+func parseTimeoutS(raw any) int {
+	switch v := raw.(type) {
+	case string:
+		parsed, err := strconv.Atoi(strings.TrimSpace(v))
+		if err != nil {
+			return DefaultTimeout
+		}
+		return clampTimeout(parsed)
+	case float64:
+		return clampTimeout(int(v))
+	case int64:
+		return clampTimeout(int(v))
+	case int:
+		return clampTimeout(v)
 	}
+	return DefaultTimeout
+}
+
+// clampTimeout 纯钳制到 5..600（exec.py:62）。
+func clampTimeout(v int) int {
 	if v < MinTimeoutS {
 		return MinTimeoutS
 	}
@@ -91,7 +108,7 @@ func stringField(m map[string]any, key string) string {
 	return ""
 }
 
-// intField 容错取整数字段（json 数字统一是 float64）。
+// intField 容错取整数字段（json 数字统一是 float64，兼容数值字符串）。
 func intField(m map[string]any, key string) int {
 	switch v := m[key].(type) {
 	case float64:
@@ -100,6 +117,10 @@ func intField(m map[string]any, key string) int {
 		return int(v)
 	case int:
 		return v
+	case string:
+		if parsed, err := strconv.Atoi(strings.TrimSpace(v)); err == nil {
+			return parsed
+		}
 	}
 	return 0
 }

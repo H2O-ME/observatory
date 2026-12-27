@@ -56,7 +56,7 @@ func DefaultSettings() map[string]any {
 		"capture_on_change_only":   false,
 		"capture_change_threshold": 8,
 		"capture_scope":            "session",
-		"jpeg_quality":             80,
+		"jpeg_quality":             72,
 		"max_width":                1600,
 		// 实时控制参数：服务端按主机设备级覆盖下发（Go 伴生继承主机 effective），
 		// 必须出现在这里，applyServerConfig 的白名单才会接收；否则 control_max_width
@@ -329,17 +329,42 @@ func (c *Config) normalize() {
 	}
 	if len(c.BaseUrls) == 0 {
 		if env := os.Getenv("OBS_BASE_URLS"); env != "" {
-			c.BaseUrls = strings.Split(env, ",")
+			c.BaseUrls = splitBaseURLs(env)
 		} else {
 			c.BaseUrls = append([]string(nil), DefaultBaseUrls...)
 		}
 	}
-	for i, u := range c.BaseUrls {
-		c.BaseUrls[i] = strings.TrimRight(strings.TrimSpace(u), "/")
+	cleaned := make([]string, 0, len(c.BaseUrls))
+	for _, u := range c.BaseUrls {
+		u = strings.TrimRight(strings.TrimSpace(u), "/")
+		if u != "" {
+			cleaned = append(cleaned, u)
+		}
+	}
+	if len(cleaned) > 0 {
+		c.BaseUrls = cleaned
+	} else if len(c.BaseUrls) == 0 {
+		c.BaseUrls = append([]string(nil), DefaultBaseUrls...)
 	}
 	if c.Protocol == 0 {
 		c.Protocol = Protocol
 	}
+}
+
+// splitBaseURLs 归一化 OBS_BASE_URLS：逗号/分号/换行/空白均作分隔（对齐 Python _split_urls）。
+func splitBaseURLs(raw string) []string {
+	normalized := raw
+	for _, sep := range []string{"\n", ";", "\t", " "} {
+		normalized = strings.ReplaceAll(normalized, sep, ",")
+	}
+	parts := strings.Split(normalized, ",")
+	out := make([]string, 0, len(parts))
+	for _, part := range parts {
+		if v := strings.TrimSpace(part); v != "" {
+			out = append(out, v)
+		}
+	}
+	return out
 }
 
 // IntSetting / BoolSetting settings 的容错读取（缺键用默认，类型不符用默认）。

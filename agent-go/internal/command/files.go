@@ -65,16 +65,16 @@ func describeFileError(err error) string {
 
 var percentEnvRE = regexp.MustCompile(`%([^%]+)%`)
 
-// expandPathVars 展开 %VAR% 与 $VAR/$env:（Python os.path.expandvars 语义）。
+// expandPathVars 只展开 %VAR%（Windows 版 os.path.expandvars 不展开 $VAR，
+// 避免 C:\C$\... 这类路径被吃掉）。
 func expandPathVars(text string) string {
-	text = percentEnvRE.ReplaceAllStringFunc(text, func(match string) string {
+	return percentEnvRE.ReplaceAllStringFunc(text, func(match string) string {
 		name := match[1 : len(match)-1]
 		if value, ok := os.LookupEnv(name); ok {
 			return value
 		}
 		return match
 	})
-	return os.ExpandEnv(text)
 }
 
 // resolveFilePath 展开（%VAR% / ~）与去引号；空路径与 NUL 拒绝（fs.py:127-139）。
@@ -197,6 +197,37 @@ func listDir(path string) (map[string]any, error) {
 	}, nil
 }
 
+// isReadOnlyPath 判断当前 token 是否实际不可写（fs.py:352 的 os.access(path, W_OK)
+// 语义）：目录回退只读属性位；文件用 CreateFile(GENERIC_WRITE) 实际探测，
+// 成功即关闭（不带 TRUNCATE，不改内容），ACCESS_DENIED 视为只读。
+func isReadOnlyPath(path string, info os.FileInfo) bool {
+	if info != nil && info.IsDir() {
+		return fileAttributesOf(path)&0x1 != 0 // FILE_ATTRIBUTE_READONLY
+	}
+	ptr, err := windows.UTF16PtrFromString(path)
+	if err != nil {
+		return fileAttributesOf(path)&0x1 != 0
+	}
+	handle, err := windows.CreateFile(
+		ptr,
+		windows.GENERIC_WRITE,
+		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE,
+		nil,
+		windows.OPEN_EXISTING,
+		windows.FILE_ATTRIBUTE_NORMAL,
+		0,
+	)
+	if err == nil {
+		_ = windows.CloseHandle(handle)
+		return false
+	}
+	if errors.Is(err, windows.ERROR_ACCESS_DENIED) {
+		return true
+	}
+	// 其他错误（共享冲突/竞态删除等）：回退只读属性位。
+	return fileAttributesOf(path)&0x1 != 0
+}
+
 func statFilePath(path string) (map[string]any, error) {
 	info, err := os.Stat(path)
 	if err != nil {
@@ -209,7 +240,7 @@ func statFilePath(path string) (map[string]any, error) {
 	if data, ok := info.Sys().(*syscall.Win32FileAttributeData); ok {
 		entry["created_ms"] = winFiletimeMS(data.CreationTime)
 	}
-	entry["readonly"] = attrs&0x1 != 0 // FILE_ATTRIBUTE_READONLY
+	entry["readonly"] = isReadOnlyPath(path, info)
 	return entry, nil
 }
 
@@ -231,6 +262,33 @@ func isLinkLike(path string) bool {
 	return err == nil && info.IsDir() && isReparsePoint(path)
 }
 
+// removeTreeNoFollow 递归删除目录树，但不跟随符号链接/junction/reparse point：
+// 链接子项只删除链接本身，绝不进入目标（防子目录 junction 删穿外部目录）。
+func removeTreeNoFollow(path string) error {
+	info, err := os.Lstat(path)
+	if err != nil {
+		return err
+	}
+	if info.Mode()&os.ModeSymlink != 0 || isReparsePoint(path) {
+		return os.Remove(path)
+	}
+	if info.IsDir() {
+		entries, err := os.ReadDir(path)
+		if err != nil {
+			return err
+		}
+		for _, entry := range entries {
+			if err := removeTreeNoFollow(filepath.Join(path, entry.Name())); err != nil {
+				if os.IsNotExist(err) {
+					continue
+				}
+				return err
+			}
+		}
+	}
+	return os.Remove(path)
+}
+
 func deletePath(path string, recursive bool) (map[string]any, error) {
 	if _, err := os.Lstat(path); err != nil {
 		return nil, fmt.Errorf("找不到文件或路径（2）：%s", path)
@@ -244,7 +302,9 @@ func deletePath(path string, recursive bool) (map[string]any, error) {
 		// 符号链接/junction 只删链接本身，绝不递归进目标（fs.py:368-388）。
 		err = os.Remove(path)
 	case isDir && recursive:
-		err = os.RemoveAll(path)
+		// 自实现递归删除：子目录里的 junction/reparse point 只删链接本身，
+		// 不能直接用 os.RemoveAll 以防删穿外部目标。
+		err = removeTreeNoFollow(path)
 	default:
 		err = os.Remove(path)
 	}
@@ -342,10 +402,15 @@ func copyPath(path, target string) (map[string]any, error) {
 	if info.IsDir() && !isLinkLike(path) {
 		err = copyTree(path, destination)
 	} else {
-		if mkErr := os.MkdirAll(filepath.Dir(destination), 0o755); mkErr != nil {
+		actual := destination
+		// 对齐 shutil.copy2：目标是已存在目录时复制到 目录/源文件名。
+		if dstInfo, statErr := os.Stat(destination); statErr == nil && dstInfo.IsDir() {
+			actual = filepath.Join(destination, filepath.Base(path))
+		}
+		if mkErr := os.MkdirAll(filepath.Dir(actual), 0o755); mkErr != nil {
 			err = mkErr
 		} else {
-			err = copyFileContents(path, destination)
+			err = copyFileContents(path, actual)
 		}
 	}
 	if err != nil {
@@ -359,10 +424,19 @@ func movePath(path, target string) (map[string]any, error) {
 	if err != nil {
 		return nil, err
 	}
-	if mkErr := os.MkdirAll(filepath.Dir(destination), 0o755); mkErr != nil {
+	realDst := destination
+	// 对齐 shutil.move：目标是已存在目录时移入 目录/源文件名；realDst 已存在
+	// 时明确报错，绝不静默覆盖。
+	if dstInfo, statErr := os.Stat(destination); statErr == nil && dstInfo.IsDir() {
+		realDst = filepath.Join(destination, filepath.Base(path))
+		if _, existsErr := os.Lstat(realDst); existsErr == nil {
+			return nil, &fileOpError{fmt.Sprintf("目标已存在：%s", realDst)}
+		}
+	}
+	if mkErr := os.MkdirAll(filepath.Dir(realDst), 0o755); mkErr != nil {
 		return nil, errors.New(describeFileError(mkErr))
 	}
-	if err := os.Rename(path, destination); err != nil {
+	if err := os.Rename(path, realDst); err != nil {
 		var errno syscall.Errno
 		if !(errors.As(err, &errno) && int(errno) == 17) { // ERROR_NOT_SAME_DEVICE
 			return nil, errors.New(describeFileError(err))
@@ -372,16 +446,22 @@ func movePath(path, target string) (map[string]any, error) {
 			return nil, errors.New(describeFileError(statErr))
 		}
 		if info.IsDir() && !isLinkLike(path) {
-			if err := copyTree(path, destination); err != nil {
+			if err := copyTree(path, realDst); err != nil {
 				return nil, errors.New(describeFileError(err))
 			}
-		} else if err := copyFileContents(path, destination); err != nil {
+		} else if err := copyFileContents(path, realDst); err != nil {
 			return nil, errors.New(describeFileError(err))
 		}
-		if err := os.RemoveAll(path); err != nil {
+		// 复制全部成功后才删除源（shutil.move 语义）；递归删除不跟随 junction。
+		if info.IsDir() && !isLinkLike(path) {
+			if err := removeTreeNoFollow(path); err != nil {
+				return nil, errors.New(describeFileError(err))
+			}
+		} else if err := os.Remove(path); err != nil {
 			return nil, errors.New(describeFileError(err))
 		}
 	}
+	// Python fs.py move 返回解析后的 destination（而非 realDst）。
 	return map[string]any{"path": path, "target": destination}, nil
 }
 
@@ -394,7 +474,7 @@ func searchFiles(base, pattern string, recursive bool) (map[string]any, error) {
 	if needle == "" {
 		needle = "*"
 	}
-	glob := "*" + needle + "*"
+	glob := strings.ReplaceAll("*"+needle+"*", "[!", "[^") // fnmatch 取反字符类 → path.Match
 	results := make([]map[string]any, 0)
 	truncated := false
 
@@ -477,7 +557,24 @@ func readChunk(path string, offset, length int64) (map[string]any, error) {
 	}, nil
 }
 
-var fileWriteMu sync.Mutex
+// fileWriteLocks 按规范化路径（小写 Clean）分锁：并发写同一文件串行，
+// 不同文件互不阻塞（Python fs.py _WRITE_LOCKS 同语义）。
+var (
+	fileWriteLocksMu sync.Mutex
+	fileWriteLocks   = map[string]*sync.Mutex{}
+)
+
+func fileWriteLockFor(path string) *sync.Mutex {
+	key := strings.ToLower(filepath.Clean(path))
+	fileWriteLocksMu.Lock()
+	defer fileWriteLocksMu.Unlock()
+	lock := fileWriteLocks[key]
+	if lock == nil {
+		lock = &sync.Mutex{}
+		fileWriteLocks[key] = lock
+	}
+	return lock
+}
 
 func writeChunk(path string, offset int64, data []byte, truncate, allowWrite bool) (map[string]any, error) {
 	if !allowWrite {
@@ -497,8 +594,9 @@ func writeChunk(path string, offset int64, data []byte, truncate, allowWrite boo
 			offset, MaxWriteSpanBytes/(1024*1024),
 		)}
 	}
-	fileWriteMu.Lock()
-	defer fileWriteMu.Unlock()
+	lock := fileWriteLockFor(path)
+	lock.Lock()
+	defer lock.Unlock()
 	var currentSize int64
 	if info, err := os.Stat(path); err == nil {
 		currentSize = info.Size()

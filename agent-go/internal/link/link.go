@@ -231,7 +231,17 @@ func (l *Link) Wake() { l.signalWake() }
 
 // Send 把一条上行信封入 outbox 并唤醒载具（结果先落盘再发送）。
 func (l *Link) Send(kind string, body map[string]any) error {
-	env := envelope.NewEnvelope(kind, body, l.clock.DeviceNowMS(), "")
+	nowMS := time.Now().UnixMilli()
+	if l.clock != nil {
+		nowMS = l.clock.DeviceNowMS()
+	}
+	if body == nil {
+		body = map[string]any{}
+	}
+	if _, ok := body["device_time_ms"]; !ok {
+		body["device_time_ms"] = nowMS
+	}
+	env := envelope.NewEnvelope(kind, body, nowMS, "")
 	if err := l.store.EnqueueOutbox(env); err != nil {
 		return fmt.Errorf("上行入队失败: %w", err)
 	}
@@ -283,10 +293,14 @@ func (l *Link) SendControlFrame(session string, payload []byte, tsMS int64) bool
 	}
 	payloadCopy := append([]byte(nil), payload...)
 	l.ctrlMu.Lock()
-	if l.ctrlSlot != nil && l.ctrlSlot.session == session {
-		if merged, ok := controlframe.Merge(l.ctrlSlot.payload, payloadCopy); ok {
-			payloadCopy = merged
+	if l.ctrlSlot != nil {
+		if l.ctrlSlot.session == session {
+			if merged, ok := controlframe.Merge(l.ctrlSlot.payload, payloadCopy); ok {
+				payloadCopy = merged
+			}
 		}
+		// 尚未写出的旧帧被覆盖/合并：计一次拥塞丢帧供 ABR 降画质。
+		l.ctrlDrops++
 	}
 	l.ctrlSlot = &controlFrame{session: session, tsMS: tsMS, payload: payloadCopy}
 	l.ctrlMu.Unlock()
@@ -358,13 +372,16 @@ func (l *Link) flushControlWS(ws *websocket.Conn) error {
 		log.Printf("控制帧编码失败: %v", err)
 		return nil
 	}
-	// 慢上行/死连接不能无限阻塞心跳与上行文本信封（0.3.28 同语义）。
-	_ = ws.SetWriteDeadline(time.Now().Add(5 * time.Second))
+	// 慢上行/死连接不能无限阻塞心跳与上行文本信封（0.3.28 同语义）；
+	// 写超时与文本帧一致（WSWriteTimeoutS），避免比文本帧更短先误杀。
+	_ = ws.SetWriteDeadline(time.Now().Add(WSWriteTimeoutS))
 	sendStarted := time.Now()
 	err = ws.WriteMessage(websocket.BinaryMessage, blob)
 	_ = ws.SetWriteDeadline(time.Time{})
 	if err != nil {
-		// 发送超时/失败计入丢帧（写阻塞超 5s 是强拥塞信号）。
+		// 发送超时/失败计入丢帧。gorilla/websocket 写超时后连接写状态不可安全复用
+		// （帧可能只写了一半），因此保留返回错误、由上层关连接重连的安全行为，
+		// 不能在坏连接上强行继续写。
 		l.ctrlMu.Lock()
 		l.ctrlDrops++
 		l.ctrlMu.Unlock()

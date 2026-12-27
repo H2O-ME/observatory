@@ -185,7 +185,12 @@ func runInstall(baseURLs []string, enrollCode, exePath string) int {
 		cfg.BaseUrls = baseURLs
 		changed = true
 	}
-	if code := trimSpace(enrollCode); code != "" {
+	code := trimSpace(enrollCode)
+	if code == "" {
+		// 安装脚本通过子进程环境变量传递准入密钥，避免明文出现在进程命令行/审计日志里。
+		code = trimSpace(os.Getenv("OBS_ENROLL_KEY"))
+	}
+	if code != "" {
 		cfg.EnrollKey = code
 		changed = true
 	}

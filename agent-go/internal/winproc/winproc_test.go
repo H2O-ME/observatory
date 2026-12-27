@@ -21,6 +21,17 @@ func TestRunEcho(t *testing.T) {
 	}
 }
 
+func TestRunNestedQuotes(t *testing.T) {
+	cmd := `"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -Command "Write-Output ok-quoted"`
+	out := Run(cmd, 15*time.Second)
+	if out.TimedOut || out.ExitCode == nil || *out.ExitCode != 0 {
+		t.Fatalf("带嵌套引号命令失败: %+v", out)
+	}
+	if !strings.Contains(out.Stdout, "ok-quoted") {
+		t.Fatalf("stdout 未包含预期输出: %q (stderr=%q)", out.Stdout, out.Stderr)
+	}
+}
+
 func TestRunExitCode(t *testing.T) {
 	out := Run("exit 7", 10*time.Second)
 	if out.ExitCode == nil || *out.ExitCode != 7 {

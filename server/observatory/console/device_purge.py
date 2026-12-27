@@ -140,6 +140,23 @@ async def purge_device_record(
             "media": media_result,
         },
     )
+    # 删除 Python 主机行之前，把它的设备级安全开关与采集参数复制到同机存活
+    # Go 行：主机行删除后 Go-only 不再能继承主机 settings，不迁会静默恢复默认值。
+    if device.agent_impl != "go":
+        from ..core.settings_spec import PER_DEVICE_KEYS
+        from .companions import companions_of
+
+        inherited = {
+            key: (device.settings or {})[key]
+            for key in sorted(PER_DEVICE_KEYS)
+            if key in (device.settings or {})
+        }
+        if inherited:
+            for comp in await companions_of(session, device):
+                if comp.uninstalled_at_ms or comp.agent_impl != "go":
+                    continue
+                comp.settings = {**inherited, **(comp.settings or {})}
+
     # Compare-and-set delete: a rotation that landed while the media step was
     # running (and therefore a *new* install in this row) must keep its record.
     conditions = [Device.id == device_id, Device.token_hash == seen_token]

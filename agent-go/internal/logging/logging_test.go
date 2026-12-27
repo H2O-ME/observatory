@@ -1,12 +1,35 @@
 package logging
 
 import (
+	"errors"
 	stdlog "log"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 )
+
+func captureStderr(t *testing.T) func() string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "stderr.log")
+	f, err := os.Create(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	old := os.Stderr
+	os.Stderr = f
+	t.Cleanup(func() {
+		os.Stderr = old
+		_ = f.Close()
+	})
+	return func() string {
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(raw)
+	}
+}
 
 func TestFileAndConsoleOutput(t *testing.T) {
 	dir := t.TempDir()
@@ -105,5 +128,64 @@ func TestRotationConfig(t *testing.T) {
 	raw, _ := os.ReadFile(filepath.Join(dir, "agent.log"))
 	if !strings.Contains(string(raw), "[WARN] warn line") {
 		t.Fatalf("WARN 未落盘")
+	}
+}
+
+func TestNewFallsBackToStderrWhenLogsDirUnusable(t *testing.T) {
+	dir := t.TempDir()
+	blocker := filepath.Join(dir, "not-a-dir")
+	if err := os.WriteFile(blocker, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	readStderr := captureStderr(t)
+	l, err := New(blocker, false)
+	if err != nil {
+		t.Fatalf("日志目录不可用不应让 New 返回错误: %v", err)
+	}
+	l.Infof("fallback-line %d", 7)
+	l.Close()
+	out := readStderr()
+	if !strings.Contains(out, "警告") || !strings.Contains(out, "fallback-line 7") {
+		t.Fatalf("应告警并降级输出到 stderr: %q", out)
+	}
+}
+
+func TestNewFallsBackToStderrWhenLogFileUnopenable(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.Mkdir(filepath.Join(dir, "agent.log"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	readStderr := captureStderr(t)
+	l, err := New(dir, false)
+	if err != nil {
+		t.Fatalf("日志文件无法打开不应让 New 返回错误: %v", err)
+	}
+	l.Warnf("still works")
+	l.Close()
+	out := readStderr()
+	if !strings.Contains(out, "警告") || !strings.Contains(out, "still works") {
+		t.Fatalf("应告警并降级输出到 stderr: %q", out)
+	}
+}
+
+type failingWriter struct{ err error }
+
+func (w failingWriter) Write([]byte) (int, error) { return 0, w.err }
+
+func TestFallbackWriterDegradesOnWriteError(t *testing.T) {
+	readStderr := captureStderr(t)
+	w := &fallbackWriter{inner: failingWriter{err: errors.New("disk full")}}
+	if n, err := w.Write([]byte("hello")); err != nil || n != 5 {
+		t.Fatalf("降级写入应返回成功: n=%d err=%v", n, err)
+	}
+	if n, err := w.Write([]byte("again")); err != nil || n != 5 {
+		t.Fatalf("二次写入应继续降级: n=%d err=%v", n, err)
+	}
+	out := readStderr()
+	if strings.Count(out, "警告") != 1 {
+		t.Fatalf("写入失败只应告警一次: %q", out)
+	}
+	if !strings.Contains(out, "hello") || !strings.Contains(out, "again") {
+		t.Fatalf("降级后内容应输出到 stderr: %q", out)
 	}
 }

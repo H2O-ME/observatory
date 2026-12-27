@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 	"unsafe"
@@ -56,7 +57,12 @@ type ProcessGrabber struct {
 	// ScopeFn 返回 capture_scope（"session" 或 "console"），nil 默认 session。
 	ScopeFn func() string
 	Timeout time.Duration
+	// lastSession 最近一次跨会话采屏选中的 WTS 会话 id（随帧上传 session_id）。
+	lastSession atomic.Int64
 }
+
+// SessionID 返回最近一次抓屏选中的 WTS 会话 id（0 表示未知/本地模式）。
+func (g *ProcessGrabber) SessionID() int { return int(g.lastSession.Load()) }
 
 // Grab 抓一帧 JPEG；无交互式会话时返回包装了 ErrNoSession 的错误。
 func (g *ProcessGrabber) Grab(quality, maxWidth int) ([]byte, int, int, error) {
@@ -84,7 +90,7 @@ func (g *ProcessGrabber) Grab(quality, maxWidth int) ([]byte, int, int, error) {
 		if g.ScopeFn != nil {
 			scope = strings.TrimSpace(strings.ToLower(g.ScopeFn()))
 		}
-		data, stderr, err = runSessionHelperScope(g.ExePath, args, timeout, scope)
+		data, stderr, err = runSessionHelperScopeID(g.ExePath, args, timeout, scope, &g.lastSession)
 	}
 	if err != nil {
 		if strings.TrimSpace(stderr) != "" {
@@ -369,9 +375,16 @@ func runSessionHelper(exePath string, args []string, timeout time.Duration) ([]b
 }
 
 func runSessionHelperScope(exePath string, args []string, timeout time.Duration, scope string) ([]byte, string, error) {
+	return runSessionHelperScopeID(exePath, args, timeout, scope, nil)
+}
+
+func runSessionHelperScopeID(exePath string, args []string, timeout time.Duration, scope string, sessionOut *atomic.Int64) ([]byte, string, error) {
 	sessionID, err := pickCapturableSessionScope(scope)
 	if err != nil {
 		return nil, "", err
+	}
+	if sessionOut != nil {
+		sessionOut.Store(int64(sessionID))
 	}
 	userToken, err := queryUserToken(sessionID)
 	if err != nil {

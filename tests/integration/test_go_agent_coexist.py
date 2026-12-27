@@ -339,8 +339,11 @@ def test_go_package_kind_is_manual_only(client) -> None:
     assert "[string]$EnrollCode" in script.text
     assert "OBS_ENROLL_KEY" in script.text
     assert "-EnrollCode" in script.text
-    # stage1 用 Base64 把密钥传给 WMI 拉起的 stage2，避免特殊字符破坏命令行引号。
-    assert "EnrollCodeB64" in script.text
+    # 准入密钥经 ACL 保护临时文件传给 WMI stage2，且安装子进程走环境变量，
+    # 不再把密钥放进任何进程命令行。
+    assert "EnrollKeyFile" in script.text
+    assert "EnrollCodeB64" not in script.text
+    assert "--enroll-code" not in script.text
     # 部署命令走 irm|iex，响应不能带 BOM（否则 PowerShell 首行报 `?#` 命令不存在）；
     # ?download=1 保存为 .ps1 文件时才需要 BOM 让 5.1 按 UTF-8 解码。
     assert not script.text.startswith("\ufeff")
@@ -439,3 +442,87 @@ def test_go_update_offer_gated_by_ownership_and_version_floor(client) -> None:
             headers=_admin(client),
         )
         assert cleared.status_code == 200, cleared.text
+
+
+def test_go_update_failover_and_soft_uninstalled_host_offer(client) -> None:
+    """纯 Go 接管：update 进入自动故障接管；Python 软卸载后 Go 无需 go_features=update 也能拿 offer。"""
+
+    from observatory.console.devices import feature_can_failover  # noqa: PLC0415
+
+    assert feature_can_failover("update") is True
+
+    # 上传 Go 包 9.9.50（本轮最新 Go 版本线）。
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w") as archive:
+        archive.writestr("observatory-agent.exe", b"fake-go-agent-50")
+        archive.writestr("VERSION", "9.9.50")
+        archive.writestr("GOAGENT", "observatory-goagent\n")
+    uploaded = client.post(
+        "/api/v1/updates/agent",
+        files={"file": ("observatory-goagent-9.9.50.zip", buffer.getvalue(), "application/zip")},
+        headers=_admin(client),
+    )
+    assert uploaded.status_code == 200, uploaded.text
+
+    host_uid = "OBS-FAILOVER-GO-HOST"
+    go_uid = host_uid + "-G"
+    assert _enroll(client, host_uid, version="0.3.54").status_code == 200
+    assert (
+        _enroll(
+            client, go_uid, version="0.3.54", extra={"agent_impl": "go", "host_uid": host_uid}
+        ).status_code
+        == 200
+    )
+    # 主机行仍在线/未卸载且 go_features 为空：Go 不抢自动更新（并存默认归属 Python）。
+    assert _offer_for(client, go_uid) is None
+
+    # Python 软卸载后（主机行保留但 uninstalled_at_ms 置位），Go 成为唯一活跃执行者：
+    # 无需人工写 go_features=update，也能收到 Go 包自动更新 offer。
+    _sql(
+        client,
+        "UPDATE devices SET uninstalled_at_ms = ? WHERE uid = ?",
+        (int(time.time() * 1000), host_uid),
+    )
+    offer = _offer_for(client, go_uid)
+    assert offer is not None and offer["version"] == "9.9.50"
+    assert offer["url"] == "/api/v1/public/go-agent/9.9.50/package"
+
+
+def test_device_purge_inherits_host_settings_to_go_row(client) -> None:
+    """删除 Python 主机行前，把设备级安全开关/采集参数继承给同机存活 Go 行。"""
+
+    host_uid = "OBS-INHERIT-HOST"
+    go_uid = host_uid + "-G"
+    assert _enroll(client, host_uid, version="0.3.54").status_code == 200
+    go = _enroll(client, go_uid, version="0.3.54", extra={"agent_impl": "go", "host_uid": host_uid})
+    assert go.status_code == 200
+    go_token = go.json()["token"]
+    patched = client.patch(
+        f"/api/v1/devices/{host_uid}",
+        json={
+            "settings": {
+                "exec_enabled": False,
+                "control_enabled": False,
+                "capture_interval_s": 45,
+                "go_features": "exec,files",
+            }
+        },
+        headers=_admin(client),
+    )
+    assert patched.status_code == 200, patched.text
+    # 让 Go 行有活跃会话（避免被当作离线 sibling 一并清理）；把主机行
+    # last_seen 置旧使其显示离线（degraded 不允许删除，需真正离线）。
+    assert _link_probe(client, go_token).status_code == 200
+    _sql(client, "UPDATE devices SET last_seen_ms = 0 WHERE uid = ?", (host_uid,))
+    deleted = client.delete(f"/api/v1/devices/{host_uid}?purge_remote=false", headers=_admin(client))
+    assert deleted.status_code == 200, deleted.text
+
+    rows = _sql(client, "SELECT settings FROM devices WHERE uid = ?", (go_uid,))
+    assert rows, "Go 行应保留"
+    import json  # noqa: PLC0415
+
+    settings = json.loads(rows[0][0] or "{}")
+    assert settings.get("exec_enabled") is False
+    assert settings.get("control_enabled") is False
+    assert settings.get("capture_interval_s") == 45
+    assert "exec" in settings.get("go_features", "")

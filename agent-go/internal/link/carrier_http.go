@@ -236,7 +236,11 @@ func (l *Link) httpRound(ctx context.Context) error {
 func (l *Link) probeWSOnce(ctx context.Context) bool {
 	ws, err := l.openWS(ctx)
 	if err != nil {
-		if KindOf(err) == KindGone {
+		switch KindOf(err) {
+		case KindAuth:
+			log.Printf("WS 探测鉴权失败：%v", err)
+			l.reauthOrWait(ctx)
+		case KindGone:
 			log.Printf("探测发现终态：%v", err)
 			l.terminate(goneReason(err))
 		}

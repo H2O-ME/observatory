@@ -1,6 +1,8 @@
 package uninstall
 
 import (
+	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -130,6 +132,7 @@ func TestPurgeHelperWritesStatusAndCleans(t *testing.T) {
 		DataDir:     data,
 		ConfirmFile: confirm,
 		Service:     fakeService{},
+		RunCommand:  func(context.Context, string, ...string) (string, error) { return "", nil },
 		Now:         time.Now,
 		Sleep:       func(time.Duration) {},
 	})
@@ -148,3 +151,131 @@ type fakeService struct{}
 func (fakeService) Stop() (bool, error)   { return true, nil }
 func (fakeService) Remove() (bool, error) { return true, nil }
 func (fakeService) Exists() (bool, error) { return false, nil }
+
+func TestAcknowledgeUninstallSemantics(t *testing.T) {
+	sleep := func(time.Duration) {}
+	t.Run("both fail returns error", func(t *testing.T) {
+		httpCalls, upCalls := 0, 0
+		err := acknowledgeUninstall(
+			func(context.Context, string, int) error { httpCalls++; return errors.New("http 401") },
+			func(context.Context, string) error { upCalls++; return errors.New("uplink down") },
+			"cmd-1", 123, sleep,
+		)
+		if err == nil || !strings.Contains(err.Error(), "已中止停服") {
+			t.Fatalf("全部 ack 失败必须返回明确中止错误: %v", err)
+		}
+		if httpCalls != 3 || upCalls != 1 {
+			t.Fatalf("调用次数不符: http=%d uplink=%d", httpCalls, upCalls)
+		}
+	})
+	t.Run("uplink fallback succeeds", func(t *testing.T) {
+		err := acknowledgeUninstall(
+			func(context.Context, string, int) error { return errors.New("http down") },
+			func(context.Context, string) error { return nil },
+			"cmd-1", 123, sleep,
+		)
+		if err != nil {
+			t.Fatalf("UplinkAck 成功应放行: %v", err)
+		}
+	})
+	t.Run("no uplink and http fails returns error", func(t *testing.T) {
+		if err := acknowledgeUninstall(func(context.Context, string, int) error { return errors.New("x") }, nil, "c", 1, sleep); err == nil {
+			t.Fatal("无兜底且 HTTP 失败必须返回 error")
+		}
+		if err := acknowledgeUninstall(nil, nil, "c", 1, sleep); err == nil {
+			t.Fatal("Ack 为 nil 且无兜底必须返回 error")
+		}
+	})
+}
+
+func TestPerformRemoteAckFailureTerminatesHelperAndAborts(t *testing.T) {
+	origSpawn, origConfirm, origTerm := spawnUninstallHelper, confirmUninstallHelper, terminateHelperProcess
+	t.Cleanup(func() {
+		spawnUninstallHelper, confirmUninstallHelper, terminateHelperProcess = origSpawn, origConfirm, origTerm
+	})
+	t.Setenv("OBS_SKIP_ACL_HARDEN", "1")
+	install := t.TempDir()
+	data := t.TempDir()
+	if err := os.WriteFile(filepath.Join(install, ExeName), []byte("fake-exe"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	const fakePID = 424242
+	spawnUninstallHelper = func(string, []string, string, string) (int, error) { return fakePID, nil }
+	confirmUninstallHelper = func(context.Context, string, int, string, time.Duration) error { return nil }
+	terminated := 0
+	terminateHelperProcess = func(pid int) error {
+		if pid != fakePID {
+			t.Fatalf("终止 pid 不符: %d", pid)
+		}
+		terminated++
+		return nil
+	}
+	_, err := PerformRemote(context.Background(), PerformOptions{
+		InstallDir: install,
+		DataDir:    data,
+		CurrentPID: os.Getpid(),
+		Ack:        func(context.Context, string, int) error { return errors.New("401 unauthorized") },
+		UplinkAck:  func(context.Context, string) error { return errors.New("ws closed") },
+	}, "cmd-ack-fail")
+	if err == nil {
+		t.Fatal("ack 全失败时 PerformRemote 必须返回 error")
+	}
+	if terminated != 1 {
+		t.Fatalf("ack 全失败时必须终止已启动的 purge helper（终止次数=%d）", terminated)
+	}
+}
+
+func TestManagerRunAbortsAndEmitsFailureWhenPerformFails(t *testing.T) {
+	emitted := []string{}
+	shutdownCalls := 0
+	manager := NewManager(Options{
+		Emit:     func(event string, _ map[string]any) { emitted = append(emitted, event) },
+		Shutdown: func(string) { shutdownCalls++ },
+	})
+	manager.perform = func(context.Context, PerformOptions, string) (int, error) {
+		return 0, errors.New("卸载服务端确认失败")
+	}
+	manager.run("cmd-fail")
+	if shutdownCalls != 0 {
+		t.Fatalf("perform 失败绝不允许 Shutdown（调用 %d 次）", shutdownCalls)
+	}
+	if len(emitted) != 1 || emitted[0] != "uninstall_failed" {
+		t.Fatalf("perform 失败必须 emit uninstall_failed: %v", emitted)
+	}
+}
+
+func TestRemoveFootprintTargetsOnlyGoFootprintBestEffort(t *testing.T) {
+	installDir := `C:\Program Files\ObservatoryGo`
+	dataDir := `C:\ProgramData\ObservatoryGo`
+	type call struct {
+		exe  string
+		args []string
+	}
+	var calls []call
+	run := func(_ context.Context, exe string, args ...string) (string, error) {
+		calls = append(calls, call{exe: exe, args: args})
+		return "", errors.New("simulated failure") // 全部失败也不影响返回
+	}
+	removeFootprint(installDir, dataDir, run)
+	if len(calls) != 3 {
+		t.Fatalf("应依次尝试防火墙/Defender/注册表 3 步清理，实际 %d 次", len(calls))
+	}
+	for i, c := range calls {
+		joined := strings.Join(c.args, " ")
+		if !strings.HasSuffix(strings.ToLower(c.exe), "powershell.exe") || !strings.Contains(joined, "-NonInteractive") {
+			t.Fatalf("第 %d 步应调用非交互 PowerShell: exe=%s args=%v", i, c.exe, c.args)
+		}
+	}
+	fwScript := strings.Join(calls[0].args, " ")
+	if !strings.Contains(fwScript, "*Observatory*") || !strings.Contains(fwScript, "Remove-NetFirewallRule") {
+		t.Fatalf("防火墙清理必须限定 Observatory 规则: %s", fwScript)
+	}
+	defScript := strings.Join(calls[1].args, " ")
+	if !strings.Contains(defScript, "Remove-MpPreference") || !strings.Contains(defScript, installDir) || !strings.Contains(defScript, dataDir) {
+		t.Fatalf("Defender 清理必须针对 Go InstallDir/DataDir: %s", defScript)
+	}
+	regScript := strings.Join(calls[2].args, " ")
+	if !strings.Contains(regScript, `HKLM:\SOFTWARE\ObservatoryGo`) || strings.Contains(regScript, `HKLM:\SOFTWARE\Observatory'`) {
+		t.Fatalf("注册表清理只能删 ObservatoryGo 键，绝不能删 Python 的 Observatory 键: %s", regScript)
+	}
+}

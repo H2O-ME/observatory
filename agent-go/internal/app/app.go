@@ -34,7 +34,7 @@ import (
 )
 
 // FALLBACK_VERSION 与 Python version.py 保持一致；正常取 exe 旁的 VERSION 文件。
-const FALLBACK_VERSION = "0.3.54"
+const FALLBACK_VERSION = "0.3.55"
 
 var versionRE = regexp.MustCompile(`^\d+\.\d+\.\d+$`)
 
@@ -99,6 +99,10 @@ type App struct {
 	fileWriteEnabled atomic.Bool
 	// captureScope atomic.Value(string)：采屏会话选择范围，避免 Grab 与配置推送互锁。
 	captureScope atomic.Value
+	// controlActive 视频控制会话进行中（心跳 state.control_active 上报）。
+	controlActive atomic.Bool
+	// configDirty 配置落盘失败标记：后台定时重试 Save，不重复触发 enroll。
+	configDirty atomic.Bool
 	// updating 更新流程进行中（心跳 state.updating）。
 	updating atomic.Bool
 	// shutdownCh 进程内主动停服信号（update ready / uninstall 确认后）。
@@ -172,6 +176,7 @@ func Build(console bool) (*App, error) {
 	} else {
 		a.frames = frames
 		a.captureEngine.SetOnFrame(func(frame capture.Frame) {
+			frame.SessionID = grabber.SessionID()
 			if err := frames.Enqueue(frame); err != nil {
 				log.Printf("帧入队失败: %v", err)
 				return
@@ -186,6 +191,10 @@ func Build(console bool) (*App, error) {
 		Sender:   a,
 		MaxWidth: a.controlMaxWidth,
 		Enabled:  a.controlEnabled,
+		Scope: func() string {
+			v, _ := a.captureScope.Load().(string)
+			return v
+		},
 		Carrier: func() string {
 			if a.Link == nil {
 				return ""
@@ -195,6 +204,7 @@ func Build(console bool) (*App, error) {
 		OnSessionChange: func(active, video bool) {
 			// 视频控制流期间暂停周期采集：两次抓屏互相抢 CPU/带宽（与 Python
 			// set_control_active 同语义）。会话结束立即唤醒采集循环重新评估。
+			a.controlActive.Store(active && video)
 			if a.captureEngine == nil {
 				return
 			}
@@ -488,14 +498,31 @@ func (a *App) uninstallAck(ctx context.Context, commandID string, helperPID int)
 	if err != nil {
 		return err
 	}
-	if err := link.RaiseForStatus(resp, nil, "uninstall/ack"); err != nil {
-		return err
+	if statusErr := link.RaiseForStatus(resp, nil, "uninstall/ack"); statusErr != nil {
+		if link.KindOf(statusErr) != link.KindAuth {
+			return statusErr
+		}
+		// 令牌已轮换/过期（401）：先重新注册拿新令牌，再用新令牌重试确认。
+		log.Printf("uninstall ack 鉴权失败，重新注册后重试: %v", statusErr)
+		if rerr := a.reEnroll(ctx); rerr != nil {
+			return fmt.Errorf("卸载回执重认证失败: %w", rerr)
+		}
+		resp, err = post()
+		if err != nil {
+			return err
+		}
+		if rerr := link.RaiseForStatus(resp, nil, "uninstall/ack"); rerr != nil {
+			return rerr
+		}
 	}
 	var parsed struct {
 		Settled     bool `json:"settled"`
 		Uninstalled bool `json:"uninstalled"`
 	}
-	if len(resp.Body) > 0 && json.Unmarshal(resp.Body, &parsed) == nil && !parsed.Settled && !parsed.Uninstalled {
+	unsettled := func() bool {
+		return len(resp.Body) > 0 && json.Unmarshal(resp.Body, &parsed) == nil && !parsed.Settled && !parsed.Uninstalled
+	}
+	if unsettled() {
 		// 服务端判定本次认证是旧令牌（轮转宽限期）：未结算也未标卸载。
 		// 重新注册取得当前令牌后再确认一次，避免本地删了数据服务端却仍挂
 		// running/unconfirmed 幽灵记录。
@@ -507,7 +534,16 @@ func (a *App) uninstallAck(ctx context.Context, commandID string, helperPID int)
 		if err != nil {
 			return err
 		}
-		return link.RaiseForStatus(resp, nil, "uninstall/ack")
+		if rerr := link.RaiseForStatus(resp, nil, "uninstall/ack"); rerr != nil {
+			return rerr
+		}
+		parsed = struct {
+			Settled     bool `json:"settled"`
+			Uninstalled bool `json:"uninstalled"`
+		}{}
+		if unsettled() {
+			return fmt.Errorf("卸载回执未被服务端结算（设备未标记卸载）")
+		}
 	}
 	return nil
 }
@@ -525,6 +561,7 @@ func (a *App) reEnroll(ctx context.Context) error {
 		Arch:         si.Arch,
 		AgentVersion: a.Version,
 		Sysinfo:      si.ToMap(),
+		Sessions:     sessionsFromSysinfo(si.Sessions),
 		Code:         a.Config.EnrollKey,
 		BootID:       a.BootID,
 	})
@@ -545,16 +582,59 @@ func (a *App) reEnroll(ctx context.Context) error {
 		a.applyServerConfigLocked(rawCfg)
 	}
 	if err := a.Config.Save(a.Paths); err != nil {
+		// 令牌已在内存/client 生效；写盘失败置 dirty 由后台重试，不返回错误
+		// 触发反复 re-enroll（Python _save_dirty 同语义）。
+		a.configDirty.Store(true)
 		a.mu.Unlock()
-		// 令牌写盘失败不能把 client 的新令牌清空：服务端已经轮换，旧令牌即将
-		// 过期；清空会让设备既无当前令牌又无 proof 而永久失联。保留内存态
-		// 新令牌继续工作，返回错误让上层重试落盘/重注册。
-		log.Printf("新令牌写盘失败（保留内存令牌继续工作）: %v", err)
-		return fmt.Errorf("新令牌写盘失败: %w", err)
+		log.Printf("新令牌写盘失败（保留内存令牌，后台重试落盘）: %v", err)
+		return nil
 	}
+	a.configDirty.Store(false)
 	a.mu.Unlock()
 	log.Printf("重新注册成功，新令牌已写盘")
 	return nil
+}
+
+// sessionsFromSysinfo 把 sysinfo.sessions 规范为 enroll 请求的 []map[string]any。
+func sessionsFromSysinfo(raw any) []map[string]any {
+	switch v := raw.(type) {
+	case []map[string]any:
+		return v
+	case []any:
+		out := make([]map[string]any, 0, len(v))
+		for _, item := range v {
+			if m, ok := item.(map[string]any); ok {
+				out = append(out, m)
+			}
+		}
+		return out
+	}
+	return nil
+}
+
+// configFlushLoop 后台重试落盘失败的新令牌/服务端配置（15s 间隔）。
+func (a *App) configFlushLoop(ctx context.Context) {
+	ticker := time.NewTicker(15 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			if !a.configDirty.Load() {
+				continue
+			}
+			a.mu.Lock()
+			err := a.Config.Save(a.Paths)
+			if err == nil {
+				a.configDirty.Store(false)
+			}
+			a.mu.Unlock()
+			if err != nil {
+				log.Printf("配置后台重试落盘失败: %v", err)
+			}
+		}
+	}
 }
 
 // applyServerConfig 服务端 welcome/config 推送的生效设置：只接受已知设置键，
@@ -566,7 +646,10 @@ func (a *App) applyServerConfig(raw map[string]any) {
 		return
 	}
 	if err := a.Config.Save(a.Paths); err != nil {
-		log.Printf("服务端配置写盘失败（内存已生效）: %v", err)
+		a.configDirty.Store(true)
+		log.Printf("服务端配置写盘失败（内存已生效，后台重试）: %v", err)
+	} else {
+		a.configDirty.Store(false)
 	}
 }
 
@@ -617,6 +700,7 @@ func (a *App) Run(ctx context.Context) error {
 		a.worker.Run(runCtx)
 	}()
 	go a.Link.HeartbeatLoop(runCtx)
+	go a.configFlushLoop(runCtx)
 	if a.captureEngine != nil {
 		go a.captureLoop(runCtx)
 	}

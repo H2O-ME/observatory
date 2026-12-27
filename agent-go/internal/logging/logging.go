@@ -43,7 +43,9 @@ type Logger struct {
 	min     atomic.Int32
 }
 
-// New 构建日志器：文件滚动 + 可选控制台；调用方负责 Close（仅控制台模式无需）。
+// New 构建日志器：文件滚动 + 可选控制台；日志目录/文件不可用时降级为
+// console/stderr 输出而不是终止进程（对齐 Python core/logging.py）。
+// 调用方负责 Close（仅控制台模式无需）。
 func New(logsDir string, console bool) (*Logger, error) {
 	l := &Logger{}
 	l.min.Store(int32(Info))
@@ -55,21 +57,66 @@ func New(logsDir string, console bool) (*Logger, error) {
 	case "error":
 		l.SetLevel(Error)
 	}
+	fileReady := false
 	if logsDir != "" {
 		if err := os.MkdirAll(logsDir, 0o700); err != nil {
-			return nil, fmt.Errorf("创建日志目录失败: %w", err)
+			fmt.Fprintf(os.Stderr, "警告：创建日志目录失败，降级为仅 stderr 输出：%v\n", err)
+		} else {
+			logPath := filepath.Join(logsDir, "agent.log")
+			// 预检打开（不截断）：失败时 New 不报错，降级为 console/stderr。
+			probe, err := os.OpenFile(logPath, os.O_WRONLY|os.O_CREATE|os.O_APPEND, 0o600)
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "警告：无法创建日志文件 %s，降级为仅 stderr 输出：%v\n", logPath, err)
+			} else {
+				_ = probe.Close()
+				l.writers = append(l.writers, &fallbackWriter{inner: &lumberjack.Logger{
+					Filename:   logPath,
+					MaxSize:    MaxSizeMB,
+					MaxBackups: MaxBackups,
+					Compress:   false,
+				}})
+				fileReady = true
+			}
 		}
-		l.writers = append(l.writers, &lumberjack.Logger{
-			Filename:   filepath.Join(logsDir, "agent.log"),
-			MaxSize:    MaxSizeMB,
-			MaxBackups: MaxBackups,
-			Compress:   false,
-		})
 	}
 	if console {
-		l.writers = append(l.writers, os.Stdout)
+		l.writers = append(l.writers, plainWriter{os.Stdout})
+	}
+	if !fileReady && !console {
+		// 文件日志不可用时至少输出到 stderr，保证现场可观测性。
+		l.writers = append(l.writers, plainWriter{os.Stderr})
 	}
 	return l, nil
+}
+
+// plainWriter 包装标准输出/错误，避免 Close 把进程级 stdout/stderr 关掉。
+type plainWriter struct{ w io.Writer }
+
+func (p plainWriter) Write(b []byte) (int, error) { return p.w.Write(b) }
+
+// fallbackWriter 写入滚动文件；首次写入失败后告警一次并永久降级到 stderr。
+type fallbackWriter struct {
+	inner  io.Writer
+	failed atomic.Bool
+}
+
+func (w *fallbackWriter) Write(p []byte) (int, error) {
+	if !w.failed.Load() {
+		if _, err := w.inner.Write(p); err == nil {
+			return len(p), nil
+		} else if w.failed.CompareAndSwap(false, true) {
+			fmt.Fprintf(os.Stderr, "警告：日志文件写入失败，降级为 stderr 输出：%v\n", err)
+		}
+	}
+	_, _ = os.Stderr.Write(p)
+	return len(p), nil
+}
+
+func (w *fallbackWriter) Close() error {
+	if closer, ok := w.inner.(io.Closer); ok {
+		return closer.Close()
+	}
+	return nil
 }
 
 // SetLevel 调整输出门槛（OBS_LOG_LEVEL 在 New 中解析；并发安全）。

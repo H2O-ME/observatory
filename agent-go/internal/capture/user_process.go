@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"strings"
 	"sync"
 	"syscall"
 	"unsafe"
@@ -67,12 +68,18 @@ func (p *UserProcess) Kill() {
 }
 
 // StartUserProcess 启动长驻子进程；local=true 时在当前会话直接启动（console
-// 调试/测试），否则提升到交互式桌面会话运行。
+// 调试/测试），否则提升到交互式桌面会话运行（默认 session 采屏范围）。
 func StartUserProcess(exePath string, args []string, local bool) (*UserProcess, error) {
+	return StartUserProcessScope(exePath, args, local, "")
+}
+
+// StartUserProcessScope 与 StartUserProcess 相同，但支持 capture_scope
+// （"session" 或 "console"；空值回落 "session"）。
+func StartUserProcessScope(exePath string, args []string, local bool, scope string) (*UserProcess, error) {
 	if local {
 		return startLocalUserProcess(exePath, args)
 	}
-	return startSessionUserProcess(exePath, args)
+	return startSessionUserProcessScope(exePath, args, scope)
 }
 
 func startLocalUserProcess(exePath string, args []string) (*UserProcess, error) {
@@ -137,7 +144,15 @@ func makeChildReadPipe() (parentWrite, childRead windows.Handle, err error) {
 }
 
 func startSessionUserProcess(exePath string, args []string) (*UserProcess, error) {
-	sessionID, err := pickCapturableSession()
+	return startSessionUserProcessScope(exePath, args, "session")
+}
+
+func startSessionUserProcessScope(exePath string, args []string, scope string) (*UserProcess, error) {
+	scope = strings.TrimSpace(strings.ToLower(scope))
+	if scope == "" {
+		scope = "session"
+	}
+	sessionID, err := pickCapturableSessionScope(scope)
 	if err != nil {
 		return nil, err
 	}

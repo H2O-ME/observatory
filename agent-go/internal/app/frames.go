@@ -44,7 +44,8 @@ func (a *App) heartbeatPayload() map[string]any {
 		"sysinfo": sys,
 	}
 	statePayload := map[string]any{
-		"updating": a.updating.Load(),
+		"updating":       a.updating.Load(),
+		"control_active": a.controlActive.Load(),
 	}
 	if a.captureEngine != nil {
 		statePayload["capture"] = a.captureEngine.Health().ToMap()
@@ -97,6 +98,8 @@ func (a *App) frameUploadLoop(ctx context.Context) {
 		2 * time.Second,
 		5 * time.Second,
 		10 * time.Second,
+		30 * time.Second,
+		60 * time.Second,
 	}
 	failure := 0
 	for {
@@ -113,7 +116,7 @@ func (a *App) frameUploadLoop(ctx context.Context) {
 			}
 			continue
 		}
-		err := a.client.UploadFrame(ctx, entry.Data, entry.DeviceTSMS, entry.Kind, entry.ID)
+		err := a.client.UploadFrame(ctx, entry.Data, entry.DeviceTSMS, entry.Kind, entry.ID, entry.SessionID)
 		if err == nil {
 			a.frames.Ack(entry)
 			failure = 0
@@ -133,8 +136,8 @@ func (a *App) frameUploadLoop(ctx context.Context) {
 					log.Printf("帧上传重认证失败: %v", rerr)
 				}
 			}
-			sleepCtx(ctx, delays[min(failure, len(delays)-1)])
-			failure++
+			// 对齐 Python：鉴权错误不推高退避计数，重认证后从最短延迟重试。
+			sleepCtx(ctx, delays[0])
 		case link.KindBadRequest:
 			log.Printf("帧 %s 被服务端拒绝，已丢弃: %v", entry.ID, err)
 			a.frames.Ack(entry)

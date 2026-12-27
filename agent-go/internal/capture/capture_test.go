@@ -219,12 +219,37 @@ func TestEngineControlActivePausesPeriodicCapture(t *testing.T) {
 	if frame, err := engine.CaptureNow(1000); err != nil || frame == nil {
 		t.Fatalf("命令截图不应受控制流影响: %v", err)
 	}
-	if health := engine.Health(); health.State != "ok" {
-		t.Fatalf("暂停不改变健康判定: %+v", health)
+	if health := engine.Health(); health.State != "paused" || health.Reason != "实时控制进行中，周期采集暂停" {
+		t.Fatalf("控制流期间健康应为 paused: %+v", health)
 	}
 	engine.SetControlActive(false)
+	if health := engine.Health(); health.State != "ok" {
+		t.Fatalf("控制结束后健康应恢复 ok: %+v", health)
+	}
 	if frame := engine.Poll(7000); frame == nil || grabs != 2 {
 		t.Fatalf("恢复后应立即抓屏 grabs=%d", grabs)
+	}
+}
+
+func TestEngineHealthControlActivePriority(t *testing.T) {
+	engine := NewEngine(func(quality, maxWidth int) ([]byte, int, int, error) {
+		return nil, 0, 0, errors.New("BitBlt 失败")
+	}, DefaultSettings(), nil)
+	// 失败与控制暂停同时存在时优先报 paused（对齐 Python health）。
+	engine.Poll(100)
+	engine.SetControlActive(true)
+	if h := engine.Health(); h.State != "paused" {
+		t.Fatalf("controlActive 应优先于 failures: %+v", h)
+	}
+	// disabled 优先于 paused。
+	s := DefaultSettings()
+	s.Enabled = false
+	engine.UpdateSettings(s)
+	if h := engine.Health(); h.State != "disabled" {
+		t.Fatalf("disabled 应优先于 paused: %+v", h)
+	}
+	if _, ok := map[string]bool{"blocked": true, "no_session": true}[engine.Health().State]; ok {
+		t.Fatal("paused/disabled 不得落入服务端阻断状态")
 	}
 }
 

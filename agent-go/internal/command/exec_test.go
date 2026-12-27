@@ -55,14 +55,14 @@ func TestExecEcho(t *testing.T) {
 	}
 }
 
-// 超时：deadline_ms 收紧预算（A6：收紧不放宽）→ 60s ping 只给 ~3s。
+// 超时：deadline_ms 收紧预算（A6：收紧不放宽，budget_s 下限 5s）。
 func TestExecDeadlineTightening(t *testing.T) {
 	d := NewDispatcher(4)
 	RegisterExec(d, func() bool { return true })
 	cmd := &Command{
 		ID:         "t1",
 		Type:       "exec",
-		DeadlineMS: 3000,
+		DeadlineMS: 5500,
 		ReceivedAt: time.Now().UnixMilli(),
 		Payload:    map[string]any{"command": "ping -n 60 127.0.0.1", "timeout_s": 600},
 	}
@@ -72,8 +72,8 @@ func TestExecDeadlineTightening(t *testing.T) {
 	if r.OK || r.ErrorCode != ERROR_TIMEOUT {
 		t.Fatalf("应 TIMEOUT: %+v", r)
 	}
-	if elapsed > 8*time.Second {
-		t.Fatalf("预算收紧未生效，跑了 %v", elapsed)
+	if elapsed < 3*time.Second || elapsed > 10*time.Second {
+		t.Fatalf("预算收紧时长不符（应约 5s），跑了 %v", elapsed)
 	}
 	if r.Result["timed_out"] != true {
 		t.Fatalf("timed_out 应为 true: %+v", r.Result)

@@ -210,7 +210,6 @@ func TestRollbackCursor(t *testing.T) {
 	}
 }
 
-
 func TestReceiveCommandDeduplicatesSameEnvelopeID(t *testing.T) {
 	s, path := openTemp(t)
 	pc := PendingCommand{EnvelopeID: "cmd-1", CommandID: "cmd-1", Type: "exec"}

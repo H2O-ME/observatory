@@ -25,9 +25,9 @@ param(
     # 部署准入密钥（可选）：服务端启用 OBS_ENROLL_KEY 时用于裸机/无 Python 安装；
     # 刻意不由服务端渲染进脚本（公开端点内嵌密钥等于公开密钥）。
     [string]$EnrollCode = '',
-    # 内部参数：stage1 用 Base64 传递准入密钥，避免特殊字符在命令行引号里被
-    # 截断/转义错（密钥只作为纯 [A-Za-z0-9+/=] 出现在命令行）。
-    [string]$EnrollCodeB64 = ''
+    # 内部参数：stage1 把准入密钥写入仅 SYSTEM/Administrators 可读的临时文件，
+    # 命令行只传文件路径（不把密钥暴露在进程命令行/Sysmon 审计里）；stage2 读完即删。
+    [string]$EnrollKeyFile = ''
 )
 
 $ErrorActionPreference = 'Stop'
@@ -96,8 +96,12 @@ if (-not $Stage2) {
     $effectiveEnroll = $EnrollCode
     if (-not $effectiveEnroll) { $effectiveEnroll = [string]$env:OBS_ENROLL_KEY }
     if ($effectiveEnroll) {
-        $encodedEnroll = [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes([string]$effectiveEnroll))
-        $stageCmd += " -EnrollCodeB64 {0}" -f $encodedEnroll
+        $enrollFile = Join-Path $env:TEMP ("observatory-go-enroll-" + [guid]::NewGuid().ToString('N').Substring(0, 8) + ".tmp")
+        [System.IO.File]::WriteAllText($enrollFile, [string]$effectiveEnroll, (New-Object System.Text.UTF8Encoding($false)))
+        try {
+            & icacls.exe $enrollFile /inheritance:r /grant:r "*S-1-5-18:(F)" "*S-1-5-32-544:(F)" | Out-Null
+        } catch { }
+        $stageCmd += ' -EnrollKeyFile "{0}"' -f $enrollFile
     }
     try {
         $created = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{ CommandLine = $stageCmd } -ErrorAction Stop
@@ -114,13 +118,24 @@ if (-not $Stage2) {
 
 # stage2：给执行者留出把本次命令回执落盘并发出的时间，再停服替换。
 Start-Sleep -Milliseconds 2000
-if (-not $EnrollCode -and $EnrollCodeB64) {
+if (-not $EnrollCode -and $EnrollKeyFile) {
     try {
-        $EnrollCode = [System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($EnrollCodeB64))
+        if (Test-Path -LiteralPath $EnrollKeyFile) {
+            $EnrollCode = (Get-Content -LiteralPath $EnrollKeyFile -Raw -Encoding UTF8).Trim()
+        }
     } catch {
-        Write-Step "解码 EnrollCodeB64 失败（继续）：$($_.Exception.Message)"
+        Write-Step "读取 EnrollKeyFile 失败（继续）：$($_.Exception.Message)"
+    } finally {
+        Remove-Item -LiteralPath $EnrollKeyFile -Force -ErrorAction SilentlyContinue
     }
 }
+# 本 stage2 脚本副本用后自删（由独立 cmd 延迟执行，避免占住当前脚本句柄）。
+try {
+    if ($PSCommandPath) {
+        $selfDel = '/c ping 127.0.0.1 -n 3 >nul & del /f /q "' + $PSCommandPath + '"'
+        Start-Process -FilePath "$env:SystemRoot\System32\cmd.exe" -ArgumentList $selfDel -WindowStyle Hidden -ErrorAction SilentlyContinue
+    }
+} catch { }
 Write-Step "后台安装开始（版本 $GoVersion）"
 
 # 1) 下载 Go 包并按嵌入的 sha256 校验（主备线路依次尝试）。
@@ -236,14 +251,21 @@ if (-not $enrollKey) {
 }
 
 # 5) 写配置 + 注册服务 + 启动（Go 受控端自带 --install）。
+#    准入密钥经子进程环境变量传入（Go --install 读取 OBS_ENROLL_KEY），不出现在命令行。
 $exe = Join-Path $InstallDir $ExeName
 $agentArgs = @('--install', '--exe', $exe)
 foreach ($base in $BaseUrls) { $agentArgs += @('--base-url', $base) }
-if ($enrollKey) { $agentArgs += @('--enroll-code', $enrollKey) }
+$hadEnrollEnv = $false
+if ($enrollKey) {
+    $env:OBS_ENROLL_KEY = [string]$enrollKey
+    $hadEnrollEnv = $true
+}
 Write-Step "注册服务 $ServiceName"
 & $exe @agentArgs
-if ($LASTEXITCODE -ne 0) {
-    $rc = $LASTEXITCODE
+$installRc = $LASTEXITCODE
+if ($hadEnrollEnv) { Remove-Item Env:OBS_ENROLL_KEY -ErrorAction SilentlyContinue }
+if ($installRc -ne 0) {
+    $rc = $installRc
     Write-Host "[go-agent] 安装失败（exit=$rc），尝试恢复旧版本"
     try {
         if (Test-Path $backupDir) {

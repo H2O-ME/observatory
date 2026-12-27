@@ -157,6 +157,7 @@ type Frame struct {
 	Score      int
 	Kind       string
 	Quality    int
+	SessionID  int
 }
 
 // Health 采集健康快照（heartbeat 的 state.capture 原样上报）。
@@ -404,6 +405,11 @@ func (e *Engine) Health() Health {
 	case !e.settings.Enabled:
 		health.State = "disabled"
 		health.Reason = "采集已关闭"
+	case e.controlActive:
+		// 与 Python tasks/capture.py health() 对齐；服务端能力位判定只把
+		// blocked/no_session 视为阻断（_CAPTURE_BLOCKING_STATES），paused 不受影响。
+		health.State = "paused"
+		health.Reason = "实时控制进行中，周期采集暂停"
 	case e.failures > 0:
 		if e.noSession {
 			health.State = "no_session"

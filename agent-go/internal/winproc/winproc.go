@@ -5,6 +5,8 @@ package winproc
 
 import (
 	"fmt"
+	"os"
+	"path/filepath"
 	"sync"
 	"time"
 	"unicode/utf8"
@@ -87,7 +89,27 @@ func Run(command string, timeout time.Duration) Outcome {
 		return failOutcome(started, fmt.Sprintf("创建 stderr 管道失败: %v", err))
 	}
 
-	exeLine, _ := windows.UTF16PtrFromString(`cmd.exe /c ` + command)
+	// 对齐 CPython subprocess shell=True：comspec + ` /c "` + command + `"`。
+	comspec := os.Getenv("ComSpec")
+	if comspec == "" {
+		systemRoot := os.Getenv("SystemRoot")
+		if systemRoot == "" {
+			systemRoot = `C:\Windows`
+		}
+		comspec = filepath.Join(systemRoot, "System32", "cmd.exe")
+	}
+	appName, err := windows.UTF16PtrFromString(comspec)
+	if err != nil {
+		stdoutP.close()
+		stderrP.close()
+		return failOutcome(started, fmt.Sprintf("ComSpec 路径非法: %v", err))
+	}
+	exeLine, err := windows.UTF16PtrFromString(comspec + " /c \"" + command + "\"")
+	if err != nil {
+		stdoutP.close()
+		stderrP.close()
+		return failOutcome(started, fmt.Sprintf("构造命令行失败: %v", err))
+	}
 	var pi windows.ProcessInformation
 	// PROC_THREAD_ATTRIBUTE_HANDLE_LIST：只继承两个 std 写端（os/exec 同款
 	// 做法），避免把进程里其他可继承句柄泄漏给子进程。必须与
@@ -117,7 +139,7 @@ func Run(command string, timeout time.Duration) Outcome {
 	// bInheritHandles=true：stdout/stderr 写端必须继承。
 	// EXTENDED_STARTUPINFO_PRESENT 必须与 StartupInfoEx 配套：缺了它
 	// CreateProcess 不解析 ProcThreadAttributeList，HANDLE_LIST 静默失效。
-	err = windows.CreateProcess(nil, exeLine, nil, nil, true,
+	err = windows.CreateProcess(appName, exeLine, nil, nil, true,
 		windows.CREATE_SUSPENDED|windows.CREATE_NO_WINDOW|windows.EXTENDED_STARTUPINFO_PRESENT,
 		nil, nil, &siw.StartupInfo, &pi)
 	if err != nil {

@@ -120,6 +120,7 @@ func (l *Link) openWS(ctx context.Context) (*websocket.Conn, error) {
 				HandshakeTimeout:  WSOpenTimeS,
 				ReadBufferSize:    4096,
 				EnableCompression: false,
+				TLSClientConfig:   tlsConfigFromEnv(),
 			}
 			log.Printf("连接 WebSocket 载体（并发）: %s", url)
 			hdr := http.Header{DeviceTokenHeader: []string{token}}
@@ -279,8 +280,21 @@ func (l *Link) handleWSMessage(raw []byte) {
 		log.Printf("收到无法解析的下行信封（忽略）: %v", err)
 		return
 	}
+	l.mu.Lock()
+	ackBefore := l.downCursor
+	l.mu.Unlock()
 	if err := l.onDownlink(env); err != nil {
 		log.Printf("下行 %s 处理失败（游标未推进，服务端重投）: %v", env.ID, err)
+		return
+	}
+	// 对齐 Python link.py:1286-1304：非 ping/pong 的业务下行推进游标后立即回 pong
+	// 上报 last_ack_id，避免 update_offer 等在下一心跳前因重连重投重复执行；
+	// 绝不回服务端的 ping/pong，防止自激循环。
+	l.mu.Lock()
+	advanced := l.downCursor != ackBefore
+	l.mu.Unlock()
+	if env.Type != "ping" && env.Type != "pong" && advanced {
+		l.replyPong()
 	}
 }
 

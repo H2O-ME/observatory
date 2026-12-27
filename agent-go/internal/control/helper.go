@@ -81,6 +81,8 @@ func RunHelper(opts HelperOptions, stdin io.Reader, stdout io.Writer, stderr io.
 	stopCh := make(chan struct{})
 	// 0.3.45：输入事件唤醒采集循环立即采屏（容量 1 非阻塞投递，自然限频）。
 	inputWake := make(chan struct{}, 1)
+	// 租约续期通知：管理器收到同 token 重复 start 时经 stdin 下发。
+	leaseRenew := make(chan time.Duration, 4)
 	var stopOnce sync.Once
 	stop := func() {
 		stopOnce.Do(func() { close(stopCh) })
@@ -116,15 +118,25 @@ func RunHelper(opts HelperOptions, stdin io.Reader, stdout io.Writer, stderr io.
 				return
 			case "keyframe":
 				// 0.3.43：浏览器要求整帧刷新（增量链断裂/解码失败）。
+				// 只置 forceFull，不重置 deltaEncoder 的 seq/prev 差分链。
 				forceFull.Store(true)
 				continue
-				case "quality":
-					// 0.3.44：服务进程 ABR 调档（快降慢升，见 manager.go）。
-					// 0.3.50：下限对齐 30（与 manager controlABRFloorQ 一致）。
-					if q := toInt(ev["q"]); q >= controlMinQuality && q <= 95 {
-						quality.Store(int32(q))
+			case "lease":
+				// 重复 start 的本地租约续期：只重置租约计时器，不动画面序列。
+				if ms := int64(toFloat(ev["lease_ms"])); ms > 0 {
+					select {
+					case leaseRenew <- time.Duration(ms) * time.Millisecond:
+					default:
 					}
-					continue
+				}
+				continue
+			case "quality":
+				// 0.3.44：服务进程 ABR 调档（快降慢升，见 manager.go）。
+				// 0.3.50：下限对齐 30（与 manager controlABRFloorQ 一致）。
+				if q := toInt(ev["q"]); q >= controlMinQuality && q <= 95 {
+					quality.Store(int32(q))
+				}
+				continue
 			}
 			if !state.HandleEvent(ev) {
 				fmt.Fprintf(stderr, "input event not handled: kind=%v action=%v\n", ev["kind"], ev["action"])
@@ -148,18 +160,43 @@ func RunHelper(opts HelperOptions, stdin io.Reader, stdout io.Writer, stderr io.
 	}()
 
 	// 本地租约兜底：服务进程消失/计时器失灵时也能按时释放按键。
-	if opts.LeaseMS > 0 {
-		go func() {
-			timer := time.NewTimer(time.Duration(opts.LeaseMS) * time.Millisecond)
+	// 收到 {"control":"lease"} 只重置租约计时器，不影响画面差分序列。
+	go func() {
+		var timer *time.Timer
+		var timerC <-chan time.Time
+		if opts.LeaseMS > 0 {
+			timer = time.NewTimer(time.Duration(opts.LeaseMS) * time.Millisecond)
+			timerC = timer.C
 			defer timer.Stop()
+		}
+		for {
 			select {
-			case <-timer.C:
+			case <-timerC:
 				fmt.Fprintln(stderr, "control lease expired")
 				stop()
+				return
+			case d := <-leaseRenew:
+				if d <= 0 {
+					continue
+				}
+				if timer == nil {
+					timer = time.NewTimer(d)
+					defer timer.Stop()
+				} else {
+					if !timer.Stop() {
+						select {
+						case <-timer.C:
+						default:
+						}
+					}
+					timer.Reset(d)
+				}
+				timerC = timer.C
 			case <-stopCh:
+				return
 			}
-		}()
-	}
+		}
+	}()
 
 	var err error
 	if opts.Video {

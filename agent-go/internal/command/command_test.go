@@ -8,7 +8,7 @@ import (
 
 func TestClampTimeout(t *testing.T) {
 	cases := []struct{ in, want int }{
-		{0, DefaultTimeout},
+		{0, MinTimeoutS},
 		{1, MinTimeoutS},
 		{4, MinTimeoutS},
 		{5, 5},
@@ -21,6 +21,39 @@ func TestClampTimeout(t *testing.T) {
 		if got := clampTimeout(c.in); got != c.want {
 			t.Errorf("clampTimeout(%d)=%d want %d", c.in, got, c.want)
 		}
+	}
+}
+
+func TestParseTimeoutS(t *testing.T) {
+	cases := []struct {
+		name string
+		raw  any
+		want int
+	}{
+		{"string 30", "30", 30},
+		{"padded string", " 45 ", 45},
+		{"string zero", "0", MinTimeoutS},
+		{"string bad", "bad", DefaultTimeout},
+		{"empty string", "", DefaultTimeout},
+		{"nil", nil, DefaultTimeout},
+		{"zero number", 0, MinTimeoutS},
+		{"negative float", -10.0, MinTimeoutS},
+		{"over max", 900, MaxTimeoutS},
+		{"bool ignored", true, DefaultTimeout},
+	}
+	for _, c := range cases {
+		if got := parseTimeoutS(c.raw); got != c.want {
+			t.Errorf("%s: parseTimeoutS(%#v)=%d want %d", c.name, c.raw, got, c.want)
+		}
+	}
+}
+
+func TestIntFieldString(t *testing.T) {
+	if got := intField(map[string]any{"n": " 42 "}, "n"); got != 42 {
+		t.Fatalf("intField 数值字符串应解析为 42，实际 %d", got)
+	}
+	if got := intField(map[string]any{"n": "bad"}, "n"); got != 0 {
+		t.Fatalf("非数值字符串应回落 0，实际 %d", got)
 	}
 }
 

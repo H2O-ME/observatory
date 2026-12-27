@@ -100,25 +100,25 @@ func TestWorkerStopsOnContextCancelKeepingPending(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := store.ReceiveCommand(pendingFor(t, "c-long", "long", map[string]any{}), "env-1"); err != nil {
+	if err := store.ReceiveCommand(pendingFor(t, "c-long-1", "long", map[string]any{}), "env-1"); err != nil {
 		t.Fatal(err)
 	}
-	if err := store.ReceiveCommand(pendingFor(t, "c-echo", "echo", map[string]any{}), "env-2"); err != nil {
+	if err := store.ReceiveCommand(pendingFor(t, "c-long-2", "long", map[string]any{}), "env-2"); err != nil {
 		t.Fatal(err)
 	}
 	d := NewDispatcher(16)
-	started := make(chan struct{}, 1)
+	started := make(chan struct{}, 2)
 	d.Register("long", func(_ *Command) *Result {
 		started <- struct{}{}
 		<-unblock
 		return &Result{OK: true}
 	})
-	d.Register("echo", func(_ *Command) *Result { return &Result{OK: true} })
 
 	worker := NewWorker(store, d, nil, "test")
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan bool, 1)
 	go func() { done <- worker.executePendingCtx(ctx) }()
+	<-started
 	<-started
 	cancel()
 	select {
@@ -130,5 +130,57 @@ func TestWorkerStopsOnContextCancelKeepingPending(t *testing.T) {
 	if len(snap.PendingCommands) != 2 || len(snap.Outbox) != 0 {
 		t.Fatalf("停服取消不应提交回执，pending 应保留待下次启动重放: pending=%d outbox=%d",
 			len(snap.PendingCommands), len(snap.Outbox))
+	}
+}
+
+func TestWorkerExecutesPendingConcurrentlyUpToLimit(t *testing.T) {
+	store, err := state.Open(filepath.Join(t.TempDir(), "agent-state.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	const total = 4 // workerConcurrency=3，第 4 条应等前面让出槽位
+	for i := 0; i < total; i++ {
+		id := "c-concurrent-" + string(rune('a'+i))
+		if err := store.ReceiveCommand(pendingFor(t, id, "wait", map[string]any{}), id); err != nil {
+			t.Fatal(err)
+		}
+	}
+	entered := make(chan struct{}, total)
+	release := make(chan struct{})
+	d := NewDispatcher(16)
+	d.Register("wait", func(_ *Command) *Result {
+		entered <- struct{}{}
+		<-release
+		return &Result{OK: true}
+	})
+
+	worker := NewWorker(store, d, nil, "test")
+	done := make(chan bool, 1)
+	go func() { done <- worker.executePending() }()
+
+	for i := 0; i < workerConcurrency; i++ {
+		select {
+		case <-entered:
+		case <-time.After(2 * time.Second):
+			t.Fatalf("并发池应同时启动 %d 条命令，实际只启动 %d 条", workerConcurrency, i)
+		}
+	}
+	select {
+	case <-entered:
+		t.Fatalf("并发数不应超过 %d", workerConcurrency)
+	case <-time.After(100 * time.Millisecond):
+	}
+	close(release)
+	select {
+	case handled := <-done:
+		if !handled {
+			t.Fatal("应报告处理了 pending 命令")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("释放后 worker 未完成")
+	}
+	snap := store.Snapshot()
+	if len(snap.PendingCommands) != 0 || len(snap.Outbox) != total {
+		t.Fatalf("并发执行结果不完整: pending=%d outbox=%d", len(snap.PendingCommands), len(snap.Outbox))
 	}
 }

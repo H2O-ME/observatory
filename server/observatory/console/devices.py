@@ -14,7 +14,7 @@ import logging
 from typing import Any
 
 from fastapi import APIRouter, Depends, Query, Request
-from sqlalchemy import func, select
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from .. import presence
@@ -146,15 +146,19 @@ async def latest_frame_ids(session: AsyncSession, device_ids: list[int]) -> dict
     all_ids = sorted({item for ids in groups.values() for item in ids})
     if not all_ids:
         return {}
+    # 按业务时间 ts_ms（同刻按自增 id 兜底）选最新帧，与 frames.latest 口径一致；
+    # 不能按 max(Frame.id)，否则时钟回拨/补录会让缩略图与时间线最新帧不一致。
     result = await session.execute(
-        select(Frame.device_id, func.max(Frame.id))
+        select(Frame.device_id, Frame.id)
         .where(Frame.device_id.in_(all_ids))
-        .group_by(Frame.device_id)
+        .order_by(Frame.ts_ms.desc(), Frame.id.desc())
     )
-    max_by = {int(row[0]): int(row[1]) for row in result.fetchall() if row[1] is not None}
+    latest_by: dict[int, int] = {}
+    for dev_id, frame_id in result.fetchall():
+        latest_by.setdefault(int(dev_id), int(frame_id))
     out: dict[int, int | None] = {}
     for row in rows:
-        candidates = [max_by[item] for item in groups[int(row.id)] if item in max_by]
+        candidates = [latest_by[item] for item in groups[int(row.id)] if item in latest_by]
         out[int(row.id)] = max(candidates) if candidates else None
     return out
 
@@ -262,7 +266,7 @@ def _fold_owner_snapshot(
             caps["screenshot"] = True
         if wants("timeline") and go_caps.get("timeline"):
             caps["timeline"] = True
-        if ("update" in features or (not host_active)) and companion_supports_update(companion_agent_version):
+        if wants("update") and companion_supports_update(companion_agent_version):
             caps["update"] = True
         if wants("uninstall") and go_caps.get("uninstall"):
             caps["uninstall"] = True
@@ -376,6 +380,7 @@ def feature_can_failover(feature: str) -> bool:
         "control",
         "uninstall",
         "lifecycle",
+        "update",
     }
 
 
@@ -1039,7 +1044,8 @@ async def _prepare_uninstall(request: Request, session: AsyncSession, device: De
     # about to tear itself down while the viewer keeps injecting.
     from .control import revoke_device_grants
 
-    await revoke_device_grants(request.app, device.id, reason="device uninstalling")
+    for lock_id in sorted(await host_family_ids(session, device)):
+        await revoke_device_grants(request.app, lock_id, reason="device uninstalling")
     return target
 
 

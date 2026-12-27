@@ -11,6 +11,7 @@ import (
 	"io"
 	"log"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -41,7 +42,13 @@ type Options struct {
 	// OnSessionChange 会话建立/结束时回调（事件循环 goroutine 上调用，不得
 	// 阻塞）：App 据此在视频控制流期间暂停周期采集。
 	OnSessionChange func(active, video bool)
-	Launch          Launch
+	// Scope 返回 capture_scope（"session"/"console"）；nil 或空串默认 session。
+	Scope func() string
+	// Launch 旧版启动器（单测注入兼容）。LaunchScope 非空时优先调用 LaunchScope。
+	Launch Launch
+	// LaunchScope 带 capture_scope 的启动器；未显式设置时默认走
+	// capture.StartUserProcessScope（若调用方注入了 Launch 则尊重 Launch）。
+	LaunchScope func(exePath string, args []string, local bool, scope string) (*capture.UserProcess, error)
 }
 
 const (
@@ -112,8 +119,13 @@ type activeSession struct {
 	proc   *capture.UserProcess
 	// inputs 待写入 helper stdin 的输入事件（每条一行 JSON）。
 	inputs chan []byte
+	// keyframeCh 高优先级整帧通知（容量 1 合并请求，不进 inputs FIFO）。
+	keyframeCh chan struct{}
+	// leaseCh 本地租约续期控制行（容量小，由 inputWriter 优先于 inputs 写出）。
+	leaseCh chan []byte
 	// stdinClosed inputWriter 关闭 stdin 后关闭（stdin 的唯一关闭者）。
 	stdinClosed chan struct{}
+	deadlineMu  sync.RWMutex
 	deadline    time.Time
 	video       bool
 	// fps/abr 0.3.44：ABR 用的帧率与调档状态；abr 为 nil 表示不启用
@@ -144,8 +156,8 @@ type Manager struct {
 
 // NewManager 构建管理器（需由 App.Run 调用 Run 启动事件循环）。
 func NewManager(opts Options) *Manager {
-	if opts.Launch == nil {
-		opts.Launch = capture.StartUserProcess
+	if opts.Launch == nil && opts.LaunchScope == nil {
+		opts.LaunchScope = capture.StartUserProcessScope
 	}
 	return &Manager{
 		opts:      opts,
@@ -316,13 +328,19 @@ func (m *Manager) start(ctx context.Context, token string, body map[string]any) 
 	// 0.3.47：同 token 重复 start 幂等（可靠 outbox 重传时只续租约，绝不杀掉
 	// helper 重启差分链——否则每次重传都会让画面卡顿并重发整帧）。
 	if cur := m.current; cur != nil && cur.token == token {
-		ttlMS := int64(toFloat(body["lease_ms"]))
-		if ttlMS < 30_000 {
-			ttlMS = 60_000
+		// 与首次 start 同一套 lease_ms/ttl_s 解析及 30s~1h 钳制。
+		opts := parseStart(body, m.opts.MaxWidth)
+		newDeadline := cur.extendDeadline(time.Now().Add(time.Duration(opts.LeaseMS) * time.Millisecond))
+		remMS := time.Until(newDeadline).Milliseconds()
+		if remMS < 1 {
+			remMS = opts.LeaseMS
 		}
-		newDeadline := time.Now().Add(time.Duration(ttlMS) * time.Millisecond)
-		if newDeadline.After(cur.deadline) {
-			cur.deadline = newDeadline
+		if line, err := json.Marshal(map[string]any{"control": "lease", "lease_ms": remMS}); err == nil {
+			// 通知 helper 重置它自己的租约计时器；只续租，不动差分序列。
+			select {
+			case cur.leaseCh <- line:
+			default:
+			}
 		}
 		log.Printf("收到当前会话重复 start，仅续租约不重启 session=%s", shortToken(token))
 		return
@@ -344,7 +362,7 @@ func (m *Manager) start(ctx context.Context, token string, body map[string]any) 
 	}
 
 	opts := parseStart(body, m.opts.MaxWidth)
-	proc, err := m.opts.Launch(m.opts.ExePath, opts.args(), m.opts.Local)
+	proc, err := m.launchHelper(opts.args())
 	if err != nil {
 		log.Printf("启动控制 helper 失败: %v", err)
 		m.fail(token, err.Error())
@@ -357,6 +375,8 @@ func (m *Manager) start(ctx context.Context, token string, body map[string]any) 
 		token:       token,
 		proc:        proc,
 		inputs:      make(chan []byte, maxInputBacklog),
+		keyframeCh:  make(chan struct{}, 1),
+		leaseCh:     make(chan []byte, 4),
 		stdinClosed: make(chan struct{}),
 		deadline:    time.Now().Add(time.Duration(opts.LeaseMS) * time.Millisecond),
 		video:       opts.Video,
@@ -379,6 +399,40 @@ func (m *Manager) start(ctx context.Context, token string, body map[string]any) 
 	}
 	go m.leaseTimer(sess)
 	m.notifySession(true, opts.Video)
+}
+
+func (m *Manager) captureScope() string {
+	if m.opts.Scope != nil {
+		if s := strings.TrimSpace(strings.ToLower(m.opts.Scope())); s != "" {
+			return s
+		}
+	}
+	return "session"
+}
+
+func (m *Manager) launchHelper(args []string) (*capture.UserProcess, error) {
+	if m.opts.LaunchScope != nil {
+		return m.opts.LaunchScope(m.opts.ExePath, args, m.opts.Local, m.captureScope())
+	}
+	if m.opts.Launch != nil {
+		return m.opts.Launch(m.opts.ExePath, args, m.opts.Local)
+	}
+	return capture.StartUserProcessScope(m.opts.ExePath, args, m.opts.Local, m.captureScope())
+}
+
+func (s *activeSession) deadlineTime() time.Time {
+	s.deadlineMu.RLock()
+	defer s.deadlineMu.RUnlock()
+	return s.deadline
+}
+
+func (s *activeSession) extendDeadline(t time.Time) time.Time {
+	s.deadlineMu.Lock()
+	defer s.deadlineMu.Unlock()
+	if t.After(s.deadline) {
+		s.deadline = t
+	}
+	return s.deadline
 }
 
 func (m *Manager) notifySession(active, video bool) {
@@ -405,7 +459,7 @@ func (m *Manager) watchProcess(sess *activeSession) {
 // leaseTimer 本地租约到期：即使服务端的 stop 丢了，会话也会按时结束。
 func (m *Manager) leaseTimer(sess *activeSession) {
 	for {
-		remaining := time.Until(sess.deadline)
+		remaining := time.Until(sess.deadlineTime())
 		if remaining <= 0 {
 			m.postInternal(sess, internalEvent{kind: "lease_expired", token: sess.token, proc: sess.proc})
 			return
@@ -445,17 +499,16 @@ func (m *Manager) handleInput(body map[string]any) {
 		m.loopDrop.drop(time.Now(), "丢弃非当前控制会话的输入（近 1 秒累计 %d 条）")
 		return
 	}
-	if !time.Now().Before(sess.deadline) {
+	if !time.Now().Before(sess.deadlineTime()) {
 		m.stopCurrent("lease_expired", true)
 		return
 	}
 	if toString(body["action"]) == "keyframe" {
 		// 0.3.43：转发给 helper 的 stdin，下一帧强制输出整帧。
-		line := []byte(`{"control":"keyframe"}`)
+		// 走高优先级单槽通知，不占用 inputs FIFO，输入洪峰也不会挤掉它。
 		select {
-		case sess.inputs <- line:
+		case sess.keyframeCh <- struct{}{}:
 		default:
-			m.loopDrop.drop(time.Now(), "控制输入队列已满，丢弃关键帧请求（近 1 秒累计 %d 条）")
 		}
 		return
 	}
@@ -480,16 +533,51 @@ func (m *Manager) handleInput(body map[string]any) {
 func (m *Manager) inputWriter(sess *activeSession) {
 	defer close(sess.stdinClosed)
 	defer sess.proc.CloseStdin()
+	keyframeLine := []byte(`{"control":"keyframe"}`)
+	writeLine := func(line []byte) bool {
+		if sess.ctx.Err() != nil {
+			return false
+		}
+		buf := make([]byte, len(line)+1)
+		copy(buf, line)
+		buf[len(line)] = '\n'
+		if err := writeFull(sess.proc.Stdin, buf); err != nil {
+			log.Printf("控制输入写入 helper 失败: %v", err)
+			return false
+		}
+		return true
+	}
 	for {
+		// 先把高优先级通道排空再消费 inputs FIFO，避免塞满时被普通输入挡住。
+		for {
+			select {
+			case <-sess.keyframeCh:
+				if !writeLine(keyframeLine) {
+					return
+				}
+				continue
+			case line := <-sess.leaseCh:
+				if !writeLine(line) {
+					return
+				}
+				continue
+			default:
+			}
+			break
+		}
 		select {
 		case <-sess.ctx.Done():
 			return
-		case line := <-sess.inputs:
-			if sess.ctx.Err() != nil {
+		case <-sess.keyframeCh:
+			if !writeLine(keyframeLine) {
 				return
 			}
-			if err := writeFull(sess.proc.Stdin, append(line, '\n')); err != nil {
-				log.Printf("控制输入写入 helper 失败: %v", err)
+		case line := <-sess.leaseCh:
+			if !writeLine(line) {
+				return
+			}
+		case line := <-sess.inputs:
+			if !writeLine(line) {
 				return
 			}
 		}
@@ -629,6 +717,9 @@ func (m *Manager) stopCurrent(reason string, notify bool) {
 		waitOrTimeout(sess.stdinClosed, stdinCloseWait)
 	}
 	if !waitOrTimeout(sess.proc.Done(), helperExitWait) {
+		// 强杀只是最后兜底：正常路径 stdin 关闭/EOF 会让 helper 的 defer
+		// releaseAllWithRetry 抬起全部按键后自行退出。管理器是 SYSTEM/Session 0，
+		// 不能跨进程向用户桌面 SendInput，因此这里绝不在 Kill 前注入输入。
 		sess.proc.Kill()
 		waitOrTimeout(sess.proc.Done(), killExitWait)
 	}
