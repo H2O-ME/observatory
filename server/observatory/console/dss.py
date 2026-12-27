@@ -1015,7 +1015,11 @@ class StreamHub:
         try:
             pool = get_pool(self.settings)
             ffmpeg = shutil.which("ffmpeg") or "ffmpeg"
-            w, fps, crf = {"low": (480, 8, 29), "mid": (854, 15, 27), "hd": (1280, 20, 23)}[self.quality]
+            w, fps, crf, maxrate = {
+                "low": (480, 8, 31, "300k"),
+                "mid": (640, 12, 29, "550k"),
+                "hd": (960, 15, 27, "950k"),
+            }[self.quality]
             produced_media = False
 
             for attempt in (0, 1):
@@ -1056,15 +1060,19 @@ class StreamHub:
                         "-threads",
                         "2",
                         "-preset",
-                        "ultrafast",
+                        "veryfast",
                         "-profile:v",
-                        "baseline",
+                        "main",
                         "-pix_fmt",
                         "yuv420p",
                         "-tune",
                         "zerolatency",
                         "-crf",
                         str(crf),
+                        "-maxrate",
+                        maxrate,
+                        "-bufsize",
+                        f"{int(maxrate[:-1]) * 2}k",
                         "-g",
                         str(gop),
                         "-keyint_min",
@@ -1108,7 +1116,7 @@ class StreamHub:
                         "-f",
                         "mjpeg",
                         "-q:v",
-                        "5",
+                        "9",
                         "pipe:1",
                     ]
                 cmd = [str(a) for a in cmd]
@@ -1463,18 +1471,49 @@ async def dss_status(request: Request) -> dict[str, Any]:
     return get_pool(get_settings(request)).status()
 
 
+def _merge_relay_cameras(base: list[dict[str, Any]], relay_cams: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Local DSS pool metadata is authoritative (remark names like 1-301 and floor groups).
+
+    The school relay supplies reachability; its directory may miss remark names or
+    transiently drop accounts, so it may only append new ids — never overwrite or
+    shrink the local directory.
+    """
+    merged = [dict(c) for c in base]
+    known = {str(c.get("id") or "") for c in merged}
+    for rc in relay_cams:
+        cid = str(rc.get("id") or "")
+        if not cid or cid in known:
+            continue
+        name = str(rc.get("name") or "").strip()
+        if not name or "$" in name or name == cid:
+            name = ""
+        if not name:
+            continue
+        merged.append(
+            {
+                "id": cid,
+                "name": name,
+                "org": str(rc.get("org") or name),
+                "group": str(rc.get("group") or "其他"),
+                "org_path": str(rc.get("org_path") or rc.get("group") or name),
+            }
+        )
+        known.add(cid)
+    return merged
+
+
 @router.get("/cameras")
 async def dss_cameras(request: Request, force: int = Query(default=0)) -> dict[str, Any]:
     pool = get_pool(get_settings(request))
     pool.start_keepalive()
     # Keep default no-kwarg call so custom pools/fakes with list_channels(self) work.
+    channels = await pool.list_channels(force=True) if force else await pool.list_channels()
     from .dss_relay import manager as relay_mgr  # noqa: PLC0415
 
     if relay_mgr.online:
-        relay_cams = await relay_mgr.fetch_cameras(timeout=8.0)
-        if relay_cams and len(relay_cams) >= 20:
-            return {"cameras": relay_cams}
-    channels = await pool.list_channels(force=True) if force else await pool.list_channels()
+        relay_cams = await relay_mgr.fetch_cameras(timeout=3.0)
+        if relay_cams:
+            channels = _merge_relay_cameras(channels, relay_cams)
     return {"cameras": channels}
 
 

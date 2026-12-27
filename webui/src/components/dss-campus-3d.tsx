@@ -1,5 +1,5 @@
-import { useCallback, useEffect, useRef, useState } from "react";
-import { Minus, Plus, RotateCcw } from "lucide-react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Cctv, Minus, Play, Plus, RotateCcw } from "lucide-react";
 
 import campusShellUrl from "@/assets/campus/campus_shell.bin?url";
 
@@ -20,9 +20,12 @@ import {
   FLOOR_LABELS,
   FLOOR_SHORT_LABELS,
   SEGMENTS,
-  roomAnchorsForFloor,
+  roomBoxAtRay,
+  roomBoxesForFloor,
   shortCamName,
+  type DssCamLike,
   type FloorGroup,
+  type RoomBox,
 } from "@/lib/dss-campus";
 import { cn } from "@/lib/utils";
 
@@ -50,9 +53,8 @@ interface ProjectedLabel {
   sub: string;
   x: number;
   y: number;
-  kind: "segment" | "room" | "public";
+  kind: "segment";
   segIndex: number;
-  camId?: string;
 }
 
 interface DssCampus3DProps {
@@ -87,9 +89,9 @@ const FOCUS_VIEW = (seg: number, floor: number): CameraView => ({
   yaw: 0.96,
   pitch: 0.51,
   targetX: -51,
-  targetY: 12 + (FLOOR_ELEVATIONS[floor - 1] - 8.34) * 0.2,
-  targetZ: -127 + (SEGMENTS[seg].centerZ + 127) * 0.12,
-  span: 154,
+  targetY: FLOOR_ELEVATIONS[floor - 1] + 1.1,
+  targetZ: SEGMENTS[seg].centerZ + 1.5,
+  span: 46,
 });
 
 // Fit by height on wide canvases; labels, hit testing and WebGL must share the same scale.
@@ -164,8 +166,30 @@ varying vec3 vColor;
 varying vec3 vWorld;
 uniform vec3 uLight;
 uniform float uClipY;
+uniform vec3 uGlowMin;
+uniform vec3 uGlowMax;
+uniform vec4 uGlowColor;
+uniform float uGlowMode;
 void main() {
   if (vWorld.y > uClipY) discard;
+  if (uGlowMode > 0.5) {
+    vec3 insideMin = step(uGlowMin, vWorld);
+    vec3 insideMax = step(vWorld, uGlowMax);
+    float inside = insideMin.x * insideMin.y * insideMin.z * insideMax.x * insideMax.y * insideMax.z;
+    if (inside < 0.5) discard;
+    if (uGlowMode > 1.5) {
+      vec3 rimMin = smoothstep(uGlowMin, uGlowMin + vec3(0.28), vWorld);
+      vec3 rimMax = 1.0 - smoothstep(uGlowMax - vec3(0.28), uGlowMax, vWorld);
+      float edge = 1.0 - rimMin.x * rimMin.y * rimMin.z * rimMax.x * rimMax.y * rimMax.z;
+      gl_FragColor = vec4(uGlowColor.rgb, uGlowColor.a * (0.45 + 0.55 * edge));
+      return;
+    }
+    vec3 n0 = normalize(vNormal);
+    vec3 nFace = gl_FrontFacing ? n0 : -n0;
+    float rim = pow(1.0 - abs(nFace.z * 0.0 + dot(nFace, normalize(vec3(0.3, 0.6, 0.74)))), 2.0);
+    gl_FragColor = vec4(mix(vColor, uGlowColor.rgb, 0.42 + 0.28 * rim), 1.0);
+    return;
+  }
   vec3 n = normalize(vNormal);
   vec3 nFace = gl_FrontFacing ? n : -n;
   // Cool ambient fill preserves stair and furniture detail on shaded surfaces.
@@ -175,6 +199,22 @@ void main() {
   gl_FragColor = vec4(col, 1.0);
 }
 `;
+
+const BOX_CORNERS: Array<[number, number, number]> = [
+  [0, 0, 0], [1, 0, 0], [1, 0, 1], [0, 0, 1],
+  [0, 1, 0], [1, 1, 0], [1, 1, 1], [0, 1, 1],
+];
+
+const BOX_QUADS: number[][] = [
+  [0, 1, 2, 3], [4, 5, 6, 7], [0, 1, 5, 4],
+  [2, 3, 7, 6], [0, 3, 7, 4], [1, 2, 6, 5],
+];
+
+const BOX_EDGES: Array<[number, number]> = [
+  [0, 1], [1, 2], [2, 3], [3, 0],
+  [4, 5], [5, 6], [6, 7], [7, 4],
+  [0, 4], [1, 5], [2, 6], [3, 7],
+];
 
 const LINE_VS = `
 attribute vec3 aPos;
@@ -420,6 +460,19 @@ export function DssCampus3D({
   const stateRef = useRef({ floorGroups, selectedSeg, selectedFloor });
   stateRef.current = { floorGroups, selectedSeg, selectedFloor };
 
+  const [hoveredCamId, setHoveredCamId] = useState<string | null>(null);
+  const hoverRef = useRef<string | null>(null);
+  hoverRef.current = hoveredCamId;
+
+  const activeBoxes = useMemo(() => {
+    if (selectedSeg === null || selectedFloor === null) return [] as RoomBox[];
+    const key = `${SEGMENTS[selectedSeg].prefix}${FLOOR_LABELS[selectedFloor - 1]}`;
+    const cams: DssCamLike[] = floorGroups.get(key)?.cameras || [];
+    return roomBoxesForFloor(selectedSeg, selectedFloor, cams);
+  }, [floorGroups, selectedSeg, selectedFloor]);
+  const activeBoxesRef = useRef<RoomBox[]>(activeBoxes);
+  activeBoxesRef.current = activeBoxes;
+
   const drawFrame = useCallback((now: number) => {
     const canvas = canvasRef.current;
     const gl = glRef.current;
@@ -452,7 +505,15 @@ export function DssCampus3D({
     const displayed = displayedFloorRef.current;
     if (displayed !== previous) {
       outgoingFloorRef.current = previous;
-      targetCamRef.current = displayed ? FOCUS_VIEW(displayed.seg, displayed.floor) : { ...DEFAULT_VIEW };
+      if (!displayed) {
+        targetCamRef.current = { ...DEFAULT_VIEW };
+      } else if (previous && previous.seg === displayed.seg) {
+        // Same segment floor switch keeps the user's pan/angle/zoom, only follows storey height.
+        const next = FOCUS_VIEW(displayed.seg, displayed.floor);
+        targetCamRef.current = { ...targetCamRef.current, targetY: next.targetY };
+      } else {
+        targetCamRef.current = FOCUS_VIEW(displayed.seg, displayed.floor);
+      }
     }
 
     const elapsed = frameTimeRef.current ? Math.min(50, now - frameTimeRef.current) : 16;
@@ -492,7 +553,7 @@ export function DssCampus3D({
     gl.useProgram(program);
     if (!locRef.current) {
       const u: Record<string, WebGLUniformLocation | null> = {};
-      for (const name of ["uOrigin", "uViewport", "uCamPos", "uRight", "uUp", "uFwd", "uScale", "uLight", "uClipY"]) {
+      for (const name of ["uOrigin", "uViewport", "uCamPos", "uRight", "uUp", "uFwd", "uScale", "uLight", "uClipY", "uGlowMin", "uGlowMax", "uGlowColor", "uGlowMode"]) {
         u[name] = gl.getUniformLocation(program, name);
       }
       locRef.current = {
@@ -514,6 +575,10 @@ export function DssCampus3D({
     const uScale = locRef.current.u.uScale;
     const uLight = locRef.current.u.uLight;
     const uClipY = locRef.current.u.uClipY;
+    const uGlowMin = locRef.current.u.uGlowMin;
+    const uGlowMax = locRef.current.u.uGlowMax;
+    const uGlowColor = locRef.current.u.uGlowColor;
+    const uGlowMode = locRef.current.u.uGlowMode;
 
     const scale = viewScale(cam, w, h);
     gl.uniform4f(uViewport, w, h, 0, 0);
@@ -523,23 +588,39 @@ export function DssCampus3D({
     gl.uniform3fv(uFwd, fwd);
     gl.uniform1f(uScale, scale);
     gl.uniform3fv(uLight, normalize3([0.45, 0.85, 0.35]));
+    gl.uniform1f(uGlowMode, 0);
+    gl.uniform4f(uGlowColor, 0, 0, 0, 1);
 
-    const drawGroup = (name: string, height = CLOSED_CUT_Y) => {
+    const drawGroup = (name: string, height = CLOSED_CUT_Y, glow?: { box: RoomBox; mode: number }) => {
       const list = meshes.get(name);
       if (!list) return;
       gl.uniform1f(uClipY, height);
+      if (glow) {
+        gl.uniform1f(uGlowMode, glow.mode);
+        gl.uniform3fv(uGlowMin, glow.box.min);
+        gl.uniform3fv(uGlowMax, glow.box.max);
+        gl.uniform4f(uGlowColor, 0.16, 0.56, 1.0, glow.mode > 1.5 ? 0.16 : 1.0);
+      }
       for (const m of list) {
         if (!m.vbo || !m.ibo || m.count === 0) continue;
         gl.bindBuffer(gl.ARRAY_BUFFER, m.vbo);
         gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, m.ibo);
         gl.enableVertexAttribArray(locPos);
         gl.vertexAttribPointer(locPos, 3, gl.SHORT, false, 12, 0);
-        gl.enableVertexAttribArray(locNormal);
-        gl.vertexAttribPointer(locNormal, 3, gl.UNSIGNED_BYTE, false, 12, 6);
-        gl.enableVertexAttribArray(locColor);
-        gl.vertexAttribPointer(locColor, 3, gl.UNSIGNED_BYTE, true, 12, 9);
+        if (locNormal >= 0) {
+          gl.enableVertexAttribArray(locNormal);
+          gl.vertexAttribPointer(locNormal, 3, gl.UNSIGNED_BYTE, false, 12, 6);
+        }
+        if (locColor >= 0) {
+          gl.enableVertexAttribArray(locColor);
+          gl.vertexAttribPointer(locColor, 3, gl.UNSIGNED_BYTE, true, 12, 9);
+        }
         gl.uniform3f(uOrigin, m.ox, m.oy, m.oz);
         gl.drawElements(gl.TRIANGLES, m.count, gl.UNSIGNED_SHORT, 0);
+      }
+      if (glow) {
+        gl.uniform1f(uGlowMode, 0);
+        gl.uniform4f(uGlowColor, 0, 0, 0, 1);
       }
     };
 
@@ -550,9 +631,62 @@ export function DssCampus3D({
     if (outgoing) drawGroup(floorKey(outgoing.seg, outgoing.floor), cutY[outgoing.seg]);
     if (displayed) drawGroup(floorKey(displayed.seg, displayed.floor), cutY[displayed.seg]);
 
+    // Room hover highlight: tint real interior meshes inside the room volume, then add glow shell + crisp edges.
+    const hoverId = hoverRef.current;
+    const hoverBox = displayed && hoverId ? activeBoxesRef.current.find((b) => b.camId === hoverId) : undefined;
+    if (displayed && hoverBox && cutY[displayed.seg] > hoverBox.min[1]) {
+      drawGroup(floorKey(displayed.seg, displayed.floor), cutY[displayed.seg], { box: hoverBox, mode: 1 });
+      if (lineProgram && lineBufRef.current) {
+        const [x0, y0, z0] = hoverBox.min;
+        const [x1, y1, z1] = hoverBox.max;
+        const corner = (i: number): [number, number, number] => {
+          const c = BOX_CORNERS[i];
+          return [c[0] ? x1 : x0, c[1] ? y1 : y0, c[2] ? z1 : z0];
+        };
+        const fillVerts: number[] = [];
+        for (const q of BOX_QUADS) {
+          for (const idx of [q[0], q[1], q[2], q[0], q[2], q[3]]) fillVerts.push(...corner(idx));
+        }
+        const edgeVerts: number[] = [];
+        for (const [a, b] of BOX_EDGES) edgeVerts.push(...corner(a), ...corner(b));
+        gl.useProgram(lineProgram);
+        gl.bindBuffer(gl.ARRAY_BUFFER, lineBufRef.current);
+        if (!lineLocRef.current) {
+          const u: Record<string, WebGLUniformLocation | null> = {};
+          for (const name of ["uOrigin", "uViewport", "uCamPos", "uRight", "uUp", "uFwd", "uScale", "uColor"]) {
+            u[name] = gl.getUniformLocation(lineProgram, name);
+          }
+          lineLocRef.current = { pos: gl.getAttribLocation(lineProgram, "aPos"), u };
+        }
+        gl.enableVertexAttribArray(lineLocRef.current.pos);
+        gl.vertexAttribPointer(lineLocRef.current.pos, 3, gl.FLOAT, false, 12, 0);
+        const lu = lineLocRef.current.u;
+        gl.uniform3f(lu.uOrigin, 0, 0, 0);
+        gl.uniform4f(lu.uViewport, w, h, 0, 0);
+        gl.uniform3fv(lu.uCamPos, camPos);
+        gl.uniform3fv(lu.uRight, right);
+        gl.uniform3fv(lu.uUp, up);
+        gl.uniform3fv(lu.uFwd, fwd);
+        gl.uniform1f(lu.uScale, scale);
+        gl.enable(gl.BLEND);
+        gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+        gl.depthMask(false);
+        gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(fillVerts), gl.DYNAMIC_DRAW);
+        gl.uniform4f(lu.uColor, 0.2, 0.62, 1.0, 0.26);
+        gl.drawArrays(gl.TRIANGLES, 0, fillVerts.length / 3);
+        gl.depthMask(true);
+        gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(edgeVerts), gl.DYNAMIC_DRAW);
+        gl.uniform4f(lu.uColor, 0.25, 0.68, 1.0, 0.95);
+        gl.drawArrays(gl.LINES, 0, edgeVerts.length / 3);
+        gl.disable(gl.BLEND);
+      }
+    }
+
     // Let the accent follow the section plane once it intersects the building.
     if (displayed && cutY[displayed.seg] < 22.87 && lineProgram && lineBufRef.current) {
       const seg = SEGMENTS[displayed.seg];
+      // Re-bind lineProgram & line attributes in case glow block switched attrib pointers.
+      gl.useProgram(lineProgram);
       const y = cutY[displayed.seg] + 0.05;
       const x0 = -72.15, x1 = -29.85, z0 = Math.min(seg.northZ, seg.southZ), z1 = Math.max(seg.northZ, seg.southZ);
       const corners: Array<[number, number, number]> = [
@@ -609,44 +743,8 @@ export function DssCampus3D({
           segIndex: seg.segIndex,
         });
       }
-    } else if (Math.abs(cutY[displayed.seg] - FLOOR_CUT_Y[displayed.floor - 1]) < 0.25) {
-      const { seg: selSeg, floor: selFloor } = displayed;
-      const seg = SEGMENTS[selSeg];
-      const groupKey = `${seg.prefix}${FLOOR_LABELS[selFloor - 1]}`;
-      const cams = floorGroups.get(groupKey)?.cameras || [];
-      const anchors = roomAnchorsForFloor(selSeg, selFloor, cams);
-      // Sort classroom bays left-to-right in screen space to reduce overlap jitter; place labels slightly above cut plane
-      const placed: ProjectedLabel[] = [];
-      anchors.forEach((a, i) => {
-        const camObj = cams[i];
-        if (!camObj) return;
-        // Lift label slightly above cut plane so it sits right over its own room
-        const labelY = FLOOR_CUT_Y[selFloor - 1] + 0.9;
-        const [px, py] = projectPoint([a.x, labelY, a.z], cam, cssW, cssH);
-        placed.push({
-          key: `room-${a.camId}`,
-          text: shortCamName(camObj),
-          sub: a.bay > 0 ? `教室 0${a.bay}` : "走廊/公共",
-          x: px,
-          y: py,
-          kind: a.bay > 0 ? "room" : "public",
-          segIndex: selSeg,
-          camId: a.camId,
-        });
-      });
-      // Simple vertical collision relaxation so labels don't overlap each other
-      placed.sort((a, b) => a.x - b.x);
-      for (let i = 0; i < placed.length; i++) {
-        for (let j = 0; j < i; j++) {
-          const dx = Math.abs(placed[i].x - placed[j].x);
-          const dy = Math.abs(placed[i].y - placed[j].y);
-          if (dx < 76 && dy < 40) {
-            placed[i].y = placed[j].y + 38;
-          }
-        }
-      }
-      nextLabels.push(...placed);
     }
+    // Focused floor shows no floating room badges — hover/click directly on the room geometry.
 
     // Avoid triggering a React re-render every animation frame when labels are static.
     const prev = labelsRef.current;
@@ -681,7 +779,7 @@ export function DssCampus3D({
 
   useEffect(() => {
     scheduleDraw();
-  }, [selectedSeg, selectedFloor, floorGroups, scheduleDraw]);
+  }, [selectedSeg, selectedFloor, floorGroups, hoveredCamId, scheduleDraw]);
 
   useEffect(() => {
     const query = window.matchMedia("(prefers-reduced-motion: reduce)");
@@ -748,11 +846,42 @@ export function DssCampus3D({
     canvas.addEventListener("webglcontextlost", onContextLost);
     canvas.addEventListener("webglcontextrestored", onContextRestored);
 
-    let drag: { x: number; y: number; yaw: number; pitch: number; moved: boolean } | null = null;
-    let pinch: { dist: number; span: number } | null = null;
+    let drag: { x: number; y: number; yaw: number; pitch: number; mode: "orbit" | "pan"; moved: boolean } | null = null;
+    let pinch: { dist: number; span: number; midX: number; midY: number; targetX: number; targetY: number; targetZ: number } | null = null;
+
+    const applyPan = (dxPx: number, dyPx: number) => {
+      const canvasEl = canvasRef.current;
+      if (!canvasEl) return;
+      const scale = viewScale(targetCamRef.current, canvasEl.clientWidth, canvasEl.clientHeight) || 1;
+      const { right, up } = cameraBasis(targetCamRef.current);
+      const wx = -dxPx / scale;
+      const wy = dyPx / scale;
+      const t = targetCamRef.current;
+      t.targetX = Math.max(-150, Math.min(30, t.targetX + right[0] * wx + up[0] * wy));
+      t.targetY = Math.max(0.5, Math.min(42, t.targetY + right[1] * wx + up[1] * wy));
+      t.targetZ = Math.max(-240, Math.min(-20, t.targetZ + right[2] * wx + up[2] * wy));
+    };
+
+    const pickRoom = (px: number, py: number, w: number, h: number): string | null => {
+      const disp = displayedFloorRef.current;
+      if (!disp) return null;
+      const cut = cutYRef.current[disp.seg];
+      if (Math.abs(cut - FLOOR_CUT_Y[disp.floor - 1]) > 0.3) return null;
+      const { origin, dir } = unprojectRay(px, py, camRef.current, w, h);
+      const hit = roomBoxAtRay(activeBoxesRef.current, origin, dir);
+      return hit ? hit.box.camId : null;
+    };
 
     const onPointerDown = (e: PointerEvent) => {
-      drag = { x: e.clientX, y: e.clientY, yaw: targetCamRef.current.yaw, pitch: targetCamRef.current.pitch, moved: false };
+      const panMode = e.button === 1 || e.button === 2 || e.shiftKey;
+      drag = {
+        x: e.clientX,
+        y: e.clientY,
+        yaw: targetCamRef.current.yaw,
+        pitch: targetCamRef.current.pitch,
+        mode: panMode ? "pan" : "orbit",
+        moved: false,
+      };
       try {
         canvas.setPointerCapture(e.pointerId);
       } catch {
@@ -760,19 +889,40 @@ export function DssCampus3D({
       }
     };
     const onPointerMove = (e: PointerEvent) => {
-      if (!drag) return;
-      const dx = e.clientX - drag.x;
-      const dy = e.clientY - drag.y;
-      if (Math.hypot(dx, dy) > 5) drag.moved = true;
-      if (drag.moved) {
-        targetCamRef.current.yaw = drag.yaw - dx * 0.006;
-        targetCamRef.current.pitch = Math.max(0.12, Math.min(1.35, drag.pitch + dy * 0.005));
-        scheduleDraw();
+      if (drag) {
+        const dx = e.clientX - drag.x;
+        const dy = e.clientY - drag.y;
+        if (Math.hypot(dx, dy) > 5) drag.moved = true;
+        if (drag.moved) {
+          if (drag.mode === "pan" || e.shiftKey || e.buttons === 2 || e.buttons === 4) {
+            applyPan(dx, dy);
+            drag.x = e.clientX;
+            drag.y = e.clientY;
+          } else {
+            targetCamRef.current.yaw = drag.yaw - dx * 0.006;
+            targetCamRef.current.pitch = Math.max(0.08, Math.min(1.45, drag.pitch + dy * 0.005));
+          }
+          if (hoverRef.current !== null) setHoveredCamId(null);
+          scheduleDraw();
+          return;
+        }
+      }
+      if (e.pointerType === "mouse") {
+        const rect = canvas.getBoundingClientRect();
+        const id = pickRoom(e.clientX - rect.left, e.clientY - rect.top, rect.width, rect.height);
+        if (hoverRef.current !== id) {
+          setHoveredCamId(id);
+          canvas.style.cursor = id ? "pointer" : "grab";
+        }
       }
     };
+    const onPointerLeave = () => {
+      if (!drag && hoverRef.current !== null) setHoveredCamId(null);
+    };
+    const onContextMenu = (e: Event) => e.preventDefault();
     const onPointerUp = (e: PointerEvent) => {
       if (!drag) return;
-      const wasMoved = drag.moved;
+      const wasMoved = drag.moved || drag.mode === "pan";
       drag = null;
       if (wasMoved) return;
 
@@ -780,10 +930,16 @@ export function DssCampus3D({
       const px = e.clientX - rect.left;
       const py = e.clientY - rect.top;
 
-      // Camera pins are explicit buttons. A drag or tap near a pin should not start playback.
       const { selectedSeg: selSeg, selectedFloor: selFloor } = stateRef.current;
-
       const { origin, dir } = unprojectRay(px, py, camRef.current, rect.width, rect.height);
+
+      // Clicking directly on a room inside the open cutaway opens that camera.
+      const roomId = pickRoom(px, py, rect.width, rect.height);
+      if (roomId) {
+        onOpenCamera(roomId);
+        return;
+      }
+
       let bestT = Infinity;
       let hitFloor: { segIndex: number; floor: number } | null = null;
       let hitSegOnly: number | null = null;
@@ -820,27 +976,56 @@ export function DssCampus3D({
         return;
       }
 
-      // Click outside buildings while focused -> back to panorama
       if (selSeg !== null && selFloor !== null) {
         onSelectFloor(-1, -1);
       }
     };
-    const onDblClick = () => {
-      const floor = displayedFloorRef.current;
-      targetCamRef.current = floor ? FOCUS_VIEW(floor.seg, floor.floor) : { ...DEFAULT_VIEW };
+    const onDblClick = (e: MouseEvent) => {
+      const rect = canvas.getBoundingClientRect();
+      const { origin, dir } = unprojectRay(e.clientX - rect.left, e.clientY - rect.top, camRef.current, rect.width, rect.height);
+      const disp = displayedFloorRef.current;
+      const planeY = disp ? FLOOR_ELEVATIONS[disp.floor - 1] + 1.2 : camRef.current.targetY;
+      if (Math.abs(dir[1]) > 1e-4) {
+        const t = (planeY - origin[1]) / dir[1];
+        if (t > 0 && t < 800) {
+          targetCamRef.current.targetX = Math.max(-150, Math.min(30, origin[0] + dir[0] * t));
+          targetCamRef.current.targetZ = Math.max(-240, Math.min(-20, origin[2] + dir[2] * t));
+        }
+      }
       scheduleDraw();
     };
     const onWheel = (e: WheelEvent) => {
       e.preventDefault();
+      const rect = canvas.getBoundingClientRect();
       const factor = e.deltaY > 0 ? 1.1 : 0.9;
-      targetCamRef.current.span = Math.max(24, Math.min(200, targetCamRef.current.span * factor));
+      const t = targetCamRef.current;
+      const oldSpan = t.span;
+      const nextSpan = Math.max(10, Math.min(260, oldSpan * factor));
+      // Zoom toward cursor: anchor world point under pointer stays put on screen.
+      const { right, up } = cameraBasis(t);
+      const scale = viewScale(t, rect.width, rect.height) || 1;
+      const u = (e.clientX - rect.left - rect.width * 0.5) / scale;
+      const v = (rect.height * 0.5 - (e.clientY - rect.top)) / scale;
+      const k = 1 - nextSpan / oldSpan;
+      t.targetX += right[0] * u * k + up[0] * v * k;
+      t.targetY = Math.max(0.5, Math.min(42, t.targetY + (right[1] * u + up[1] * v) * k));
+      t.targetZ += right[2] * u * k + up[2] * v * k;
+      t.span = nextSpan;
       scheduleDraw();
     };
     const onTouchStart = (e: TouchEvent) => {
       if (e.touches.length === 2) {
         const a = e.touches[0];
         const b = e.touches[1];
-        pinch = { dist: Math.hypot(a.clientX - b.clientX, a.clientY - b.clientY) || 1, span: targetCamRef.current.span };
+        pinch = {
+          dist: Math.hypot(a.clientX - b.clientX, a.clientY - b.clientY) || 1,
+          span: targetCamRef.current.span,
+          midX: (a.clientX + b.clientX) * 0.5,
+          midY: (a.clientY + b.clientY) * 0.5,
+          targetX: targetCamRef.current.targetX,
+          targetY: targetCamRef.current.targetY,
+          targetZ: targetCamRef.current.targetZ,
+        };
         drag = null;
       }
     };
@@ -850,7 +1035,13 @@ export function DssCampus3D({
         const a = e.touches[0];
         const b = e.touches[1];
         const d = Math.hypot(a.clientX - b.clientX, a.clientY - b.clientY) || 1;
-        targetCamRef.current.span = Math.max(24, Math.min(200, (pinch.span * pinch.dist) / d));
+        const midX = (a.clientX + b.clientX) * 0.5;
+        const midY = (a.clientY + b.clientY) * 0.5;
+        targetCamRef.current.span = Math.max(12, Math.min(260, (pinch.span * pinch.dist) / d));
+        targetCamRef.current.targetX = pinch.targetX;
+        targetCamRef.current.targetY = pinch.targetY;
+        targetCamRef.current.targetZ = pinch.targetZ;
+        applyPan(midX - pinch.midX, midY - pinch.midY);
         scheduleDraw();
       }
     };
@@ -860,6 +1051,8 @@ export function DssCampus3D({
 
     canvas.addEventListener("pointerdown", onPointerDown);
     canvas.addEventListener("pointermove", onPointerMove);
+    canvas.addEventListener("pointerleave", onPointerLeave);
+    canvas.addEventListener("contextmenu", onContextMenu);
     const cancelDrag = () => { drag = null; };
     canvas.addEventListener("pointerup", onPointerUp);
     canvas.addEventListener("pointercancel", cancelDrag);
@@ -879,6 +1072,8 @@ export function DssCampus3D({
       canvas.removeEventListener("pointercancel", cancelDrag);
       canvas.removeEventListener("pointerdown", onPointerDown);
       canvas.removeEventListener("pointermove", onPointerMove);
+      canvas.removeEventListener("pointerleave", onPointerLeave);
+      canvas.removeEventListener("contextmenu", onContextMenu);
       canvas.removeEventListener("pointerup", onPointerUp);
       canvas.removeEventListener("dblclick", onDblClick);
       canvas.removeEventListener("wheel", onWheel);
@@ -906,10 +1101,10 @@ export function DssCampus3D({
       locRef.current = null;
       lineLocRef.current = null;
     };
-  }, [contextVersion, onSelectFloor, scheduleDraw, uploadGroup]);
+  }, [contextVersion, onOpenCamera, onSelectFloor, scheduleDraw, uploadGroup]);
 
   const zoomBy = (factor: number) => {
-    targetCamRef.current.span = Math.max(24, Math.min(200, targetCamRef.current.span * factor));
+    targetCamRef.current.span = Math.max(10, Math.min(260, targetCamRef.current.span * factor));
     scheduleDraw();
   };
 
@@ -925,138 +1120,200 @@ export function DssCampus3D({
     scheduleDraw();
   };
 
+  const selectedCamLabel = hoveredCamId
+    ? shortCamName(
+        (selectedSeg !== null && selectedFloor !== null
+          ? floorGroups.get(`${SEGMENTS[selectedSeg].prefix}${FLOOR_LABELS[selectedFloor - 1]}`)?.cameras
+          : undefined)?.find((c) => c.id === hoveredCamId) || { id: hoveredCamId, org: "" },
+      )
+    : null;
+
+  const activeFloorCams =
+    selectedSeg !== null && selectedFloor !== null
+      ? floorGroups.get(`${SEGMENTS[selectedSeg].prefix}${FLOOR_LABELS[selectedFloor - 1]}`)?.cameras || []
+      : [];
+
   return (
-    <div ref={wrapRef} className="relative w-full overflow-hidden rounded-lg border border-border bg-card select-none">
-      <div className="relative h-[360px] w-full bg-muted sm:h-[500px]" style={{
-        backgroundImage: "linear-gradient(var(--c-border) 1px, transparent 1px), linear-gradient(90deg, var(--c-border) 1px, transparent 1px)",
-        backgroundSize: "24px 24px",
-      }}>
-        <canvas ref={canvasRef} className="block h-full w-full touch-none" style={{ touchAction: "none" }} />
+    <div ref={wrapRef} className="w-full overflow-hidden rounded-lg border border-border bg-card select-none">
+      <div className="grid min-w-0 lg:grid-cols-[minmax(0,1fr)_272px]">
+        <div
+          className="relative h-[440px] min-w-0 w-full bg-muted sm:h-[600px] xl:h-[700px]"
+          style={{
+            backgroundImage: "linear-gradient(var(--c-border) 1px, transparent 1px), linear-gradient(90deg, var(--c-border) 1px, transparent 1px)",
+            backgroundSize: "24px 24px",
+          }}
+        >
+          <canvas ref={canvasRef} className="block h-full w-full touch-none" style={{ touchAction: "none", cursor: hoveredCamId ? "pointer" : "grab" }} />
 
-        <div className="pointer-events-none absolute left-3 top-3 flex flex-wrap items-center gap-2 text-xs">
-          <span className="rounded-md bg-background/95 px-2.5 py-1 font-medium text-foreground shadow-sm">
-            齐盛高中 · 教学楼（一段 / 二段 / 三段）
-          </span>
-          {selectedSeg !== null && selectedFloor !== null ? (
-            <span className="rounded-md bg-primary/90 px-2.5 py-1 text-primary-foreground shadow-sm">
-              {floorLoading || floorError ? "目标楼层" : "剖视"} {SEGMENTS[selectedSeg].prefix} · {FLOOR_SHORT_LABELS[selectedFloor - 1]}
+          <div className="pointer-events-none absolute left-3 top-3 flex flex-wrap items-center gap-2 text-xs">
+            <span className="rounded-md bg-background/95 px-2.5 py-1 font-medium text-foreground shadow-sm">
+              齐盛高中 · 教学楼（一段 / 二段 / 三段）
             </span>
-          ) : (
-            <span className="rounded-md bg-background/90 px-2.5 py-1 text-muted-foreground shadow-sm">
-              点楼体立面选楼层 · 拖拽旋转 · 滚轮/双指缩放
-            </span>
-          )}
-        </div>
+            {selectedSeg !== null && selectedFloor !== null ? (
+              <span className="rounded-md bg-primary/90 px-2.5 py-1 text-primary-foreground shadow-sm">
+                {floorLoading || floorError ? "目标楼层" : "剖视"} {SEGMENTS[selectedSeg].prefix} · {FLOOR_SHORT_LABELS[selectedFloor - 1]}
+              </span>
+            ) : null}
+            {selectedCamLabel ? (
+              <span className="rounded-md border border-[#2563eb]/40 bg-[#eff6ff] px-2.5 py-1 font-semibold text-[#1d4ed8] shadow-sm">
+                {selectedCamLabel} · 点击直接看直播
+              </span>
+            ) : null}
+          </div>
 
-        <div className="absolute right-3 top-3 flex flex-col gap-1.5">
-          <Button variant="outline" size="icon-sm" aria-label="放大视角" className="bg-background/95" onClick={() => zoomBy(0.8)}>
-            <Plus className="size-4" />
-          </Button>
-          <Button variant="outline" size="icon-sm" aria-label="缩小视角" className="bg-background/95" onClick={() => zoomBy(1.25)}>
-            <Minus className="size-4" />
-          </Button>
-          <Button variant="outline" size="icon-sm" aria-label="复位视角" className="bg-background/95" onClick={resetView}>
-            <RotateCcw className="size-4" />
-          </Button>
-        </div>
+          <div className="pointer-events-none absolute bottom-2.5 left-3 hidden max-w-[calc(100%-90px)] rounded bg-background/85 px-2 py-1 text-[11px] text-muted-foreground sm:block">
+            {selectedSeg !== null && selectedFloor !== null
+              ? "悬停教室发光 · 点击教室看直播 · 左键旋转 · 右键/Shift拖拽平移 · 滚轮朝光标缩放 · 双击移动视角中心"
+              : "左键旋转 · 右键/Shift拖拽平移 · 滚轮朝光标缩放 · 双击模型移动视角中心"}
+          </div>
 
-        {!glError && modelReady
-          ? labels.map((l) => (
-              <button
-                key={l.key}
-                type="button"
-                onClick={() => {
-                  if ((l.kind === "room" || l.kind === "public") && l.camId) {
-                    onOpenCamera(l.camId);
-                  } else if (l.kind === "segment") {
-                    onSelectFloor(l.segIndex, selectedFloor ?? 1);
-                  }
-                }}
-                style={{
-                  left: `${Math.round(l.x)}px`,
-                  top: `${Math.round(l.y)}px`,
-                  transform: "translate(-50%, -50%)",
-                  borderColor: l.kind === "segment" ? SEGMENTS[l.segIndex].accent : l.kind === "room" ? "#1d4ed8" : "#64748b",
-                  backgroundColor: l.kind === "segment" ? "#ffffff" : l.kind === "room" ? "#2563eb" : "#475569",
-                  color: l.kind === "segment" ? undefined : "#ffffff",
-                }}
-                className={cn(
-                  "absolute z-10 flex flex-col items-center whitespace-nowrap rounded-md border px-2 py-0.5 shadow-md transition-colors",
-                  l.kind === "segment" ? "text-xs font-semibold hover:bg-muted" : "text-xs hover:bg-[#1d4ed8]",
-                )}
-              >
-                <span
-                  style={l.kind === "segment" ? { color: SEGMENTS[l.segIndex].accent } : undefined}
-                  className="leading-tight font-medium"
+          <div className="absolute right-3 top-3 flex flex-col gap-1.5">
+            <Button variant="outline" size="icon-sm" aria-label="放大视角" className="bg-background/95" onClick={() => zoomBy(0.8)}>
+              <Plus className="size-4" />
+            </Button>
+            <Button variant="outline" size="icon-sm" aria-label="缩小视角" className="bg-background/95" onClick={() => zoomBy(1.25)}>
+              <Minus className="size-4" />
+            </Button>
+            <Button variant="outline" size="icon-sm" aria-label="复位视角" className="bg-background/95" onClick={resetView} title="复位视角与中心">
+              <RotateCcw className="size-4" />
+            </Button>
+          </div>
+
+          {!glError && modelReady
+            ? labels.map((l) => (
+                <button
+                  key={l.key}
+                  type="button"
+                  onClick={() => onSelectFloor(l.segIndex, selectedFloor ?? 1)}
+                  style={{
+                    left: `${Math.round(l.x)}px`,
+                    top: `${Math.round(l.y)}px`,
+                    transform: "translate(-50%, -50%)",
+                    borderColor: SEGMENTS[l.segIndex].accent,
+                    backgroundColor: "#ffffff",
+                  }}
+                  className="absolute z-10 flex flex-col items-center whitespace-nowrap rounded-md border px-2 py-0.5 text-xs font-semibold shadow-md transition-colors hover:bg-muted"
                 >
-                  {l.text}
-                </span>
-                {l.kind === "segment" ? (
+                  <span className="leading-tight font-medium" style={{ color: SEGMENTS[l.segIndex].accent }}>
+                    {l.text}
+                  </span>
                   <span className="text-[10px] leading-tight text-muted-foreground">{l.sub}</span>
-                ) : null}
-              </button>
-            ))
-          : null}
+                </button>
+              ))
+            : null}
 
-        {glError ? (
-          <div className="absolute inset-x-4 bottom-4 flex flex-wrap items-center justify-center gap-2 rounded-md border border-border bg-background p-3 text-xs" role="status">
-            {glError}
-            {!glRef.current?.isContextLost() ? <Button size="sm" variant="outline" onClick={() => setContextVersion((v) => v + 1)}>重试模型</Button> : null}
-          </div>
-        ) : null}
-        {!modelReady && !glError ? (
-          <div className="absolute inset-0 flex items-center justify-center text-sm text-muted-foreground">正在加载教学楼 3D 模型…</div>
-        ) : null}
-        {modelReady && floorError ? (
-          <div className="absolute bottom-3 left-3 flex items-center gap-2 rounded-md border border-border bg-background p-2 text-xs" role="status">
-            本层室内模型加载失败
-            <Button size="xs" variant="outline" onClick={() => setFloorRetry((v) => v + 1)}>重新加载</Button>
-          </div>
-        ) : null}
-        {modelReady && floorLoading && selectedSeg !== null && selectedFloor !== null ? (
-          <div className="pointer-events-none absolute left-3 top-14 rounded-md bg-background/95 px-3 py-1.5 text-xs text-foreground shadow">
-            正在加载本层室内与课桌椅模型…
-          </div>
-        ) : null}
-      </div>
-
-      <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border bg-card px-3 py-2.5">
-        <div className="flex flex-wrap items-center gap-2">
-          <Button size="sm" variant={selectedSeg === null ? "default" : "outline"} onClick={backToOverview}>
-            全景
-          </Button>
-          {SEGMENTS.map((seg) => (
-            <div key={seg.prefix} className="flex items-center rounded-md border border-border bg-card p-0.5">
-              <button
-                type="button"
-                onClick={() => onSelectFloor(seg.segIndex, selectedSeg === seg.segIndex && selectedFloor ? selectedFloor : 1)}
-                className="px-2 py-1 text-xs font-semibold"
-                style={{ color: seg.accent }}
-              >
-                {seg.prefix}
-              </button>
-              {[1, 2, 3, 4, 5].map((f) => {
-                const active = selectedSeg === seg.segIndex && selectedFloor === f;
-                return (
-                  <button
-                      key={f}
-                      type="button"
-                      aria-label={`${seg.prefix} ${f}F`}
-                      aria-pressed={active}
-                      onClick={() => onSelectFloor(seg.segIndex, f)}
-                    className={cn(
-                      "rounded px-2 py-1 text-xs transition-colors",
-                      active ? "bg-foreground font-semibold text-background" : "text-muted-foreground hover:bg-muted",
-                    )}
-                  >
-                    {f}F
-                  </button>
-                );
-              })}
+          {glError ? (
+            <div className="absolute inset-x-4 bottom-4 flex flex-wrap items-center justify-center gap-2 rounded-md border border-border bg-background p-3 text-xs" role="status">
+              {glError}
+              {!glRef.current?.isContextLost() ? <Button size="sm" variant="outline" onClick={() => setContextVersion((v) => v + 1)}>重试模型</Button> : null}
             </div>
-          ))}
+          ) : null}
+          {!modelReady && !glError ? (
+            <div className="absolute inset-0 flex items-center justify-center text-sm text-muted-foreground">正在加载教学楼 3D 模型…</div>
+          ) : null}
+          {modelReady && floorError ? (
+            <div className="absolute bottom-8 left-3 flex items-center gap-2 rounded-md border border-border bg-background p-2 text-xs" role="status">
+              本层室内模型加载失败
+              <Button size="xs" variant="outline" onClick={() => setFloorRetry((v) => v + 1)}>重新加载</Button>
+            </div>
+          ) : null}
+          {modelReady && floorLoading && selectedSeg !== null && selectedFloor !== null ? (
+            <div className="pointer-events-none absolute left-3 top-14 rounded-md bg-background/95 px-3 py-1.5 text-xs text-foreground shadow">
+              正在加载本层室内与课桌椅模型…
+            </div>
+          ) : null}
         </div>
-        <span className="hidden text-xs text-muted-foreground lg:inline">真实建模精细还原 · 含教室课桌椅黑板与内部楼梯 · 西侧连廊串联三段</span>
+
+        <aside className="flex max-h-[700px] min-w-0 flex-col gap-3 overflow-y-auto border-t border-border bg-card p-3 lg:border-l lg:border-t-0">
+          <div className="flex items-center justify-between">
+            <span className="text-xs font-semibold text-foreground">楼层导览</span>
+            <Button size="sm" variant={selectedSeg === null ? "default" : "outline"} className="h-7 px-2.5 text-xs" onClick={backToOverview}>
+              全景
+            </Button>
+          </div>
+
+          <div className="space-y-2">
+            {SEGMENTS.map((seg) => {
+              const segActive = selectedSeg === seg.segIndex;
+              return (
+                <div key={seg.prefix} className="rounded-md border border-border bg-background p-2">
+                  <div className="mb-1.5 flex items-center justify-between">
+                    <span className="text-xs font-semibold" style={{ color: seg.accent }}>{seg.prefix}</span>
+                    <span className="text-[10px] text-muted-foreground">{seg.desc}</span>
+                  </div>
+                  <div className="grid grid-cols-5 gap-1">
+                    {[1, 2, 3, 4, 5].map((f) => {
+                      const active = segActive && selectedFloor === f;
+                      const hasCams = (floorGroups.get(`${seg.prefix}${FLOOR_LABELS[f - 1]}`)?.cameras.length || 0) > 0;
+                      return (
+                        <button
+                          key={f}
+                          type="button"
+                          aria-label={`${seg.prefix} ${f}F`}
+                          aria-pressed={active}
+                          onClick={() => onSelectFloor(seg.segIndex, f)}
+                          className={cn(
+                            "rounded py-1.5 text-xs transition-colors",
+                            active
+                              ? "bg-foreground font-semibold text-background"
+                              : hasCams
+                                ? "bg-muted/70 text-foreground hover:bg-muted"
+                                : "text-muted-foreground hover:bg-muted",
+                          )}
+                        >
+                          {f}F
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+
+          {selectedSeg !== null && selectedFloor !== null ? (
+            <div className="space-y-1.5 border-t border-border pt-2.5">
+              <div className="flex items-center justify-between text-xs">
+                <span className="font-medium">
+                  {SEGMENTS[selectedSeg].prefix} {FLOOR_SHORT_LABELS[selectedFloor - 1]} 机位
+                </span>
+                <span className="text-muted-foreground">{activeFloorCams.length} 路</span>
+              </div>
+              <p className="text-[11px] leading-relaxed text-muted-foreground">悬停列表可同步点亮 3D 教室，点击播放。</p>
+              <div className="space-y-1">
+                {activeFloorCams.map((cam) => {
+                  const isHover = hoveredCamId === cam.id;
+                  return (
+                    <button
+                      key={cam.id}
+                      type="button"
+                      onMouseEnter={() => setHoveredCamId(cam.id)}
+                      onMouseLeave={() => setHoveredCamId((prev) => (prev === cam.id ? null : prev))}
+                      onClick={() => onOpenCamera(cam.id)}
+                      style={
+                        isHover
+                          ? { borderColor: "#2563eb", backgroundColor: "#eff6ff", boxShadow: "0 0 0 1px rgba(37,99,235,0.25)" }
+                          : undefined
+                      }
+                      className="flex w-full items-center gap-2 rounded-md border border-border bg-background px-2 py-1.5 text-left text-xs transition-colors hover:border-[#2563eb]"
+                    >
+                      <Cctv className="size-3.5 shrink-0 text-muted-foreground" />
+                      <span className="min-w-0 flex-1 truncate font-medium">{shortCamName(cam)}</span>
+                      <Play className="size-3 shrink-0 text-muted-foreground" />
+                    </button>
+                  );
+                })}
+                {activeFloorCams.length === 0 ? (
+                  <p className="py-1 text-[11px] text-muted-foreground">本层暂无已接入的监控通道</p>
+                ) : null}
+              </div>
+            </div>
+          ) : (
+            <p className="rounded-md bg-muted/60 px-2.5 py-2 text-[11px] leading-relaxed text-muted-foreground">
+              点击右侧 1F~5F 或在模型上点选楼层进入剖视；剖开后无需看房间号标签，鼠标悬停哪间哪间发光，点击即可打开对应监控。
+            </p>
+          )}
+        </aside>
       </div>
     </div>
   );

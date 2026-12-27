@@ -319,7 +319,8 @@ def test_streamhub_mp4_argv_all_str_and_pumps_fmp4(monkeypatch, tmp_path) -> Non
             chunks.append(item)
         blob = b"".join(chunks)
         assert b"moov" in blob and b"mdat" in blob
-        assert captured and "fps=15,scale=854:-2" in captured[0]
+        assert captured and "fps=12,scale=640:-2" in captured[0]
+        assert "-maxrate" in captured[0]
         # Regression: -an must appear BEFORE -i so ffmpeg drops phantom AAC input
         # instead of blocking fMP4 output on audio DTS; -force_key_frames bounds fragments.
         first_i = captured[0].index("-i")
@@ -501,3 +502,20 @@ def test_pool_partial_refresh_never_wipes_full_cache(monkeypatch, tmp_path) -> N
     monkeypatch.setattr(pool, "start_keepalive", lambda: None)
     got = asyncio.run(pool.list_channels(force=True))
     assert len(got) == 2, f"partial refresh must not shrink list: {got}"
+
+
+def test_merge_relay_cameras_keeps_local_names_and_full_groups() -> None:
+    from observatory.console import dss as dss_mod
+
+    local = [
+        {"id": "1000043$1$0$0", "name": "1-301", "group": "一段三楼", "org": "1段", "org_path": "一段三楼 · 1段"},
+        {"id": "1000039$1$0$0", "name": "1-201", "group": "一段二楼", "org": "1段", "org_path": "一段二楼 · 1段"},
+    ]
+    relay = [
+        {"id": "1000043$1$0$0", "name": "1000043$1$0$0", "group": "一段三楼", "org": "1000043$1$0$0"},
+    ]
+    merged = dss_mod._merge_relay_cameras(local, relay)
+    assert len(merged) == 2
+    assert merged[0]["name"] == "1-301"
+    assert merged[1]["name"] == "1-201"
+    assert all("$" not in c["name"] for c in merged)

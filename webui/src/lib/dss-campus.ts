@@ -231,6 +231,77 @@ export function roomBayFromName(cam: DssCamLike): number | null {
  * CLASSROOM_X is ordered west -> east, so bay b maps to index (5 - b).
  * Corridor/public cameras sit along the north-side corridor line.
  */
+export interface RoomBox {
+  camId: string;
+  bay: number;
+  min: [number, number, number];
+  max: [number, number, number];
+}
+
+/**
+ * Axis-aligned interior volume per camera room used for hover glow and picking.
+ * South classroom bays span from the south facade inner face (~southZ-0.55) to the
+ * corridor partition wall (~southZ-7.4, measured at z=-75.6 in QSCN interiors).
+ */
+export function roomBoxesForFloor(segIndex: number, floor: number, cams: DssCamLike[]): RoomBox[] {
+  const seg = SEGMENTS[segIndex] || SEGMENTS[0];
+  const xs = CLASSROOM_X[segIndex] || CLASSROOM_X[0];
+  const elev = FLOOR_ELEVATIONS[floor - 1] ?? 0.61;
+  const cut = FLOOR_CUT_Y[floor - 1] ?? 3.46;
+  const yMin = elev + 0.08;
+  const yMax = cut - 0.14;
+  const zSouthIn = seg.southZ - 0.55;
+  const zCorridor = seg.southZ - 7.4;
+  let overflow = 0;
+  return cams.map((c) => {
+    const bay = roomBayFromName(c);
+    if (bay !== null) {
+      const idx = Math.max(0, Math.min(xs.length - 1, 5 - bay));
+      const xMin = idx === 0 ? xs[0] - 3.6 : (xs[idx - 1] + xs[idx]) * 0.5 + 0.08;
+      const xMax = idx === xs.length - 1 ? xs[idx] + 3.6 : (xs[idx] + xs[idx + 1]) * 0.5 - 0.08;
+      return { camId: c.id, bay, min: [xMin, yMin, zCorridor], max: [xMax, yMax, zSouthIn] };
+    }
+    const spread = (overflow % 5) - 2;
+    const row = Math.floor(overflow / 5);
+    overflow++;
+    const cx = -51 + spread * 8.0;
+    const cz = seg.northZ + 3.6 - row * 1.2;
+    return {
+      camId: c.id,
+      bay: 0,
+      min: [cx - 3.6, yMin, cz - 1.4],
+      max: [cx + 3.6, yMax, cz + 1.4],
+    };
+  });
+}
+
+export function roomBoxAtRay(
+  boxes: RoomBox[],
+  origin: [number, number, number],
+  dir: [number, number, number],
+): { box: RoomBox; t: number } | null {
+  let best: { box: RoomBox; t: number } | null = null;
+  for (const box of boxes) {
+    let tmin = -Infinity;
+    let tmax = Infinity;
+    let ok = true;
+    for (let i = 0; i < 3; i++) {
+      const d = dir[i] || 1e-9;
+      let t1 = (box.min[i] - origin[i]) / d;
+      let t2 = (box.max[i] - origin[i]) / d;
+      if (t1 > t2) { const tmp = t1; t1 = t2; t2 = tmp; }
+      if (t1 > tmin) tmin = t1;
+      if (t2 < tmax) tmax = t2;
+      if (tmin > tmax) { ok = false; break; }
+    }
+    if (ok && tmax >= 0) {
+      const t = tmin >= 0 ? tmin : tmax;
+      if (!best || t < best.t) best = { box, t };
+    }
+  }
+  return best;
+}
+
 export function roomAnchorsForFloor(segIndex: number, floor: number, cams: DssCamLike[]): RoomAnchor[] {
   const seg = SEGMENTS[segIndex];
   const xs = CLASSROOM_X[segIndex] || CLASSROOM_X[0];
