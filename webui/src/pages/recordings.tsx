@@ -370,13 +370,21 @@ export function RecordingsPage() {
   const activeTasks = tasks.filter((t) => t.running);
   const doneTasks = tasks.filter((t) => !t.running && (t.state === "done" || t.state === "error"));
   const totalLocal = files.reduce((s, f) => s + (f.size_bytes || 0), 0);
+  const selectedNames = useMemo(
+    () =>
+      [...selected]
+        .map((id) => cameras.find((c) => c.id === id))
+        .filter((c): c is DssCamLike => Boolean(c))
+        .map((c) => shortCamName(c)),
+    [selected, cameras],
+  );
 
   return (
     <div className="space-y-4">
       <PageHeader
         title="录制中心"
         eyebrow="服务器后台录制"
-        description="和视频监控同一套楼层平面 / 3D 导览 / 分组卡片选通道：点房间就是选中/取消，反复点不影响正在录的。选好画质、时长（或预约），下方实时估算文件大小；WebDAV 配置在本页底部（仅管理员）。"
+        description="三步新建录制：① 在下方点选要录的监控（可多选、整层全选）→ ② 设画质/时长/音频（可预约）→ ③ 点底部按钮开始。录制在服务器后台进行，关掉网页也继续；WebDAV 配置在本页底部（仅管理员）。"
         actions={
           <>
             <div className="flex rounded-lg border border-border bg-card p-1">
@@ -425,12 +433,19 @@ export function RecordingsPage() {
       {errMsg ? <p className="text-xs" style={{ color: "#dc2626" }} role="alert">{errMsg}</p> : null}
       {msg ? <p className="text-xs text-muted-foreground" role="status">{msg}</p> : null}
 
-      {/* 新建录制 */}
+      {/* 新建录制：① 选通道 → ② 参数 → ③ 确认开始 */}
       <section className="rounded-xl border border-border bg-card p-3 sm:p-4 space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <h2 className="text-sm font-semibold">新建录制任务</h2>
-          <span className="text-xs text-muted-foreground">已选 {selected.size} 路</span>
+          <span className="text-xs text-muted-foreground">
+            第一步：选监控（点房间/卡片即选中，再点取消）· 已选 {selected.size} 路
+          </span>
         </div>
+        {selected.size === 0 ? (
+          <p className="rounded-md border border-dashed border-border px-3 py-2 text-xs text-muted-foreground">
+            还没选通道：先在下面点至少一路监控（可多选），选好后到「第二步」设画质时长，最后点底部按钮开始。
+          </p>
+        ) : null}
 
         <div className="relative">
           <Search className="pointer-events-none absolute left-2.5 top-1/2 size-4 -translate-y-1/2 text-muted-foreground" />
@@ -496,6 +511,7 @@ export function RecordingsPage() {
                   onOpenCamera={toggleCam}
                   selectedCams={selected}
                   onToggleCamera={toggleCam}
+                  pickMode
                 />
               </Suspense>
             ) : null}
@@ -668,7 +684,9 @@ export function RecordingsPage() {
           </div>
         ) : null}
 
-        <div className="flex flex-wrap items-start gap-x-10 gap-y-4 border-t border-border pt-3">
+        <div className="border-t border-border pt-3">
+          <h3 className="mb-3 text-sm font-semibold">第二步：设画质、时长与音频（可预约）</h3>
+          <div className="flex flex-wrap items-start gap-x-10 gap-y-4">
           <fieldset className="space-y-1.5">
             <legend className="text-xs font-medium text-muted-foreground">画质</legend>
             <div className="flex gap-1.5">
@@ -688,7 +706,6 @@ export function RecordingsPage() {
                 </button>
               ))}
             </div>
-            <p className="text-[11px] text-muted-foreground">{estimate != null ? `预估约 ${fmtSize(estimate)}` : "不限时长按每小时累计"}</p>
           </fieldset>
 
           <fieldset className="space-y-1.5">
@@ -750,32 +767,41 @@ export function RecordingsPage() {
               <p className="text-[11px] text-muted-foreground">勾选后到点自动开录，最多提前 30 天</p>
             )}
           </div>
+          </div>
         </div>
 
-        <div className="flex flex-wrap items-center gap-3 rounded-lg border border-border bg-muted/40 px-3 py-2 text-xs">
-          <span className="inline-flex items-center gap-1.5">
-            <Clock3 className="size-3.5" />
-            预估文件大小：
-            <strong className="text-foreground">{estimate != null ? fmtSize(estimate) : "不限时长（约 " + fmtSize(estimateBytes(quality, 3600, withAudio, storage?.profiles) ?? 0) + "/小时）"}</strong>
-            {selected.size > 1 ? <span className="text-muted-foreground">× {selected.size} 路 ≈ {estimate != null ? fmtSize(estimate * selected.size) : "…"}</span> : null}
-          </span>
-          {diskWarn ? (
-            <span style={{ color: "#dc2626" }}>预估超过磁盘剩余空间，请缩短时长或选 720p</span>
-          ) : storage ? (
-            <span className="text-muted-foreground">磁盘剩余 {fmtSize(storage.free_bytes)}</span>
-          ) : null}
-        </div>
-
-        <div className="flex flex-wrap items-center gap-2">
-          <Button size="sm" onClick={() => void start()} disabled={!canStart}>
+        <div className="flex flex-wrap items-center gap-3 border-t border-border pt-3">
+          <div className="min-w-0 flex-1">
+            <h3 className="text-sm font-semibold">第三步：确认开始</h3>
+            <p className="mt-0.5 truncate text-xs text-muted-foreground">
+              {selected.size === 0
+                ? "还没选通道，点上面任意一路监控即可（可多选/整层全选）。"
+                : `${selectedNames.length > 0 ? selectedNames.join("、") : `${selected.size} 路监控`} · ${quality === "1080p" ? "1080p 高清" : "720p"} · ${fmtDur(durationS)} · ${withAudio ? "含音频" : "无音频"}${scheduled && startAtMs != null ? ` · ${fmtTime(startAtMs)} 预约` : ""}`}
+            </p>
+            <p className="mt-0.5 flex flex-wrap items-center gap-x-3 gap-y-0.5 text-xs text-muted-foreground">
+              <span className="inline-flex items-center gap-1.5">
+                <Clock3 className="size-3.5" />
+                预估大小：
+                <strong className="text-foreground">{estimate != null ? fmtSize(estimate) : "不限时长（约 " + fmtSize(estimateBytes(quality, 3600, withAudio, storage?.profiles) ?? 0) + "/小时）"}</strong>
+                {selected.size > 1 ? <span>× {selected.size} 路 ≈ {estimate != null ? fmtSize(estimate * selected.size) : "…"}</span> : null}
+              </span>
+              {diskWarn ? (
+                <span style={{ color: "#dc2626" }}>预估超过磁盘剩余，请缩短时长或选 720p</span>
+              ) : storage ? (
+                <span>磁盘剩余 {fmtSize(storage.free_bytes)}</span>
+              ) : null}
+            </p>
+          </div>
+          <Button onClick={() => void start()} disabled={!canStart}>
             {scheduled ? <CalendarClock className="size-4" /> : <Circle className="size-4 fill-current" />}
             {starting ? "提交中…" : scheduled ? `预约 ${selected.size} 路录制` : `开始录制 ${selected.size} 路`}
           </Button>
-          {!canStart && selected.size === 0 ? <span className="text-xs text-muted-foreground">先勾选至少一路监控</span> : null}
+        </div>
+        <div className="flex flex-wrap items-center gap-2">
           {scheduled && startAtMs != null && nowMs != null && startAtMs <= nowMs - 60_000 ? (
             <span className="text-xs" style={{ color: "#dc2626" }}>预约时间已过去，请改晚一点</span>
           ) : null}
-          <span className="text-xs text-muted-foreground">录制在服务器后台进行，不占用你的网络上传</span>
+          <span className="text-xs text-muted-foreground">录制在服务器后台进行，不占用你的网络上传，关掉网页也继续。</span>
         </div>
       </section>
 

@@ -66,6 +66,8 @@ interface DssCampus3DProps {
   /** Multi-select recording mode: room clicks toggle instead of opening. */
   selectedCams?: Set<string>;
   onToggleCamera?: (camId: string) => void;
+  /** Recording page: hints say "click to select" instead of "click to watch". */
+  pickMode?: boolean;
 }
 
 const INTERIOR_KEYS = ["south", "middle", "north"] as const;
@@ -367,6 +369,7 @@ export function DssCampus3D({
   onOpenCamera,
   selectedCams,
   onToggleCamera,
+  pickMode = false,
 }: DssCampus3DProps) {
   const pickRef = useRef<{ selected: Set<string> | undefined; toggle: ((id: string) => void) | undefined }>({ selected: selectedCams, toggle: onToggleCamera });
   pickRef.current = { selected: selectedCams, toggle: onToggleCamera };
@@ -1166,14 +1169,16 @@ export function DssCampus3D({
             ) : null}
             {selectedCamLabel ? (
               <span className="rounded-md border border-[#2563eb]/40 bg-[#eff6ff] px-2.5 py-1 font-semibold text-[#1d4ed8] shadow-sm">
-                {selectedCamLabel} · 点击直接看直播
+                {selectedCamLabel} · {pickMode ? "点击选中这一路录制" : "点击直接看直播"}
               </span>
             ) : null}
           </div>
 
           <div className="pointer-events-none absolute bottom-2.5 left-3 hidden max-w-[calc(100%-90px)] rounded bg-background/85 px-2 py-1 text-[11px] text-muted-foreground sm:block">
             {selectedSeg !== null && selectedFloor !== null
-              ? "悬停教室发光 · 点击教室看直播 · 左键旋转 · 右键/Shift拖拽平移 · 滚轮朝光标缩放 · 双击移动视角中心"
+              ? pickMode
+                ? "悬停教室发光 · 点击教室选中/取消录制 · 左键旋转 · 右键/Shift拖拽平移 · 滚轮朝光标缩放 · 双击移动视角中心"
+                : "悬停教室发光 · 点击教室看直播 · 左键旋转 · 右键/Shift拖拽平移 · 滚轮朝光标缩放 · 双击移动视角中心"
               : "左键旋转 · 右键/Shift拖拽平移 · 滚轮朝光标缩放 · 双击模型移动视角中心"}
           </div>
 
@@ -1289,7 +1294,9 @@ export function DssCampus3D({
                 </span>
                 <span className="text-muted-foreground">{activeFloorCams.length} 路</span>
               </div>
-              <p className="text-[11px] leading-relaxed text-muted-foreground">悬停列表可同步点亮 3D 教室，点击播放。</p>
+              <p className="text-[11px] leading-relaxed text-muted-foreground">
+                {pickMode ? "悬停列表可同步点亮 3D 教室，点击这一项即选中/取消录制。" : "悬停列表可同步点亮 3D 教室，点击播放。"}
+              </p>
               <div className="space-y-1">
                 {activeFloorCams.map((cam) => {
                   const isHover = hoveredCamId === cam.id;
@@ -1299,7 +1306,7 @@ export function DssCampus3D({
                       type="button"
                       onMouseEnter={() => setHoveredCamId(cam.id)}
                       onMouseLeave={() => setHoveredCamId((prev) => (prev === cam.id ? null : prev))}
-                      onClick={() => onOpenCamera(cam.id)}
+                      onClick={() => (onToggleCamera ? onToggleCamera(cam.id) : onOpenCamera(cam.id))}
                       style={
                         isHover
                           ? { borderColor: "#2563eb", backgroundColor: "#eff6ff", boxShadow: "0 0 0 1px rgba(37,99,235,0.25)" }
@@ -1309,7 +1316,13 @@ export function DssCampus3D({
                     >
                       <Cctv className="size-3.5 shrink-0 text-muted-foreground" />
                       <span className="min-w-0 flex-1 truncate font-medium">{shortCamName(cam)}</span>
-                      <Play className="size-3 shrink-0 text-muted-foreground" />
+                      {onToggleCamera ? (
+                        <span className={cn("shrink-0 text-[11px]", selectedCams?.has(cam.id) ? "font-medium text-primary" : "text-muted-foreground")}>
+                          {selectedCams?.has(cam.id) ? "已选" : "选择"}
+                        </span>
+                      ) : (
+                        <Play className="size-3 shrink-0 text-muted-foreground" />
+                      )}
                     </button>
                   );
                 })}
@@ -1320,7 +1333,9 @@ export function DssCampus3D({
             </div>
           ) : (
             <p className="rounded-md bg-muted/60 px-2.5 py-2 text-[11px] leading-relaxed text-muted-foreground">
-              点击右侧 1F~5F 或在模型上点选楼层进入剖视；剖开后无需看房间号标签，鼠标悬停哪间哪间发光，点击即可打开对应监控。
+              {pickMode
+                ? "点击右侧 1F~5F 或在模型上点选楼层进入剖视；剖开后鼠标悬停哪间哪间发光，点击即选中/取消这一路录制。"
+                : "点击右侧 1F~5F 或在模型上点选楼层进入剖视；剖开后无需看房间号标签，鼠标悬停哪间哪间发光，点击即可打开对应监控。"}
             </p>
           )}
         </aside>
