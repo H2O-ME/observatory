@@ -47,6 +47,9 @@ def test_remote_hub_broadcasts_init_then_media_and_orders() -> None:
         def send_json(self, m):
             self.sent.append(m)
 
+        def send_stream_cmd(self, cmd, cid, mode, q):
+            self.sent.append({"cmd": cmd, "cid": cid, "mode": mode, "q": q})
+
         def _register(self, h):
             self.hubs[h.key] = h
 

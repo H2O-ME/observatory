@@ -86,9 +86,9 @@ class RemoteHub:
             self._idle = None
         if self.task is not None and not self.task.done():
             self.task.cancel()
-        # Tell school agent we no longer need this stream.
+        # Tell school agent we no longer need this stream (pinned to same lane).
         if self.mgr.online:
-            self.mgr.send_json({"cmd": "stop", "cid": self.cid, "mode": self.mode, "q": self.quality})
+            self.mgr.send_stream_cmd("stop", self.cid, self.mode, self.quality)
         self.mgr._forget(self)
 
     def feed(self, kind: int, payload: bytes) -> None:
@@ -148,7 +148,7 @@ class RemoteHub:
 
     async def _run(self) -> None:
         self.mgr._register(self)
-        self.mgr.send_json({"cmd": "start", "cid": self.cid, "mode": self.mode, "q": self.quality})
+        self.mgr.send_stream_cmd("start", self.cid, self.mode, self.quality)
         # Watchdog: fail hub if school side cannot start within 25s or stalls >25s.
         try:
             while True:
@@ -166,7 +166,7 @@ class RemoteHub:
             raise
         finally:
             if self.mgr.online:
-                self.mgr.send_json({"cmd": "stop", "cid": self.cid, "mode": self.mode, "q": self.quality})
+                self.mgr.send_stream_cmd("stop", self.cid, self.mode, self.quality)
             self.mgr._forget(self)
             self.subs.clear()
 
@@ -195,6 +195,22 @@ class RelayManager:
         _idx, ws = lanes[self._rr_counter % len(lanes)]
         with contextlib.suppress(Exception):
             asyncio.get_running_loop().create_task(self._safe_send(ws, json.dumps(msg)))
+
+    def send_stream_cmd(self, cmd: str, cid: str, mode: str, quality: str) -> None:
+        """Send start/stop for a stream to a deterministic lane.
+
+        With two school agents (SEEWO + class-8) both connected, start and stop
+        must reach the SAME agent; round-robin would leak ffmpeg processes.
+        """
+        if not self.lanes:
+            return
+        lanes = sorted(self.lanes.items())
+        h = 0
+        for b in f"{cid}|{mode}|{quality}".encode():
+            h = (h * 31 + b) & 0x7FFFFFFF
+        _idx, ws = lanes[h % len(lanes)]
+        with contextlib.suppress(Exception):
+            asyncio.get_running_loop().create_task(self._safe_send(ws, json.dumps({"cmd": cmd, "cid": cid, "mode": mode, "q": quality})))
 
     @staticmethod
     async def _safe_send(ws: WebSocket, text: str) -> None:
@@ -306,6 +322,7 @@ async def relay_ingest_ws(websocket: WebSocket) -> None:
                             manager.accounts = accts
                     elif t == "channels":
                         cams = obj.get("cameras") or []
+                        log.info("dss relay received channels list count=%s", len(cams) if isinstance(cams, list) else -1)
                         if isinstance(cams, list) and cams:
                             manager.cameras_cache = cams
                             pending = list(manager._pending_channel_futs)
