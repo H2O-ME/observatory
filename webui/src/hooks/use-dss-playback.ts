@@ -121,6 +121,7 @@ export function useDssVideo({ videoRef, url, onUnsupported }: {
       socket.binaryType = "arraybuffer";
       let buffer: SourceBuffer | undefined;
       let mime: string | undefined;
+      let initAppended = false;
       let ended = false;
       let playing = false;
       let lastProgress = performance.now();
@@ -212,8 +213,11 @@ export function useDssVideo({ videoRef, url, onUnsupported }: {
         const chunk = ev.data as ArrayBuffer;
         if (chunk.byteLength === 0) return;
         if (firstBoxType(chunk) === "ftyp") {
-          // Never append a second init segment into an already-open SourceBuffer.
-          if (mime) return;
+          // The FIRST ftyp+moov init segment MUST be appended so MSE gets avcC (SPS/PPS)
+          // decoder config; dropping it leaves SourceBuffer with moof-only data that
+          // never decodes a frame. Only drop repeat headers after init was appended.
+          if (initAppended) return;
+          initAppended = true;
         }
         pending.push(chunk);
         // Backpressure: NEVER slice arbitrary mid-GOP fragments (breaks reference
