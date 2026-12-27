@@ -59,6 +59,11 @@ def test_recorder_lifecycle_writes_and_lists_files(tmp_path: Path, monkeypatch) 
 
     async def run() -> None:
         mgr = rec.DssRecorderManager()
+
+        async def _noop_worker() -> None:
+            await asyncio.Event().wait()
+
+        mgr._run_remux_worker = _noop_worker  # type: ignore[method-assign]
         s = SimpleNamespace(data_dir=tmp_path)
         mgr.init(s, {"1000043$1$0$0": "1-301"})
         t = mgr.start("1000043$1$0$0", "1-301")
@@ -109,5 +114,51 @@ def test_manager_rejects_bad_cid(tmp_path: Path) -> None:
         with pytest.raises(ValueError):
             mgr.start("../evil", "x")
         await mgr.close()
+
+    asyncio.run(run())
+
+
+def test_webdav_config_validation_and_local_removal(tmp_path: Path, monkeypatch) -> None:
+    from observatory.console import dss_webdav as wd
+
+    monkeypatch.setattr(wd.socket, "getaddrinfo", lambda *_a, **_k: [(2, 1, 6, "", ("93.184.216.34", 443))])
+    with pytest.raises(ValueError):
+        wd.validate_webdav_url("http://localhost/webdav", False)
+    with pytest.raises(ValueError):
+        wd.validate_webdav_url("http://169.254.169.254/latest", True)
+    with pytest.raises(ValueError):
+        wd.validate_webdav_url("http://10.0.0.5:5005/dav", False)
+    assert wd.validate_webdav_url("http://10.0.0.5:5005/dav/", True) == "http://10.0.0.5:5005/dav"
+
+    root = tmp_path / "rec"
+    root.mkdir()
+    store = wd.WebDavStorage(root)
+    cfg = store.update_config(
+        {"enabled": True, "url": "https://93.184.216.34/dav", "username": "u", "password": "p", "remote_dir": "../share//a"}
+    )
+    assert cfg["remote_dir"] == "share/a"
+    assert cfg["has_password"] is True
+    assert "password" not in cfg
+
+    fname = "1700000000000_1000043-1-0-0.mp4"
+    fpath = root / fname
+    fpath.write_bytes(b"\x00" * 4096)
+
+    async def fake_upload(p: Path) -> bool:
+        return True
+
+    store._upload_one = fake_upload  # type: ignore[method-assign]
+
+    async def run() -> None:
+        store.start()
+        store.enqueue(fpath)
+        for _ in range(40):
+            if fname in store.uploaded and not fpath.exists():
+                break
+            await asyncio.sleep(0.05)
+        assert fname in store.uploaded
+        assert not fpath.exists(), "uploaded segment should be removed from local disk"
+        assert store.remote_files()[0]["size_bytes"] == 4096
+        await store.close()
 
     asyncio.run(run())

@@ -42,7 +42,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
-from fastapi import APIRouter, Depends, Query, Request, WebSocket, WebSocketDisconnect
+from fastapi import APIRouter, Depends, Query, Request, Response, WebSocket, WebSocketDisconnect
 from fastapi.responses import StreamingResponse
 
 from ..core.crypto import SESSION_COOKIE
@@ -737,6 +737,10 @@ class _DssAuthRejected(Exception):
     pass
 
 
+def MediaSourceMime_check(mime: str) -> bool:
+    return mime.startswith("video/mp4; codecs=\"avc1.") and mime.endswith("\"")
+
+
 def _extract_h264_codec(mp4_init: bytes) -> str:
     """Extract real avc1.XXYYYY codec string from avcC box inside moov."""
 
@@ -1016,9 +1020,9 @@ class StreamHub:
             pool = get_pool(self.settings)
             ffmpeg = shutil.which("ffmpeg") or "ffmpeg"
             w, fps, crf, maxrate = {
-                "low": (480, 8, 31, "300k"),
-                "mid": (640, 12, 29, "550k"),
-                "hd": (960, 15, 27, "950k"),
+                "low": (640, 10, 27, "700k"),
+                "mid": (1280, 12, 25, "1600k"),
+                "hd": (1920, 15, 24, "2800k"),
             }[self.quality]
             produced_media = False
 
@@ -1031,9 +1035,8 @@ class StreamHub:
                     # create_subprocess_exec raise TypeError before ffmpeg even spawns).
                     # -an BEFORE -i drops the phantom AAC track at input (cameras advertise
                     # AAC but often send 0 packets -> muxer stalls at frame 0 otherwise).
-                    # Force IDR every 0.5s + scale fps so frag_keyframe emits ~0.5s fragments
-                    # instead of waiting 10s for the camera's native GOP keyframe.
-                    gop = max(fps // 2, 4)
+                    # 2s GOP + 0.5s time-based non-keyframe fragments keeps sub-second
+                    # startup latency without burning half the bitrate on IDR frames.
                     cmd = [
                         ffmpeg,
                         "-threads",
@@ -1054,15 +1057,15 @@ class StreamHub:
                         "0:v:0",
                         "-an",
                         "-vf",
-                        f"fps={fps},scale={w}:-2",
+                        f"fps={fps},scale={w}:-2:flags=lanczos",
                         "-c:v",
                         "libx264",
                         "-threads",
                         "2",
                         "-preset",
-                        "veryfast",
+                        "fast",
                         "-profile:v",
-                        "main",
+                        "high",
                         "-pix_fmt",
                         "yuv420p",
                         "-tune",
@@ -1074,17 +1077,19 @@ class StreamHub:
                         "-bufsize",
                         f"{int(maxrate[:-1]) * 2}k",
                         "-g",
-                        str(gop),
+                        str(fps * 2),
                         "-keyint_min",
-                        "2",
+                        str(fps),
                         "-sc_threshold",
                         "0",
                         "-force_key_frames",
-                        "expr:gte(t,n_forced*0.5)",
+                        "expr:gte(t,n_forced*2)",
                         "-f",
                         "mp4",
                         "-movflags",
-                        "+frag_keyframe+empty_moov+default_base_moof",
+                        "+empty_moov+default_base_moof",
+                        "-frag_duration",
+                        "500000",
                         "-flush_packets",
                         "1",
                         "-max_muxing_queue_size",
@@ -1702,10 +1707,10 @@ async def dss_ws(websocket: WebSocket, cid: str, q: str = "mid") -> None:
                 await websocket.close(code=1011)
             return
         hub._init_unread.pop(queue, None)
-        # Do NOT blindly drain queue: media fragments appended right after header
-        # are valid and dropping them causes missing reference frames / black intro.
-        # Any duplicate queued header entries are filtered below by data == init_chunk.
-        await websocket.send_json({"type": "init", "mime": MP4_MIME})
+        mime = f'video/mp4; codecs="{_extract_h264_codec(init_chunk)}"'
+        if not MediaSourceMime_check(mime):
+            mime = MP4_MIME
+        await websocket.send_json({"type": "init", "mime": mime})
         await websocket.send_bytes(init_chunk)
         while True:
             data = await asyncio.wait_for(queue.get(), timeout=30)
@@ -1856,21 +1861,56 @@ def _stream_file_range(path: Path, request: Request, download: bool, filename: s
 
 
 @router.get("/record/files/{name}/play")
-async def dss_record_play(name: str, request: Request) -> StreamingResponse:
+async def dss_record_play(name: str, request: Request) -> Response:
     rec_mgr = _ensure_recorder(request)
     p = rec_mgr.resolve_file(name)
-    if p is None:
-        raise AppError.gone("录像文件不存在")
-    return _stream_file_range(p, request, False, name)
+    if p is not None:
+        return _stream_file_range(p, request, False, name)
+    if rec_mgr.webdav is not None and rec_mgr.webdav.has_remote(name):
+        try:
+            return await rec_mgr.webdav.open_remote_stream(name, request.headers.get("range"), False)
+        except Exception as exc:  # noqa: BLE001
+            raise AppError.internal(f"从 WebDAV 读取录像失败：{exc}") from None
+    raise AppError.gone("录像文件不存在")
 
 
 @router.get("/record/files/{name}")
-async def dss_record_download(name: str, request: Request, download: int = Query(default=0)) -> StreamingResponse:
+async def dss_record_download(name: str, request: Request, download: int = Query(default=0)) -> Response:
     rec_mgr = _ensure_recorder(request)
     p = rec_mgr.resolve_file(name)
-    if p is None:
-        raise AppError.gone("录像文件不存在")
-    return _stream_file_range(p, request, bool(download), name)
+    if p is not None:
+        return _stream_file_range(p, request, bool(download), name)
+    if rec_mgr.webdav is not None and rec_mgr.webdav.has_remote(name):
+        try:
+            return await rec_mgr.webdav.open_remote_stream(name, request.headers.get("range"), bool(download))
+        except Exception as exc:  # noqa: BLE001
+            raise AppError.internal(f"从 WebDAV 读取录像失败：{exc}") from None
+    raise AppError.gone("录像文件不存在")
+
+
+@router.get("/record/webdav/config")
+async def dss_record_webdav_config(request: Request) -> dict[str, Any]:
+    rec_mgr = _ensure_recorder(request)
+    return {"config": rec_mgr.webdav.public_config()}
+
+
+@router.post("/record/webdav/config")
+async def dss_record_webdav_save(request: Request) -> dict[str, Any]:
+    rec_mgr = _ensure_recorder(request)
+    body = await request.json()
+    if not isinstance(body, dict):
+        raise AppError.bad_request("请求体不合法")
+    try:
+        cfg = rec_mgr.webdav.update_config(body)
+    except ValueError as exc:
+        raise AppError.bad_request(str(exc)) from None
+    return {"ok": True, "config": cfg}
+
+
+@router.post("/record/webdav/test")
+async def dss_record_webdav_test(request: Request) -> dict[str, Any]:
+    rec_mgr = _ensure_recorder(request)
+    return await rec_mgr.webdav.test_connection()
 
 
 @router.delete("/record/files/{name}")

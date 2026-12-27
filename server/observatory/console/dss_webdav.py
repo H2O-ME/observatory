@@ -1,0 +1,389 @@
+"""WebDAV storage backend for DSS background recordings.
+
+Uploads remuxed MP4 segments to a user-configured WebDAV share in the background
+(rate-limited so uploads never compete with live monitoring), optionally deletes
+the local server copy once verified on the share, and streams playback/download
+back to the browser with HTTP Range support.
+
+Security constraints:
+- http/https only; rejects localhost, loopback, link-local (metadata) and reserved hosts.
+- Private LAN addresses (e.g. in-LAN NAS) require explicit `allow_private: true`.
+- Never follows redirects (prevents cross-origin credential redirection).
+- Credentials are read from a root-only local file under data_dir; the API only
+  reports whether a password is set, never the password value.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import ipaddress
+import json
+import logging
+import socket
+import time
+import urllib.parse
+from pathlib import Path
+from typing import Any
+
+import httpx
+
+log = logging.getLogger(__name__)
+
+INDEX_NAME = "webdav-index.json"
+CONFIG_NAME = "webdav-config.json"
+
+
+def _reject_local_or_metadata_host(host: str, allow_private: bool) -> None:
+    h = (host or "").strip().lower().rstrip(".")
+    if not h or h == "localhost" or h.endswith(".localhost") or h.endswith(".local"):
+        raise ValueError("WebDAV 地址不能指向本机")
+    try:
+        literal_ip: ipaddress.IPv4Address | ipaddress.IPv6Address | None = ipaddress.ip_address(h)
+    except ValueError:
+        literal_ip = None
+    if literal_ip is not None:
+        ip = literal_ip
+        if ip.is_loopback or ip.is_link_local or ip.is_reserved or ip.is_multicast or ip.is_unspecified:
+            raise ValueError("WebDAV 地址指向环回或保留网段，已拒绝")
+        if ip.is_private and not allow_private:
+            raise ValueError("内网私有 IP 需勾选「允许内网 NAS 地址」")
+        return
+    # Hostname: resolve to confirm it does not point to loopback/link-local.
+    try:
+        infos = socket.getaddrinfo(h, None, type=socket.SOCK_STREAM)
+    except OSError as exc:
+        raise ValueError(f"WebDAV 域名解析失败：{h}") from exc
+    for info in infos:
+        ip = ipaddress.ip_address(info[4][0])
+        if ip.is_loopback or ip.is_link_local or ip.is_reserved or ip.is_multicast or ip.is_unspecified:
+            raise ValueError("WebDAV 域名解析到了环回或保留地址，已拒绝")
+        if ip.is_private and not allow_private:
+            raise ValueError("WebDAV 域名解析到内网私有 IP，如需访问内网 NAS 请勾选「允许内网 NAS 地址」")
+
+
+def validate_webdav_url(raw: str, allow_private: bool = False) -> str:
+    url = (raw or "").strip().rstrip("/")
+    parsed = urllib.parse.urlparse(url)
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        raise ValueError("WebDAV 地址必须是 http:// 或 https:// 开头")
+    if parsed.username or parsed.password:
+        raise ValueError("请不要在 URL 里内嵌账号密码，请填写在下方账号密码输入框")
+    _reject_local_or_metadata_host(parsed.hostname, allow_private)
+    return url
+
+
+class WebDavStorage:
+    def __init__(self, root: Path) -> None:
+        self.root = root
+        self.cfg_path = root / CONFIG_NAME
+        self.index_path = root / INDEX_NAME
+        self.cfg: dict[str, Any] = self._load_cfg()
+        self.uploaded: dict[str, dict[str, Any]] = self._load_index()
+        self._queue: asyncio.Queue[Path] | None = None
+        self._worker: asyncio.Task[None] | None = None
+        self._in_flight: set[str] = set()
+        self.status: dict[str, Any] = {
+            "running": False,
+            "pending": 0,
+            "last_error": "",
+            "last_upload_at_ms": 0,
+            "last_file": "",
+            "uploaded_count": len(self.uploaded),
+        }
+
+    def _load_cfg(self) -> dict[str, Any]:
+        try:
+            data = json.loads(self.cfg_path.read_text(encoding="utf-8"))
+            return data if isinstance(data, dict) else {}
+        except Exception:
+            return {}
+
+    def _save_cfg(self) -> None:
+        tmp = self.cfg_path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(self.cfg, ensure_ascii=False, indent=2), encoding="utf-8")
+        with contextlib.suppress(OSError):
+            tmp.chmod(0o600)
+        tmp.replace(self.cfg_path)
+
+    def _load_index(self) -> dict[str, dict[str, Any]]:
+        try:
+            data = json.loads(self.index_path.read_text(encoding="utf-8"))
+            return data if isinstance(data, dict) else {}
+        except Exception:
+            return {}
+
+    def _save_index(self) -> None:
+        tmp = self.index_path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(self.uploaded, ensure_ascii=False), encoding="utf-8")
+        tmp.replace(self.index_path)
+
+    @property
+    def enabled(self) -> bool:
+        return bool(self.cfg.get("enabled") and self.cfg.get("url"))
+
+    def public_config(self) -> dict[str, Any]:
+        return {
+            "enabled": bool(self.cfg.get("enabled")),
+            "url": str(self.cfg.get("url") or ""),
+            "username": str(self.cfg.get("username") or ""),
+            "has_password": bool(self.cfg.get("password")),
+            "remote_dir": str(self.cfg.get("remote_dir") or "dss-recordings"),
+            "keep_local": bool(self.cfg.get("keep_local")),
+            "allow_private": bool(self.cfg.get("allow_private")),
+            "upload_mbps": int(self.cfg.get("upload_mbps") or 8),
+            "status": dict(self.status, pending=self._queue.qsize() if self._queue else 0, uploaded_count=len(self.uploaded)),
+        }
+
+    def update_config(self, body: dict[str, Any]) -> dict[str, Any]:
+        allow_private = bool(body.get("allow_private", self.cfg.get("allow_private", False)))
+        url_raw = str(body.get("url", self.cfg.get("url", ""))).strip()
+        url = validate_webdav_url(url_raw, allow_private) if url_raw else ""
+        remote_dir = str(body.get("remote_dir", self.cfg.get("remote_dir") or "dss-recordings")).strip().strip("/")
+        clean_parts: list[str] = []
+        for part in remote_dir.split("/"):
+            if not part or part in (".", "..") or "\\" in part:
+                continue
+            clean_parts.append("".join(ch for ch in part if ch not in "<>:\"|?*\x00")[:80])
+        remote_dir = "/".join(p for p in clean_parts if p) or "dss-recordings"
+
+        upload_mbps = body.get("upload_mbps", self.cfg.get("upload_mbps", 8))
+        try:
+            upload_mbps = max(1, min(200, int(upload_mbps)))
+        except (TypeError, ValueError):
+            upload_mbps = 8
+
+        password = str(body.get("password") or "")
+        if not password:
+            password = str(self.cfg.get("password") or "")
+
+        self.cfg = {
+            "enabled": bool(body.get("enabled", False)),
+            "url": url,
+            "username": str(body.get("username", self.cfg.get("username", ""))).strip()[:120],
+            "password": password,
+            "remote_dir": remote_dir,
+            "keep_local": bool(body.get("keep_local", self.cfg.get("keep_local", False))),
+            "allow_private": allow_private,
+            "upload_mbps": upload_mbps,
+        }
+        if self.cfg["enabled"] and not self.cfg["url"]:
+            raise ValueError("开启 WebDAV 存储前请填写 WebDAV 地址")
+        self._save_cfg()
+        self.status["last_error"] = ""
+        return self.public_config()
+
+    def _client(self) -> httpx.AsyncClient:
+        timeout = httpx.Timeout(20.0, read=60.0, write=120.0)
+        return httpx.AsyncClient(timeout=timeout, follow_redirects=False, verify=True)
+
+    def _auth(self) -> httpx.Auth | None:
+        u = str(self.cfg.get("username") or "")
+        return httpx.BasicAuth(u, str(self.cfg.get("password") or "")) if u else None
+
+    def _remote_url(self, filename: str) -> str:
+        base = str(self.cfg["url"]).rstrip("/")
+        rdir = urllib.parse.quote(str(self.cfg.get("remote_dir") or "dss-recordings").strip("/"), safe="/")
+        fname = urllib.parse.quote(filename, safe="")
+        return f"{base}/{rdir}/{fname}"
+
+    async def _ensure_dir(self, client: httpx.AsyncClient) -> None:
+        base = str(self.cfg["url"]).rstrip("/")
+        rdir = str(self.cfg.get("remote_dir") or "dss-recordings").strip("/")
+        cur = base
+        for part in rdir.split("/"):
+            if not part:
+                continue
+            cur = cur + "/" + urllib.parse.quote(part, safe="")
+            try:
+                r = await client.request("MKCOL", cur, auth=self._auth())
+                if r.status_code >= 400 and r.status_code not in (405, 409):
+                    log.info("webdav MKCOL %s returned %s", cur, r.status_code)
+            except httpx.HTTPError:
+                break
+
+    async def test_connection(self) -> dict[str, Any]:
+        if not self.cfg.get("url"):
+            return {"ok": False, "message": "请先填写 WebDAV 地址"}
+        t0 = time.monotonic()
+        try:
+            async with self._client() as client:
+                await self._ensure_dir(client)
+                probe = urllib.parse.quote(".observatory-probe", safe="")
+                base = str(self.cfg["url"]).rstrip("/")
+                rdir = urllib.parse.quote(str(self.cfg.get("remote_dir") or "dss-recordings").strip("/"), safe="/")
+                purl = f"{base}/{rdir}/{probe}"
+                put = await client.request("PUT", purl, content=b"ok", auth=self._auth())
+                if put.status_code not in (200, 201, 204):
+                    return {"ok": False, "message": f"WebDAV 写入测试失败 HTTP {put.status_code}（请检查地址、账号密码与目录写权限）"}
+                await client.request("DELETE", purl, auth=self._auth())
+                ms = int((time.monotonic() - t0) * 1000)
+                return {"ok": True, "message": f"连接成功（{ms} ms），目录可正常读写"}
+        except ValueError as exc:
+            return {"ok": False, "message": str(exc)}
+        except httpx.HTTPError as exc:
+            return {"ok": False, "message": f"连接失败：{type(exc).__name__}（检查网络可达性/TLS 证书）"}
+
+    def enqueue(self, path: Path) -> None:
+        if not self.enabled:
+            return
+        self.start()
+        if self._queue is None:
+            return
+        if path.name in self._in_flight:
+            return
+        self._in_flight.add(path.name)
+        self._queue.put_nowait(path)
+
+    def start(self) -> None:
+        if self._worker is None or self._worker.done():
+            self._queue = asyncio.Queue()
+            self._worker = asyncio.create_task(self._run_worker(), name="dss-webdav-upload")
+
+    async def _upload_one(self, path: Path) -> bool:
+        size = path.stat().st_size
+        mbps = max(1, int(self.cfg.get("upload_mbps") or 8))
+        chunk_size = 256 * 1024
+        url = self._remote_url(path.name)
+
+        async def body_chunks():
+            sent = 0
+            t0 = time.monotonic()
+            with path.open("rb") as f:
+                while True:
+                    chunk = f.read(chunk_size)
+                    if not chunk:
+                        break
+                    sent += len(chunk)
+                    target = sent * 8.0 / (mbps * 1024 * 1024)
+                    elapsed = time.monotonic() - t0
+                    if target > elapsed:
+                        await asyncio.sleep(min(1.0, target - elapsed))
+                    yield chunk
+
+        async with self._client() as client:
+            await self._ensure_dir(client)
+            headers = {"Content-Type": "video/mp4", "Content-Length": str(size)}
+            resp = await client.request("PUT", url, content=body_chunks(), headers=headers, auth=self._auth())
+            if resp.status_code not in (200, 201, 204):
+                raise RuntimeError(f"WebDAV PUT HTTP {resp.status_code}")
+            head = await client.request("HEAD", url, auth=self._auth())
+            remote_len = int(head.headers.get("Content-Length") or size) if head.status_code == 200 else size
+            if remote_len != size:
+                raise RuntimeError(f"WebDAV 校验大小不一致 remote={remote_len} local={size}")
+        return True
+
+    async def _run_worker(self) -> None:
+        assert self._queue is not None
+        while True:
+            path = await self._queue.get()
+            self.status["running"] = True
+            self.status["last_file"] = path.name
+            try:
+                if not self.enabled or not path.is_file():
+                    continue
+                meta = {
+                    "name": path.name,
+                    "size_bytes": path.stat().st_size,
+                    "started_at_ms": path.stat().st_mtime_ns // 1_000_000,
+                    "remote": True,
+                    "uploaded_at_ms": int(time.time() * 1000),
+                }
+                done = False
+                for attempt in range(3):
+                    try:
+                        done = await self._upload_one(path)
+                        break
+                    except Exception as exc:  # noqa: BLE001
+                        self.status["last_error"] = str(exc)[:200]
+                        log.warning("dss webdav upload %s attempt %s failed: %s", path.name, attempt + 1, exc)
+                        await asyncio.sleep(5 * (attempt + 1))
+                if done:
+                    self.uploaded[path.name] = meta
+                    self._save_index()
+                    self.status["last_upload_at_ms"] = int(time.time() * 1000)
+                    self.status["last_error"] = ""
+                    if not self.cfg.get("keep_local"):
+                        with contextlib.suppress(OSError):
+                            path.unlink()
+                        marker = path.with_suffix("").as_posix() + ".audio"
+                        with contextlib.suppress(OSError):
+                            Path(marker).unlink(missing_ok=True)
+            finally:
+                self._in_flight.discard(path.name)
+                self.status["pending"] = self._queue.qsize()
+                if self._queue.empty():
+                    self.status["running"] = False
+
+    def scan_unsynced(self, safe_files: list[Path]) -> None:
+        if not self.enabled:
+            return
+        now_ms = time.time() * 1000
+        for p in safe_files:
+            if p.name in self.uploaded or p.name in self._in_flight:
+                continue
+            if now_ms - p.stat().st_mtime * 1000 < 120_000:
+                continue  # still warm / possibly still being finalized
+            self.enqueue(p)
+
+    def remote_files(self) -> list[dict[str, Any]]:
+        return list(self.uploaded.values())
+
+    def has_remote(self, name: str) -> bool:
+        return name in self.uploaded
+
+    async def delete_remote(self, name: str) -> bool:
+        removed = False
+        if name in self.uploaded:
+            self.uploaded.pop(name, None)
+            with contextlib.suppress(Exception):
+                self._save_index()
+            removed = True
+        if self.cfg.get("url"):
+            with contextlib.suppress(Exception):
+                async with self._client() as client:
+                    await client.request("DELETE", self._remote_url(name), auth=self._auth())
+                removed = True
+        return removed
+
+    async def open_remote_stream(
+        self, name: str, range_header: str | None, download: bool
+    ) -> Any:
+        client = self._client()
+        headers: dict[str, str] = {}
+        if range_header and not download:
+            headers["Range"] = range_header
+        req = client.build_request("GET", self._remote_url(name), headers=headers, auth=self._auth())
+        resp = await client.send(req, stream=True)
+        if resp.status_code >= 400:
+            await resp.aclose()
+            await client.aclose()
+            raise RuntimeError(f"WebDAV GET HTTP {resp.status_code}")
+
+        out_headers = {
+            "Content-Type": "video/mp4",
+            "Accept-Ranges": resp.headers.get("Accept-Ranges", "bytes"),
+            "Cache-Control": "private, max-age=0",
+        }
+        for k in ("content-length", "content-range"):
+            if k in resp.headers:
+                out_headers[k] = resp.headers[k]
+        if download:
+            out_headers["Content-Disposition"] = f'attachment; filename="{name}"'
+
+        async def gen():
+            try:
+                async for chunk in resp.aiter_bytes(256 * 1024):
+                    yield chunk
+            finally:
+                await resp.aclose()
+                await client.aclose()
+
+        from starlette.responses import StreamingResponse
+
+        return StreamingResponse(gen(), status_code=resp.status_code, headers=out_headers)
+
+    async def close(self) -> None:
+        if self._worker is not None:
+            self._worker.cancel()
+            self._worker = None

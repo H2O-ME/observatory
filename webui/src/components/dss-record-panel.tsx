@@ -26,6 +26,19 @@ interface RecordFile {
   size_bytes: number;
   has_audio: boolean;
   complete: boolean;
+  webdav?: boolean;
+}
+
+interface WebDavConfig {
+  enabled: boolean;
+  url: string;
+  username: string;
+  has_password: boolean;
+  remote_dir: string;
+  keep_local: boolean;
+  allow_private: boolean;
+  upload_mbps: number;
+  status?: { running: boolean; pending: number; last_error: string; last_upload_at_ms: number; last_file: string; uploaded_count: number };
 }
 
 function shortLabel(cam: CamLike): string {
@@ -111,6 +124,181 @@ export function DssQuickRecordButton({ cid }: { cid: string }) {
       )}
       {recording ? "录制中" : "录制"}
     </button>
+  );
+}
+
+function WebDavSettings() {
+  const [cfg, setCfg] = useState<WebDavConfig | null>(null);
+  const [password, setPassword] = useState("");
+  const [msg, setMsg] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+
+  const load = useCallback(async () => {
+    try {
+      const r = await fetch("/api/v1/dss/record/webdav/config", { credentials: "include" });
+      const j = await r.json();
+      if (j?.data?.config) setCfg(j.data.config);
+    } catch {
+      setMsg("读取 WebDAV 配置失败");
+    }
+  }, []);
+
+  useEffect(() => {
+    void load();
+    const t = window.setInterval(() => void load(), 8000);
+    return () => window.clearInterval(t);
+  }, [load]);
+
+  if (!cfg) return null;
+
+  const payload = () => ({
+    enabled: cfg.enabled,
+    url: cfg.url,
+    username: cfg.username,
+    password: password || undefined,
+    remote_dir: cfg.remote_dir,
+    keep_local: cfg.keep_local,
+    allow_private: cfg.allow_private,
+    upload_mbps: cfg.upload_mbps,
+  });
+
+  const save = async (silent = false) => {
+    setBusy(true);
+    if (!silent) setMsg(null);
+    try {
+      const r = await fetch("/api/v1/dss/record/webdav/config", {
+        method: "POST",
+        credentials: "include",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload()),
+      });
+      const j = await r.json();
+      if (r.ok && j?.data?.config) {
+        setCfg(j.data.config);
+        setPassword("");
+        if (!silent) setMsg("已保存 WebDAV 配置。之后每段录像合成完成会自动上传。");
+        return true;
+      }
+      setMsg(j?.message || "保存失败，请检查 WebDAV 地址");
+      return false;
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const test = async () => {
+    setBusy(true);
+    setMsg("正在保存并测试 WebDAV 连接…");
+    try {
+      const r0 = await fetch("/api/v1/dss/record/webdav/config", {
+        method: "POST",
+        credentials: "include",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload()),
+      });
+      const j0 = await r0.json();
+      if (!r0.ok || !j0?.data?.config) {
+        setMsg(j0?.message || "保存失败，无法测试");
+        return;
+      }
+      setCfg(j0.data.config);
+      setPassword("");
+      const r = await fetch("/api/v1/dss/record/webdav/test", { method: "POST", credentials: "include" });
+      const j = await r.json();
+      setMsg(j?.data?.message || j?.message || "测试完成");
+      void load();
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <section className="rounded-xl border border-border bg-card p-3 sm:p-4 space-y-3">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div>
+          <h3 className="text-sm font-semibold">WebDAV 云存储（NAS / 网盘）</h3>
+          <p className="text-xs text-muted-foreground">
+            每段录像合成 MP4 后自动后台限速上传到 WebDAV；上传成功后可自动释放服务器本地磁盘，回放与下载会从 WebDAV 流式读取。
+          </p>
+        </div>
+        <label className="flex items-center gap-2 text-xs font-medium">
+          <input type="checkbox" checked={cfg.enabled} onChange={(e) => setCfg({ ...cfg, enabled: e.target.checked })} />
+          启用 WebDAV 上传
+        </label>
+      </div>
+      <div className="grid gap-2 text-xs sm:grid-cols-2 lg:grid-cols-3">
+        <label className="space-y-1">
+          <span className="text-muted-foreground">WebDAV 地址（如 https://nas.example.com:5006/dav）</span>
+          <input
+            value={cfg.url}
+            onChange={(e) => setCfg({ ...cfg, url: e.target.value })}
+            placeholder="https://…/dav"
+            className="h-9 w-full rounded-md border border-border bg-background px-2"
+          />
+        </label>
+        <label className="space-y-1">
+          <span className="text-muted-foreground">远端目录</span>
+          <input
+            value={cfg.remote_dir}
+            onChange={(e) => setCfg({ ...cfg, remote_dir: e.target.value })}
+            placeholder="dss-recordings"
+            className="h-9 w-full rounded-md border border-border bg-background px-2"
+          />
+        </label>
+        <label className="space-y-1">
+          <span className="text-muted-foreground">上传限速（Mbps）</span>
+          <input
+            type="number"
+            min={1}
+            max={200}
+            value={cfg.upload_mbps}
+            onChange={(e) => setCfg({ ...cfg, upload_mbps: Number(e.target.value) || 8 })}
+            className="h-9 w-full rounded-md border border-border bg-background px-2"
+          />
+        </label>
+        <label className="space-y-1">
+          <span className="text-muted-foreground">账号</span>
+          <input
+            value={cfg.username}
+            onChange={(e) => setCfg({ ...cfg, username: e.target.value })}
+            autoComplete="off"
+            className="h-9 w-full rounded-md border border-border bg-background px-2"
+          />
+        </label>
+        <label className="space-y-1 sm:col-span-1 lg:col-span-2">
+          <span className="text-muted-foreground">密码（留空表示不修改已保存密码）</span>
+          <input
+            type="password"
+            value={password}
+            onChange={(e) => setPassword(e.target.value)}
+            placeholder={cfg.has_password ? "已保存密码（未修改请留空）" : "输入密码"}
+            autoComplete="new-password"
+            className="h-9 w-full rounded-md border border-border bg-background px-2"
+          />
+        </label>
+      </div>
+      <div className="flex flex-wrap items-center gap-4 text-xs">
+        <label className="flex items-center gap-2">
+          <input type="checkbox" checked={cfg.keep_local} onChange={(e) => setCfg({ ...cfg, keep_local: e.target.checked })} />
+          上传后仍保留服务器本地副本
+        </label>
+        <label className="flex items-center gap-2">
+          <input type="checkbox" checked={cfg.allow_private} onChange={(e) => setCfg({ ...cfg, allow_private: e.target.checked })} />
+          允许内网私有 IP（NAS 在内网时勾选）
+        </label>
+      </div>
+      <div className="flex flex-wrap items-center gap-2">
+        <Button size="sm" disabled={busy} onClick={() => void save()}>保存配置</Button>
+        <Button size="sm" variant="outline" disabled={busy || !cfg.url} onClick={() => void test()}>保存并测试连接</Button>
+        {cfg.status ? (
+          <span className="text-xs text-muted-foreground">
+            {cfg.status.running ? `上传中（排队 ${cfg.status.pending}）` : `空闲 · 已上传 ${cfg.status.uploaded_count} 个`} · 限速上传不影响前台直播
+          </span>
+        ) : null}
+      </div>
+      {cfg.status?.last_error ? <p className="text-xs" style={{ color: "#dc2626" }}>上传告警：{cfg.status.last_error}</p> : null}
+      {msg ? <p className="text-xs text-muted-foreground" role="status">{msg}</p> : null}
+    </section>
   );
 }
 
@@ -237,6 +425,8 @@ export function DssRecordPanel({ cameras }: { cameras: CamLike[] }) {
         ) : null}
       </section>
 
+      <WebDavSettings />
+
       {playSrc ? (
         <section className="rounded-xl border border-border bg-card p-3 space-y-2">
           <div className="flex items-center justify-between">
@@ -258,6 +448,7 @@ export function DssRecordPanel({ cameras }: { cameras: CamLike[] }) {
                   {f.label || f.cid} <span className="text-muted-foreground font-normal">{fmtTime(f.started_at_ms)}</span>
                   {!f.complete ? <span className="ml-1.5" style={{ color: "#d97706" }}>[录制中]</span> : null}
                   {f.has_audio ? <span className="ml-1.5" style={{ color: "#059669" }}>[含声音]</span> : null}
+                  {f.webdav ? <span className="ml-1.5" style={{ color: "#2563eb" }}>[WebDAV]</span> : null}
                 </div>
                 <div className="text-muted-foreground">{fmtSize(f.size_bytes)} · {f.name}</div>
               </div>

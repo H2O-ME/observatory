@@ -233,6 +233,7 @@ class DssRecorderManager:
         self._janitor: asyncio.Task[None] | None = None
         self._labels: dict[str, str] = {}
         self._init_done = False
+        self.webdav: Any = None
 
     def init(self, settings: Any, labels: dict[str, str] | None = None) -> None:
         self.settings = settings
@@ -241,6 +242,11 @@ class DssRecorderManager:
         rec_dir = base / "dss-recordings"
         rec_dir.mkdir(parents=True, exist_ok=True)
         self.rec_dir = rec_dir.resolve()
+        if self.webdav is None:
+            from .dss_webdav import WebDavStorage
+
+            self.webdav = WebDavStorage(self.rec_dir)
+            self.webdav.start()
         if labels:
             self._labels.update(labels)
         if not self._init_done:
@@ -335,6 +341,29 @@ class DssRecorderManager:
                     "has_audio": has_a,
                     "complete": True,
                 })
+        if self.webdav is not None:
+            for w in self.webdav.remote_files():
+                name = str(w.get("name") or "")
+                if not SAFE_FILE_RE.fullmatch(name):
+                    continue
+                cid = name.split("_", 1)[1][:-4]
+                cid = _dash_cid(cid)
+                existing = next((f for f in files if f["name"] == name), None)
+                if existing is not None:
+                    existing["webdav"] = True
+                    continue
+                files.append(
+                    {
+                        "name": name,
+                        "cid": cid,
+                        "label": lm.get(cid) or cid,
+                        "started_at_ms": int(w.get("started_at_ms") or 0),
+                        "size_bytes": int(w.get("size_bytes") or 0),
+                        "has_audio": True,
+                        "complete": True,
+                        "webdav": True,
+                    }
+                )
         files.sort(key=lambda x: x["started_at_ms"], reverse=True)
         return files[:500]
 
@@ -346,12 +375,17 @@ class DssRecorderManager:
         return p if p.is_file() else None
 
     def delete_file(self, name: str) -> bool:
+        removed = False
         p = self.resolve_file(name)
-        if p is None:
-            return False
-        _unlink_inside(self.rec_dir, p.name, SAFE_FILE_RE)
-        _unlink_inside(self.rec_dir, Path(name).stem + ".audio", MARKER_RE)
-        return True
+        if p is not None:
+            _unlink_inside(self.rec_dir, p.name, SAFE_FILE_RE)
+            _unlink_inside(self.rec_dir, Path(name).stem + ".audio", MARKER_RE)
+            removed = True
+        if self.webdav is not None and self.webdav.has_remote(name):
+            with contextlib.suppress(Exception):
+                asyncio.get_running_loop().create_task(self.webdav.delete_remote(name))
+            removed = True
+        return removed
 
     def _enqueue_remux(self, vp: Path, ap: Path | None, out_name: str, label: str) -> None:
         if self._remux_queue is None:
@@ -396,6 +430,10 @@ class DssRecorderManager:
                     if ap is not None:
                         _unlink_inside(root, ap.name, PART_A_RE)
                     log.info("dss recording segment saved %s (audio=%s)", out_name, audio_usable)
+                    if self.webdav is not None and self.webdav.enabled:
+                        self.webdav.enqueue(final_out)
+                    if self.webdav is not None and self.webdav.enabled:
+                        self.webdav.enqueue(final_out)
                 else:
                     log.warning("dss recording remux failed %s rc=%s: %s", out_name, proc.returncode, (err or b"")[:200])
                     _unlink_inside(root, tmp_name, BUILDING_RE)
@@ -417,6 +455,9 @@ class DssRecorderManager:
                     key=lambda p: p.stat().st_mtime,
                 )
                 for p in files:
+                    if self.webdav is not None and self.webdav.enabled and p.name not in self.webdav.uploaded:
+                        self.webdav.enqueue(p)
+                        continue
                     too_old = p.stat().st_mtime < cutoff
                     low_disk = shutil.disk_usage(self.rec_dir).free < MIN_FREE_BYTES
                     if too_old or low_disk:
@@ -424,6 +465,8 @@ class DssRecorderManager:
                         log.info("dss recording janitor removed %s (too_old=%s)", p.name, too_old)
 
     async def close(self) -> None:
+        if self.webdav is not None:
+            await self.webdav.close()
         for cid in list(self._tasks.keys()):
             with contextlib.suppress(Exception):
                 await self.stop(cid)

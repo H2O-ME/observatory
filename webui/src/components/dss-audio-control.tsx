@@ -197,20 +197,14 @@ export function DssAudioControl({
     const jitterSamples = Math.floor(0.14 * outSr);
     const maxLagSamples = Math.floor(1.0 * outSr);
 
-    if (lagSamples < Math.floor(0.03 * outSr)) {
-      // Underrun or initial fill: re-anchor read position so ring cursor never reads stale audio,
-      // and pad a short silence so playback continues seamlessly at playPos + jitter.
-      const base = playPosTotal;
-      const ch0 = ring.getChannelData(0);
-      for (let k = 0; k < jitterSamples; k++) {
-        ch0[(base + k) % ringLen] = 0;
-      }
-      writePosTotal = base + jitterSamples;
-      lagSamples = jitterSamples;
-    } else if (lagSamples > maxLagSamples) {
-      // Too far behind (network burst): drop backlog and jump write cursor just ahead of play cursor.
-      writePosTotal = playPosTotal + Math.floor(0.08 * outSr);
-      lagSamples = writePosTotal - playPosTotal;
+    if (lagSamples < Math.floor(0.03 * outSr) || lagSamples > maxLagSamples || lagSamples < 0) {
+      // On any underrun (network stall / reconnect gap) or burst backlog, wipe the ENTIRE
+      // ring buffer so the read head can NEVER hit stale audio written one ring-wrap ago
+      // (which caused repeating audio segments and jumping dB bars).
+      ring.copyToChannel(new Float32Array(ringLen), 0);
+      const ahead = lagSamples > maxLagSamples ? Math.floor(0.06 * outSr) : jitterSamples;
+      writePosTotal = playPosTotal + ahead;
+      lagSamples = ahead;
     }
 
     // Cap single write to stay safely inside unplayed ring space (< ringLen/2).

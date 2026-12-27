@@ -46,6 +46,9 @@ class RemoteHub:
         self._started_mono = time.monotonic()
         self._last_media_mono = time.monotonic()
         self._received_media = False
+        self.pinned_agent: str | None = None
+        self.source_agent: str | None = None
+        self._last_stray_stop_mono = 0.0
 
     @property
     def ref_count(self) -> int:
@@ -85,7 +88,7 @@ class RemoteHub:
             while self.subs and not self._stopping:
                 await asyncio.sleep(5.0)
                 if self.subs and not self._stopping and self.mgr.online:
-                    self.mgr.send_stream_cmd("start", self.cid, self.mode, self.quality)
+                    self.mgr.send_stream_cmd("start", self.cid, self.mode, self.quality, pinned_agent=self.pinned_agent)
         except asyncio.CancelledError:
             raise
 
@@ -96,26 +99,50 @@ class RemoteHub:
             self._idle = None
         if self.task is not None and not self.task.done():
             self.task.cancel()
-        # Tell school agent we no longer need this stream (pinned to same lane).
+        # Tell school agent we no longer need this stream (pinned to same agent).
         if self.mgr.online:
-            self.mgr.send_stream_cmd("stop", self.cid, self.mode, self.quality)
+            self.mgr.send_stream_cmd("stop", self.cid, self.mode, self.quality, pinned_agent=self.pinned_agent)
         self.mgr._forget(self)
 
-    def feed(self, kind: int, payload: bytes) -> None:
-        self._last_media_mono = time.monotonic()
+    def feed(self, kind: int, payload: bytes, agent: str = "") -> None:
+        now = time.monotonic()
+        # Single-source lock: never mix fragments from two independent encoders.
+        if self.source_agent is not None and agent and agent != self.source_agent:
+            if now - self._last_stray_stop_mono > 8.0:
+                self._last_stray_stop_mono = now
+                self.mgr.send_stream_cmd("stop", self.cid, self.mode, self.quality, target_agent=agent)
+            return
+
+        self._last_media_mono = now
         if kind == 2:  # mp4 init
+            self.source_agent = agent or self.source_agent
             if not self.header:
                 self.header = payload
                 for q in list(self.subs):
                     self._init_unread[q] = True
                     with contextlib.suppress(asyncio.QueueFull):
                         q.put_nowait(payload)
+            elif payload != self.header:
+                # Encoder restarted or reconfigured: force clean reconnect so MSE never
+                # decodes new moof fragments against stale initialization segment.
+                log.info("dss relay init changed for %s %s from agent=%s; resetting stream", self.mode, self.cid, agent)
+                self.header = payload
+                self._received_media = False
+                self._started_mono = now
+                for q in list(self.subs):
+                    while not q.empty():
+                        with contextlib.suppress(asyncio.QueueEmpty):
+                            q.get_nowait()
+                    with contextlib.suppress(asyncio.QueueFull):
+                        q.put_nowait(b"")
         elif kind == 3:  # mp4 media fragment (moof+mdat)
             if not self.header:
                 return  # wait for init
+            self.source_agent = agent or self.source_agent
             self._received_media = True
             self._broadcast_mp4(payload)
         elif kind == 1:  # mjpeg frame
+            self.source_agent = agent or self.source_agent
             self._received_media = True
             for q in list(self.subs):
                 while q.full():
@@ -124,6 +151,8 @@ class RemoteHub:
                 with contextlib.suppress(asyncio.QueueFull):
                     q.put_nowait(payload)
         elif kind == 4:  # audio PCM
+            self.source_agent = agent or self.source_agent
+            self._received_media = True
             for q in list(self.subs):
                 while q.full():
                     with contextlib.suppress(asyncio.QueueEmpty):
@@ -131,6 +160,11 @@ class RemoteHub:
                 with contextlib.suppress(asyncio.QueueFull):
                     q.put_nowait(payload)
         elif kind == 5:  # end
+            if agent and self.source_agent and agent != self.source_agent:
+                return
+            self.source_agent = None
+            self.header = b""
+            self._received_media = False
             self._broadcast(b"")
 
     def _broadcast_mp4(self, data: bytes) -> None:
@@ -158,13 +192,30 @@ class RemoteHub:
 
     async def _run(self) -> None:
         self.mgr._register(self)
-        self.mgr.send_stream_cmd("start", self.cid, self.mode, self.quality)
+        self.pinned_agent = self.mgr.pick_agent_for(self.cid, self.mode, self.quality)
+        self.mgr.send_stream_cmd("start", self.cid, self.mode, self.quality, pinned_agent=self.pinned_agent)
         renew_task = asyncio.create_task(self.renew_loop(), name=f"dss-relay-renew-{self.cid}")
-        # Watchdog: fail hub if school side cannot start within 25s or stalls >25s.
         try:
             while True:
                 await asyncio.sleep(3.0)
                 now = time.monotonic()
+                # Fail over only when the pinned source host has NO online lanes.
+                if (
+                    self.source_agent
+                    and self.source_agent not in set(self.mgr.lane_agents.values())
+                    and now - self._last_media_mono > 10.0
+                ):
+                    log.info("dss relay source agent %s offline for hub %s %s; failing over", self.source_agent, self.mode, self.cid)
+                    self.source_agent = None
+                    self.header = b""
+                    self._received_media = False
+                    self._started_mono = now
+                    self.pinned_agent = self.mgr.pick_agent_for(self.cid, self.mode, self.quality, exclude=self.pinned_agent or "")
+                    for q in list(self.subs):
+                        with contextlib.suppress(asyncio.QueueFull):
+                            q.put_nowait(b"")
+                    self.mgr.send_stream_cmd("start", self.cid, self.mode, self.quality, pinned_agent=self.pinned_agent)
+                    continue
                 if not self._received_media and now - self._started_mono > 25.0:
                     log.info("dss relay hub %s %s timed out waiting first media; broadcasting end", self.mode, self.cid)
                     self._broadcast(b"")
@@ -180,7 +231,7 @@ class RemoteHub:
             with contextlib.suppress(asyncio.CancelledError):
                 await renew_task
             if self.mgr.online:
-                self.mgr.send_stream_cmd("stop", self.cid, self.mode, self.quality)
+                self.mgr.send_stream_cmd("stop", self.cid, self.mode, self.quality, pinned_agent=self.pinned_agent)
             self.mgr._forget(self)
             self.subs.clear()
 
@@ -213,23 +264,32 @@ class RelayManager:
         with contextlib.suppress(Exception):
             asyncio.get_running_loop().create_task(self._safe_send(ws, json.dumps(msg)))
 
-    def send_stream_cmd(self, cmd: str, cid: str, mode: str, quality: str) -> None:
-        """Send stream start/stop to every lane of ONE deterministic agent.
-
-        Every lane of that agent receives the command (agent dedupes via its
-        stream lease map), and the other school agent never starts an upload.
-        """
-        if not self.lanes:
-            return
-        agents = self._agents()
+    def pick_agent_for(self, cid: str, mode: str, quality: str, exclude: str = "") -> str:
+        agents = [a for a in self._agents() if a != exclude] or self._agents()
         h = 0
         for b in f"{cid}|{mode}|{quality}".encode():
             h = (h * 31 + b) & 0x7FFFFFFF
-        target_agent = agents[h % len(agents)]
+        return agents[h % len(agents)]
+
+    def send_stream_cmd(
+        self,
+        cmd: str,
+        cid: str,
+        mode: str,
+        quality: str,
+        pinned_agent: str | None = None,
+        target_agent: str | None = None,
+    ) -> None:
+        """Send stream start/stop to every lane of ONE agent only (never re-hash mid-stream)."""
+        if not self.lanes:
+            return
+        agent_target = target_agent or pinned_agent or self.pick_agent_for(cid, mode, quality)
         text = json.dumps({"cmd": cmd, "cid": cid, "mode": mode, "q": quality})
+        online_agents = set(self.lane_agents.values())
+        fallback_single = len(online_agents) == 1 and target_agent is None
         for lid, ws in list(self.lanes.items()):
-            agent = self.lane_agents.get(lid, target_agent if len(agents) == 1 else "")
-            if agent == target_agent or (len(agents) == 1):
+            agent = self.lane_agents.get(lid, agent_target)
+            if agent == agent_target or fallback_single:
                 with contextlib.suppress(Exception):
                     asyncio.get_running_loop().create_task(self._safe_send(ws, text))
 
@@ -370,7 +430,7 @@ async def relay_ingest_ws(websocket: WebSocket) -> None:
                     hub_key = (cid, mode, quality)
                 hub = manager.hubs.get(hub_key)
                 if hub is not None:
-                    hub.feed(kind, payload)
+                    hub.feed(kind, payload, agent=agent_name)
     except (WebSocketDisconnect, RuntimeError) as exc:
         log.debug("dss relay lane closed normally: %s", exc)
     except Exception as exc:  # noqa: BLE001

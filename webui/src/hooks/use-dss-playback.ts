@@ -6,7 +6,10 @@ export type DssMode = "hd-low" | "mjpeg";
 const AVC_MIME = 'video/mp4; codecs="avc1.42E01F"';
 
 export function supportsDssMse(): boolean {
-  return typeof MediaSource !== "undefined" && MediaSource.isTypeSupported(AVC_MIME);
+  return (
+    typeof MediaSource !== "undefined" &&
+    (MediaSource.isTypeSupported(AVC_MIME) || MediaSource.isTypeSupported('video/mp4; codecs="avc1.640028"'))
+  );
 }
 
 /** Playback stays live in background tabs — callers must not pause on blur/visibility. */

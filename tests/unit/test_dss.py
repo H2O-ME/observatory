@@ -319,8 +319,9 @@ def test_streamhub_mp4_argv_all_str_and_pumps_fmp4(monkeypatch, tmp_path) -> Non
             chunks.append(item)
         blob = b"".join(chunks)
         assert b"moov" in blob and b"mdat" in blob
-        assert captured and "fps=12,scale=640:-2" in captured[0]
+        assert captured and "fps=12,scale=1280:-2:flags=lanczos" in captured[0]
         assert "-maxrate" in captured[0]
+        assert "-frag_duration" in captured[0]
         # Regression: -an must appear BEFORE -i so ffmpeg drops phantom AAC input
         # instead of blocking fMP4 output on audio DTS; -force_key_frames bounds fragments.
         first_i = captured[0].index("-i")
