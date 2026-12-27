@@ -90,6 +90,12 @@ class WebDavStorage:
             "last_upload_at_ms": 0,
             "last_file": "",
             "uploaded_count": len(self.uploaded),
+            # Live progress of the file currently being PUT (0 when idle).
+            "upload_file": "",
+            "upload_sent_bytes": 0,
+            "upload_total_bytes": 0,
+            "upload_percent": 0,
+            "queued_files": [],
         }
 
     def _load_cfg(self) -> dict[str, Any]:
@@ -236,6 +242,7 @@ class WebDavStorage:
         if path.name in self._in_flight:
             return
         self._in_flight.add(path.name)
+        self.status["queued_files"] = sorted(self._in_flight)
         self._queue.put_nowait(path)
 
     def start(self) -> None:
@@ -248,6 +255,10 @@ class WebDavStorage:
         mbps = max(1, int(self.cfg.get("upload_mbps") or 8))
         chunk_size = 256 * 1024
         url = self._remote_url(path.name)
+        self.status["upload_file"] = path.name
+        self.status["upload_total_bytes"] = size
+        self.status["upload_sent_bytes"] = 0
+        self.status["upload_percent"] = 0
 
         async def body_chunks():
             sent = 0
@@ -258,6 +269,10 @@ class WebDavStorage:
                     if not chunk:
                         break
                     sent += len(chunk)
+                    # Throttled to ~1 update/s via the sleep pacing below;
+                    # the UI polls tasks every 5s so 256KB granularity is fine.
+                    self.status["upload_sent_bytes"] = sent
+                    self.status["upload_percent"] = min(99, int(sent * 100 / size)) if size else 100
                     target = sent * 8.0 / (mbps * 1024 * 1024)
                     elapsed = time.monotonic() - t0
                     if target > elapsed:
@@ -318,6 +333,11 @@ class WebDavStorage:
             finally:
                 self._in_flight.discard(path.name)
                 self.status["pending"] = self._queue.qsize()
+                self.status["upload_file"] = ""
+                self.status["upload_sent_bytes"] = 0
+                self.status["upload_total_bytes"] = 0
+                self.status["upload_percent"] = 0
+                self.status["queued_files"] = sorted(self._in_flight)
                 if self._queue.empty():
                     self.status["running"] = False
 

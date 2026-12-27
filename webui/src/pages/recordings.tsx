@@ -61,6 +61,8 @@ interface RecordTask {
   state: string;
   last_error: string;
   segments_done: number;
+  output_files?: string[];
+  pending_segments?: number;
 }
 
 interface RecordFile {
@@ -72,6 +74,9 @@ interface RecordFile {
   has_audio: boolean;
   complete: boolean;
   webdav?: boolean;
+  upload_state?: "uploading" | "queued";
+  upload_percent?: number;
+  upload_sent_bytes?: number;
 }
 
 interface StorageInfo {
@@ -79,6 +84,17 @@ interface StorageInfo {
   total_bytes: number;
   local_recordings_bytes: number;
   webdav_enabled: boolean;
+  webdav_status?: {
+    running: boolean;
+    pending: number;
+    upload_file: string;
+    upload_percent: number;
+    upload_sent_bytes: number;
+    upload_total_bytes: number;
+    queued_files: string[];
+    last_error: string;
+    uploaded_count: number;
+  };
   profiles?: Record<string, { label: string; video_bps: number }>;
 }
 
@@ -851,34 +867,72 @@ export function RecordingsPage() {
         )}
       </section>
 
-      {/* 已完成（自然录完/到时结束，保留可见直到手动清除，不再直接消失） */}
+      {/* 已完成（录完保留可见直到清除；合成中/可回放/上传中状态直接标在卡上） */}
       {doneTasks.length > 0 ? (
         <section className="rounded-xl border border-border bg-card p-3 sm:p-4 space-y-2">
           <h2 className="text-sm font-semibold">已完成（{doneTasks.length}）</h2>
-          <p className="text-xs text-muted-foreground">录完的任务会留在这里方便确认，点「清除」即从列表移除（录像文件不受影响）。</p>
+          <p className="text-xs text-muted-foreground">录完先合成文件、再传 WebDAV，这个过程直接显示在卡上；合成好就能点「回放」马上看，不用等上传完。点「清除」只移除这条记录，不删录像文件。</p>
           <div className="grid gap-2 sm:grid-cols-2">
             {doneTasks.map((t) => {
               const cam = cameras.find((c) => c.id === t.cid);
               const name = cam ? shortCamName(cam) : t.label || t.cid;
               const isError = t.state === "error";
+              const outs = t.output_files || [];
+              const ready = outs.filter((n) => files.some((f) => f.name === n));
+              const synthesizing = (t.pending_segments ?? 0) > 0;
+              const lastOut = outs.length ? outs[outs.length - 1] : null;
+              const lastFile = lastOut ? files.find((f) => f.name === lastOut) : undefined;
               return (
                 <div key={t.cid} className="space-y-1.5 rounded-lg border border-border bg-background px-3 py-2.5 text-xs">
                   <div className="flex flex-wrap items-center gap-1.5">
                     <span className="size-2 shrink-0 rounded-full" style={{ backgroundColor: isError ? "#dc2626" : "#059669" }} />
                     <span className="font-medium text-sm">{name}</span>
                     <span className="rounded border border-border px-1.5 py-0.5 text-[11px] text-muted-foreground">
-                      {isError ? "录制失败" : "已完成"}
+                      {isError ? "录制失败" : synthesizing ? "合成中…" : "已完成"}
                     </span>
                     <span className="text-muted-foreground">{t.quality_label || t.quality}{t.with_audio ? " · 含音频" : " · 无音频"}</span>
                   </div>
                   <div className="text-muted-foreground">
                     {fmtTime(t.record_started_at_ms || t.start_at_ms)} 开始 · 时长 {fmtDur(t.duration_s)}
                     {t.segments_done > 0 ? <> · 已合成 {t.segments_done} 段</> : null}
+                    {synthesizing ? <span style={{ color: "#d97706" }}> · 还有 {t.pending_segments} 段在合成（约十几秒一段）</span> : null}
+                    {ready.length > 0 ? <> · {ready.length} 段可看</> : null}
                     {t.last_error ? <span style={{ color: "#dc2626" }}> · {t.last_error}</span> : null}
                   </div>
-                  <Button variant="outline" size="sm" onClick={() => void dismiss(t.cid)}>
-                    <X className="size-3.5" /> 清除
-                  </Button>
+                  {lastFile?.upload_state === "uploading" ? (
+                    <div className="space-y-1">
+                      <div className="h-1.5 w-full overflow-hidden rounded bg-muted">
+                        <div className="h-full rounded bg-[#2563eb] transition-all" style={{ width: `${Math.min(100, Math.max(0, lastFile.upload_percent ?? 0))}%` }} />
+                      </div>
+                      <p className="text-[11px] text-muted-foreground">正在传 WebDAV {lastFile.upload_percent ?? 0}%（{fmtSize(lastFile.upload_sent_bytes ?? 0)} / {fmtSize(lastFile.size_bytes)}），传完自动删服务器本地副本</p>
+                    </div>
+                  ) : lastFile?.upload_state === "queued" ? (
+                    <p className="text-[11px]" style={{ color: "#d97706" }}>已合成，排队传 WebDAV…</p>
+                  ) : null}
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {ready.length > 0 ? (
+                      <Button
+                        variant="outline"
+                        size="sm"
+                        onClick={() => {
+                          setPlaySrc(`/api/v1/dss/record/files/${encodeURIComponent(ready[ready.length - 1])}/play`);
+                          setPlayName(ready[ready.length - 1]);
+                        }}
+                      >
+                        <Play className="size-3.5" /> 回放{ready.length > 1 ? `（最新一段）` : ""}
+                      </Button>
+                    ) : synthesizing ? (
+                      <span className="text-[11px] text-muted-foreground">合成完成后这里会出现回放按钮，不用刷新页面。</span>
+                    ) : outs.length === 0 && !isError ? (
+                      <span className="text-[11px] text-muted-foreground">暂无合成文件（录制时间太短或未产出片段）。</span>
+                    ) : null}
+                    <Button variant="outline" size="sm" onClick={() => void dismiss(t.cid)}>
+                      <X className="size-3.5" /> 清除
+                    </Button>
+                  </div>
+                  {ready.length > 1 ? (
+                    <p className="truncate text-[11px] text-muted-foreground">共 {ready.length} 段，全部在下方录像文件列表里。</p>
+                  ) : null}
                 </div>
               );
             })}
@@ -903,8 +957,25 @@ export function RecordingsPage() {
       <section className="rounded-xl border border-border bg-card p-3 sm:p-4 space-y-2">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <h2 className="text-sm font-semibold">录像文件（{files.length}）</h2>
-          <span className="text-xs text-muted-foreground">按时间倒序 · 合计约 {fmtSize(totalLocal)}</span>
+          <span className="text-xs text-muted-foreground">
+            按时间倒序 · 合计约 {fmtSize(totalLocal)}
+            {storage?.webdav_status?.running && storage.webdav_status.upload_file
+              ? ` · 正在传 WebDAV ${storage.webdav_status.upload_percent}%`
+              : storage?.webdav_status && storage.webdav_status.pending > 0
+                ? ` · WebDAV 待传 ${storage.webdav_status.pending} 个`
+                : ""}
+          </span>
         </div>
+        {storage?.webdav_status?.running && storage.webdav_status.upload_file ? (
+          <div className="space-y-1">
+            <div className="h-1.5 w-full overflow-hidden rounded bg-muted">
+              <div className="h-full rounded bg-[#2563eb] transition-all" style={{ width: `${Math.min(100, Math.max(0, storage.webdav_status.upload_percent))}%` }} />
+            </div>
+            <p className="truncate text-[11px] text-muted-foreground">
+              上传中：{storage.webdav_status.upload_file} · {fmtSize(storage.webdav_status.upload_sent_bytes)} / {fmtSize(storage.webdav_status.upload_total_bytes)}（{storage.webdav_status.upload_percent}%）
+            </p>
+          </div>
+        ) : null}
         {files.length === 0 ? (
           <p className="text-xs text-muted-foreground">暂无录像文件。新建录制后，每 10 分钟合成一段会在这里出现。</p>
         ) : (
@@ -926,8 +997,18 @@ export function RecordingsPage() {
                     {f.webdav ? (
                       <span className="rounded border border-border px-1.5 py-0.5 text-[11px]" style={{ color: "#2563eb" }}>WebDAV</span>
                     ) : null}
+                    {f.upload_state === "uploading" ? (
+                      <span className="rounded border border-border px-1.5 py-0.5 text-[11px]" style={{ color: "#d97706" }}>上传中 {f.upload_percent ?? 0}%</span>
+                    ) : f.upload_state === "queued" ? (
+                      <span className="rounded border border-border px-1.5 py-0.5 text-[11px]" style={{ color: "#d97706" }}>排队上传</span>
+                    ) : null}
                   </div>
                   <div className="mt-0.5 truncate text-muted-foreground" title={f.name}>{fmtSize(f.size_bytes)} · {f.name}</div>
+                  {f.upload_state === "uploading" ? (
+                    <div className="h-1.5 w-full overflow-hidden rounded bg-muted">
+                      <div className="h-full rounded bg-[#2563eb] transition-all" style={{ width: `${Math.min(100, Math.max(0, f.upload_percent ?? 0))}%` }} />
+                    </div>
+                  ) : null}
                 </div>
                 <div className="mt-auto flex items-center gap-1.5">
                   <Button

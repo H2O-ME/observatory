@@ -230,6 +230,11 @@ class RecorderTask:
         self.last_error = ""
         self.segments_done = 0
         self.last_segment_at_ms = 0
+        # Output mp4 names this task produced (oldest first); lets the UI
+        # link a finished card straight to its playable file(s) and show
+        # "synthesizing" while a segment is still in the remux queue.
+        self.output_files: list[str] = []
+        self.pending_segments = 0
 
     def spec_dict(self) -> dict[str, Any]:
         """Persistent schedule descriptor (survives server/container restarts)."""
@@ -246,6 +251,8 @@ class RecorderTask:
             "started_at_ms": self.started_at_ms,
             "segments_done": self.segments_done,
             "last_error": self.last_error,
+            "output_files": list(self.output_files[-20:]),
+            "pending_segments": self.pending_segments,
         }
 
     def to_dict(self) -> dict[str, Any]:
@@ -274,6 +281,8 @@ class RecorderTask:
             "last_error": self.last_error,
             "segments_done": self.segments_done,
             "last_segment_at_ms": self.last_segment_at_ms,
+            "output_files": list(self.output_files[-20:]),
+            "pending_segments": self.pending_segments,
         }
 
     def _begin_actual_recording(self) -> None:
@@ -377,6 +386,10 @@ class RecorderTask:
                 ap = _safe_child(root, an, PART_A_RE)
                 if vp.exists() and seg_vbytes > 1024 and remux:
                     self.mgr._segment_quality[out_name] = self.quality
+                    self.pending_segments += 1
+                    if out_name not in self.output_files:
+                        self.output_files.append(out_name)
+                    self.mgr._persist_schedule()
                     self.mgr._enqueue_remux(
                         vp, ap if ap.exists() else None, out_name, self.cid, seg_pcm_real >= MIN_AUDIO_BYTES_FOR_TRACK
                     )
@@ -601,6 +614,9 @@ class DssRecorderManager:
                     task.state = str(spec["state"])
                     task.segments_done = int(spec.get("segments_done") or 0)
                     task.last_error = str(spec.get("last_error") or "")
+                    _ofs = spec.get("output_files") or []
+                    task.output_files = [str(x) for x in _ofs if isinstance(x, str)][-20:]
+                    task.pending_segments = int(spec.get("pending_segments") or 0)
                     self._tasks[cid] = task
                     continue
                 if orig_deadline and orig_deadline <= now_ms + 2000:
@@ -624,6 +640,9 @@ class DssRecorderManager:
                     task.state = "done"
                     task.segments_done = int(spec.get("segments_done") or 0)
                     task.last_error = str(spec.get("last_error") or "")
+                    _ofs = spec.get("output_files") or []
+                    task.output_files = [str(x) for x in _ofs if isinstance(x, str)][-20:]
+                    task.pending_segments = int(spec.get("pending_segments") or 0)
                     self._tasks[cid] = task
                     continue
                 task = RecorderTask(
@@ -696,6 +715,29 @@ class DssRecorderManager:
             # finished record — the segment count/labels survive too.
             if task.state in ("done", "error") or task.record_started_at_ms:
                 self._persist_schedule()
+
+    def segment_finished(self, out_name: str, ok: bool) -> None:
+        """Remux worker outcome for one segment produced by a still-known task."""
+        stem = Path(out_name).stem
+        for task in self._tasks.values():
+            if out_name in task.output_files:
+                if task.pending_segments > 0:
+                    task.pending_segments -= 1
+                if not ok:
+                    task.last_error = f"合成失败：{out_name}"
+                task.last_segment_at_ms = int(time.time() * 1000)
+                if task.state in ("done", "error") or task.record_started_at_ms:
+                    self._persist_schedule()
+                return
+        # Fallback for legacy restores whose output list is unknown: match
+        # by the cid encoded in the pretty filename so pending still drains.
+        cid, _label, _ms = _file_meta(out_name, {})
+        for task in self._tasks.values():
+            if task.pending_segments > 0 and task.cid == cid:
+                task.pending_segments -= 1
+                if not ok:
+                    task.last_error = f"合成失败：{stem}"
+                break
 
     @property
     def online_count(self) -> int:
@@ -814,11 +856,26 @@ class DssRecorderManager:
         except Exception:  # noqa: BLE001
             free, total = 0, 0
         local_bytes = sum(int(f["size_bytes"]) for f in self.list_files() if not f.get("webdav") or self.resolve_file(f["name"]))
+        wd_status: dict[str, Any] = {}
+        if self.webdav is not None:
+            _st = getattr(self.webdav, "status", {}) or {}
+            wd_status = {
+                "running": bool(_st.get("running")),
+                "pending": int(_st.get("pending") or 0),
+                "upload_file": str(_st.get("upload_file") or ""),
+                "upload_percent": int(_st.get("upload_percent") or 0),
+                "upload_sent_bytes": int(_st.get("upload_sent_bytes") or 0),
+                "upload_total_bytes": int(_st.get("upload_total_bytes") or 0),
+                "queued_files": [str(x) for x in (_st.get("queued_files") or [])],
+                "last_error": str(_st.get("last_error") or ""),
+                "uploaded_count": len(getattr(self.webdav, "uploaded", {}) or {}),
+            }
         return {
             "free_bytes": free,
             "total_bytes": total,
             "local_recordings_bytes": local_bytes,
             "webdav_enabled": bool(self.webdav is not None and self.webdav.enabled),
+            "webdav_status": wd_status,
             "profiles": {
                 k: {"label": v["label"], "video_bps": v["video_bps"]} for k, v in QUALITY_PROFILES.items()
             },
@@ -850,6 +907,20 @@ class DssRecorderManager:
                     "complete": True,
                 })
         local_by_name = {f["name"]: f for f in files}
+        # Overlay live upload state so the UI can show a progress bar on the
+        # exact file card being uploaded / waiting in queue.
+        if self.webdav is not None:
+            st = getattr(self.webdav, "status", {}) or {}
+            up_file = str(st.get("upload_file") or "")
+            queued = {str(x) for x in (st.get("queued_files") or [])}
+            for f in files:
+                if f["name"] == up_file and up_file:
+                    f["upload_state"] = "uploading"
+                    f["upload_percent"] = int(st.get("upload_percent") or 0)
+                    f["upload_sent_bytes"] = int(st.get("upload_sent_bytes") or 0)
+                elif f["name"] in queued:
+                    f["upload_state"] = "queued"
+                    f["upload_percent"] = 0
         if self.webdav is not None:
             for w in self.webdav.remote_files():
                 name = str(w.get("name") or "")
@@ -979,16 +1050,19 @@ class DssRecorderManager:
                         "dss recording segment saved %s (audio=%s size_mb=%.1f)",
                         out_name, audio_usable, final_out.stat().st_size / 1048576,
                     )
+                    self.segment_finished(out_name, True)
                     if self.webdav is not None and self.webdav.enabled:
                         self.webdav.enqueue(final_out)
                 else:
                     log.warning("dss recording remux failed %s rc=%s: %s", out_name, proc.returncode, (err or b"")[:200])
+                    self.segment_finished(out_name, False)
                     _unlink_inside(root, tmp_name, BUILDING_RE)
                     _unlink_inside(root, vp.name, PART_V_RE)
                     if ap is not None:
                         _unlink_inside(root, ap.name, PART_A_RE)
             except Exception as exc:  # noqa: BLE001
                 log.warning("dss recording remux error %s: %s", out_name, exc)
+                self.segment_finished(out_name, False)
                 with contextlib.suppress(Exception):
                     _unlink_inside(root, tmp_name, BUILDING_RE)
 
