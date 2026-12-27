@@ -63,6 +63,9 @@ interface DssCampus3DProps {
   selectedFloor: number | null;
   onSelectFloor: (segIndex: number, floor: number) => void;
   onOpenCamera: (camId: string) => void;
+  /** Multi-select recording mode: room clicks toggle instead of opening. */
+  selectedCams?: Set<string>;
+  onToggleCamera?: (camId: string) => void;
 }
 
 const INTERIOR_KEYS = ["south", "middle", "north"] as const;
@@ -362,7 +365,11 @@ export function DssCampus3D({
   selectedFloor,
   onSelectFloor,
   onOpenCamera,
+  selectedCams,
+  onToggleCamera,
 }: DssCampus3DProps) {
+  const pickRef = useRef<{ selected: Set<string> | undefined; toggle: ((id: string) => void) | undefined }>({ selected: selectedCams, toggle: onToggleCamera });
+  pickRef.current = { selected: selectedCams, toggle: onToggleCamera };
   const wrapRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const glRef = useRef<WebGLRenderingContext | null>(null);
@@ -933,10 +940,13 @@ export function DssCampus3D({
       const { selectedSeg: selSeg, selectedFloor: selFloor } = stateRef.current;
       const { origin, dir } = unprojectRay(px, py, camRef.current, rect.width, rect.height);
 
-      // Clicking directly on a room inside the open cutaway opens that camera.
+      // Clicking directly on a room inside the open cutaway opens that camera
+      // (or toggles it in recording multi-select mode).
       const roomId = pickRoom(px, py, rect.width, rect.height);
       if (roomId) {
-        onOpenCamera(roomId);
+        const pick = pickRef.current;
+        if (pick.selected && pick.toggle) pick.toggle(roomId);
+        else onOpenCamera(roomId);
         return;
       }
 

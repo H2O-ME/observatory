@@ -1,6 +1,7 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { Suspense, lazy, useCallback, useEffect, useMemo, useState } from "react";
 import {
   CalendarClock,
+  Cctv,
   Circle,
   Clock3,
   Download,
@@ -14,12 +15,32 @@ import {
 } from "lucide-react";
 
 import { EmptyBlock, ErrorBlock, LoadingBlock } from "@/components/async-state";
+import { DssCampus2D } from "@/components/dss-campus-2d";
 import { PageHeader } from "@/components/page-header";
 import { Button } from "@/components/ui/button";
+import { useViewport } from "@/hooks/use-viewport";
 import { cn } from "@/lib/utils";
-import { buildFloorGroups, naturalCompare, shortCamName, type DssCamLike } from "@/lib/dss-campus";
+import { FLOOR_LABELS, SEGMENTS, buildFloorGroups, shortCamName, type DssCamLike } from "@/lib/dss-campus";
 import { useAuth } from "@/store/auth";
 import { serverNow } from "@/store/clock";
+
+// Same lazy 3D bundle as the monitor page: watch devices never download it.
+const DssCampus3D = lazy(() =>
+  import("@/components/dss-campus-3d").then((mod) => ({ default: mod.DssCampus3D })),
+);
+
+type RecordViewMode = "campus2d" | "campus3d" | "groups";
+
+function defaultRecordView(watch: boolean): RecordViewMode {
+  if (watch) return "campus2d";
+  try {
+    const saved = sessionStorage.getItem("obs_dss_view_mode_v2");
+    if (saved === "campus3d" || saved === "campus2d" || saved === "groups") return saved;
+  } catch {
+    /* storage disabled */
+  }
+  return "campus2d";
+}
 
 interface RecordTask {
   cid: string;
@@ -121,11 +142,45 @@ function toLocalInputValue(ms: number): string {
 
 export function RecordingsPage() {
   const isAdmin = useAuth((s) => s.role === "admin");
+  const viewport = useViewport();
+  const isWatch = viewport === "watch";
   const [cameras, setCameras] = useState<DssCamLike[]>([]);
   const [camError, setCamError] = useState<string | null>(null);
   const [camLoading, setCamLoading] = useState(true);
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [query, setQuery] = useState("");
+  const [viewMode, setViewMode] = useState<RecordViewMode>(() => defaultRecordView(isWatch));
+  const [selectedSeg, setSelectedSeg] = useState<number | null>(null);
+  const [selectedFloor, setSelectedFloor] = useState<number | null>(null);
+
+  const switchViewMode = (next: RecordViewMode) => {
+    const target = isWatch && next === "campus3d" ? "campus2d" : next;
+    setViewMode(target);
+    try {
+      sessionStorage.setItem("obs_dss_view_mode_v2", target);
+    } catch {
+      /* ignore */
+    }
+  };
+
+  useEffect(() => {
+    if (isWatch && viewMode === "campus3d") setViewMode("campus2d");
+  }, [isWatch, viewMode]);
+
+  const handleSelectFloor = useCallback((segIndex: number, floor: number) => {
+    if (segIndex < 0 || floor < 0) {
+      if (segIndex >= 0) {
+        setSelectedSeg(segIndex);
+        setSelectedFloor(null);
+      } else {
+        setSelectedSeg(null);
+        setSelectedFloor(null);
+      }
+      return;
+    }
+    setSelectedSeg(segIndex);
+    setSelectedFloor(floor);
+  }, []);
   const [quality, setQuality] = useState<string>("720p");
   const [withAudio, setWithAudio] = useState(true);
   const [durationKey, setDurationKey] = useState("open");
@@ -188,25 +243,37 @@ export function RecordingsPage() {
 
   const runningMap = useMemo(() => new Map(tasks.filter((t) => t.running).map((t) => [t.cid, t])), [tasks]);
 
-  const floorGroups = useMemo(() => buildFloorGroups(cameras), [cameras]);
-  const allGroups = useMemo(() => [...floorGroups.groups.values()], [floorGroups]);
-  const filteredGroups = useMemo(() => {
-    const q = query.trim();
-    if (!q) return allGroups;
-    const hit = (c: DssCamLike) => shortCamName(c).includes(q) || c.id.includes(q) || (c.org || "").includes(q);
-    return allGroups
-      .map((g) => ({ ...g, cameras: g.cameras.filter(hit) }))
-      .filter((g) => g.cameras.length > 0);
-  }, [allGroups, query]);
+  const { groups: floorGroups, unmapped } = useMemo(() => buildFloorGroups(cameras), [cameras]);
+  const floorGroup = (seg: number, floor: number) => floorGroups.get(`${SEGMENTS[seg].prefix}${FLOOR_LABELS[floor - 1]}`);
+  const activeFloorGroup = selectedSeg !== null && selectedFloor !== null ? floorGroup(selectedSeg, selectedFloor) : undefined;
+  const busyCams = useMemo(() => new Set(tasks.filter((t) => t.running).map((t) => t.cid)), [tasks]);
 
-  const toggleCam = (id: string) => {
+  const toggleCam = useCallback((id: string) => {
     setSelected((prev) => {
       const next = new Set(prev);
       if (next.has(id)) next.delete(id);
       else next.add(id);
       return next;
     });
-  };
+  }, []);
+
+  const toggleMany = useCallback((ids: string[]) => {
+    setSelected((prev) => {
+      const next = new Set(prev);
+      const all = ids.length > 0 && ids.every((id) => next.has(id));
+      for (const id of ids) {
+        if (all) next.delete(id);
+        else next.add(id);
+      }
+      return next;
+    });
+  }, []);
+
+  const searchHits = useMemo(() => {
+    const q = query.trim();
+    if (!q) return null;
+    return cameras.filter((c) => shortCamName(c).includes(q) || c.id.includes(q) || (c.org || "").includes(q));
+  }, [cameras, query]);
 
   const durationS: number | null = useMemo(() => {
     if (durationKey === "custom") {
@@ -298,9 +365,29 @@ export function RecordingsPage() {
       <PageHeader
         title="录制中心"
         eyebrow="服务器后台录制"
-        description="录制在服务器独立运行：关掉网页、切换页面都不会中断。选好通道、画质、时长（也可以预约到点再录），系统会按当前设置帮你估算文件大小；WebDAV 凭据仍仅管理员可见。"
+        description="和视频监控同一套楼层平面 / 3D 导览 / 分组卡片选通道：点房间就是选中/取消，反复点不影响正在录的。选好画质、时长（或预约），下方实时估算文件大小；WebDAV 凭据仍仅管理员可见。"
         actions={
           <>
+            <div className="flex rounded-lg border border-border bg-card p-1">
+              {(
+                (isWatch
+                  ? [["campus2d", "楼层平面"], ["groups", "分组卡片"]]
+                  : [["campus2d", "楼层平面"], ["campus3d", "3D 导览"], ["groups", "分组卡片"]]) as Array<[RecordViewMode, string]>
+              ).map(([key, label]) => (
+                <button
+                  key={key}
+                  type="button"
+                  aria-pressed={viewMode === key}
+                  onClick={() => switchViewMode(key)}
+                  className={cn(
+                    "rounded-md px-2.5 py-1 text-xs font-medium transition-colors",
+                    viewMode === key ? "bg-primary text-primary-foreground" : "text-muted-foreground hover:bg-muted",
+                  )}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
             <Button variant="outline" size="sm" onClick={() => void loadCameras()} disabled={camLoading}>
               <RefreshCw className={cn("size-4", camLoading && "animate-spin")} /> 刷新通道
             </Button>
@@ -350,56 +437,225 @@ export function RecordingsPage() {
           <EmptyBlock title="暂未读取到监控通道，请点「刷新通道」重试" />
         ) : null}
 
-        <div className="grid max-h-[320px] gap-3 overflow-y-auto pr-1 sm:grid-cols-2 lg:grid-cols-3">
-          {filteredGroups.map((g) => (
-            <div key={g.key} className="space-y-1.5">
-              <div className="flex items-center justify-between">
-                <span className="text-xs font-medium text-muted-foreground">{g.label}</span>
-                <button
-                  type="button"
-                  className="text-xs underline text-muted-foreground"
-                  onClick={() => {
-                    setSelected((prev) => {
-                      const next = new Set(prev);
-                      const all = g.cameras.every((c) => next.has(c.id));
-                      for (const c of g.cameras) {
-                        if (all) next.delete(c.id);
-                        else next.add(c.id);
-                      }
-                      return next;
-                    });
-                  }}
-                >
-                  {g.cameras.length > 0 && g.cameras.every((c) => selected.has(c.id)) ? "取消本组" : "全选本组"}
-                </button>
-              </div>
+        {searchHits ? (
+          <div className="space-y-2">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="text-xs text-muted-foreground">搜索「{query.trim()}」命中 {searchHits.length} 路</span>
+              <button type="button" className="text-xs underline text-muted-foreground" onClick={() => toggleMany(searchHits.map((c) => c.id))}>
+                {searchHits.length > 0 && searchHits.every((c) => selected.has(c.id)) ? "取消命中" : "全选命中"}
+              </button>
+            </div>
+            {searchHits.length === 0 ? (
+              <p className="text-xs text-muted-foreground">没有匹配的通道。</p>
+            ) : (
               <div className="flex flex-wrap gap-1.5">
-                {g.cameras.map((cam) => {
+                {searchHits.map((cam) => {
                   const checked = selected.has(cam.id);
                   const task = runningMap.get(cam.id);
                   return (
-                    <label
+                    <button
                       key={cam.id}
+                      type="button"
+                      aria-pressed={checked}
+                      onClick={() => toggleCam(cam.id)}
                       className={cn(
-                        "inline-flex cursor-pointer items-center gap-1.5 rounded-md border px-2 py-1 text-xs",
+                        "inline-flex items-center gap-1.5 rounded-md border px-2 py-1 text-xs",
                         checked ? "border-primary bg-primary/10 text-foreground" : "border-border text-muted-foreground hover:bg-accent",
                       )}
                     >
-                      <input type="checkbox" checked={checked} onChange={() => toggleCam(cam.id)} className="size-3.5" />
                       <span>{shortCamName(cam)}</span>
-                      {task ? (
-                        <span style={{ color: "#dc2626" }}>{task.scheduled ? "已预约" : "录制中"}</span>
-                      ) : null}
-                    </label>
+                      {task ? <span style={{ color: "#dc2626" }}>{task.scheduled ? "已预约" : "录制中"}</span> : null}
+                    </button>
                   );
                 })}
               </div>
-            </div>
-          ))}
-          {filteredGroups.length === 0 && cameras.length > 0 ? (
-            <p className="text-xs text-muted-foreground">没有匹配「{query}」的通道。</p>
-          ) : null}
-        </div>
+            )}
+          </div>
+        ) : null}
+
+        {!searchHits && cameras.length > 0 ? (
+          <div className="space-y-4">
+            {viewMode === "campus3d" && !isWatch ? (
+              <Suspense fallback={<LoadingBlock label="正在加载 3D 模型…" />}>
+                <DssCampus3D
+                  floorGroups={floorGroups}
+                  selectedSeg={selectedSeg}
+                  selectedFloor={selectedFloor}
+                  onSelectFloor={handleSelectFloor}
+                  onOpenCamera={toggleCam}
+                  selectedCams={selected}
+                  onToggleCamera={toggleCam}
+                />
+              </Suspense>
+            ) : null}
+            {viewMode === "campus2d" ? (
+              <DssCampus2D
+                floorGroups={floorGroups}
+                selectedSeg={selectedSeg}
+                selectedFloor={selectedFloor}
+                onSelectFloor={handleSelectFloor}
+                onOpenCamera={toggleCam}
+                selectedCams={selected}
+                onToggleCamera={toggleCam}
+                busyCams={busyCams}
+              />
+            ) : null}
+
+            {activeFloorGroup && viewMode === "campus3d" && !isWatch ? (
+              <section className="space-y-2.5 rounded-lg border border-border bg-card p-3 sm:p-4">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <h2 className="text-sm font-semibold">
+                    {activeFloorGroup.label} · {activeFloorGroup.cameras.length} 路监控
+                  </h2>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      className="text-xs underline text-muted-foreground"
+                      onClick={() => toggleMany(activeFloorGroup.cameras.map((c) => c.id))}
+                    >
+                      {activeFloorGroup.cameras.length > 0 && activeFloorGroup.cameras.every((c) => selected.has(c.id)) ? "取消本层" : "全选本层"}
+                    </button>
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      onClick={() => {
+                        setSelectedSeg(null);
+                        setSelectedFloor(null);
+                      }}
+                    >
+                      取消选中
+                    </Button>
+                  </div>
+                </div>
+                <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-3 lg:grid-cols-5">
+                  {activeFloorGroup.cameras.map((cam) => {
+                    const picked = selected.has(cam.id);
+                    const task = runningMap.get(cam.id);
+                    return (
+                      <button
+                        key={cam.id}
+                        type="button"
+                        aria-pressed={picked}
+                        onClick={() => toggleCam(cam.id)}
+                        className={cn(
+                          "group flex flex-col items-start rounded-lg border p-3 text-left transition-colors",
+                          picked ? "border-primary bg-primary/10" : "border-border bg-background hover:border-foreground/40 active:bg-muted",
+                        )}
+                      >
+                        <div className="flex w-full items-center justify-between text-muted-foreground">
+                          <Cctv className="size-4" />
+                          <span className="text-xs">{picked ? "已选" : "选择"}</span>
+                        </div>
+                        <span className="mt-2 text-sm font-semibold text-foreground">{shortCamName(cam)}</span>
+                        <span className="font-mono text-[10px] text-muted-foreground">
+                          {cam.id.split("$")[0]}
+                          {task ? <span style={{ color: "#dc2626" }}> · {task.scheduled ? "已预约" : "录制中"}</span> : null}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </section>
+            ) : null}
+
+            {viewMode !== "groups" && unmapped.length > 0 ? (
+              <section className="space-y-2 rounded-lg border border-border bg-card p-3 sm:p-4">
+                <h2 className="text-sm font-semibold">其他未定位通道（{unmapped.length}）</h2>
+                <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
+                  {unmapped.map((cam) => {
+                    const picked = selected.has(cam.id);
+                    const task = runningMap.get(cam.id);
+                    return (
+                      <Button
+                        key={cam.id}
+                        size="sm"
+                        variant={picked ? "default" : "outline"}
+                        aria-pressed={picked}
+                        onClick={() => toggleCam(cam.id)}
+                      >
+                        {shortCamName(cam)}
+                        {task ? <span style={{ color: picked ? "#fff" : "#dc2626" }}> · {task.scheduled ? "已预约" : "录制中"}</span> : null}
+                      </Button>
+                    );
+                  })}
+                </div>
+              </section>
+            ) : null}
+
+            {viewMode === "groups" ? (
+              <div className="space-y-5">
+                {[...floorGroups.values()].map((g) => (
+                  <section key={g.key} className="min-w-0 space-y-2.5">
+                    <div className="flex flex-wrap items-baseline justify-between gap-2">
+                      <h2 className="text-sm font-semibold text-foreground">{g.label}</h2>
+                      <span className="flex items-center gap-3 text-xs text-muted-foreground">
+                        <span>{g.cameras.length} 路监控</span>
+                        <button
+                          type="button"
+                          className="underline"
+                          onClick={() => toggleMany(g.cameras.map((c) => c.id))}
+                        >
+                          {g.cameras.length > 0 && g.cameras.every((c) => selected.has(c.id)) ? "取消本组" : "全选本组"}
+                        </button>
+                      </span>
+                    </div>
+                    <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
+                      {g.cameras.map((cam) => {
+                        const picked = selected.has(cam.id);
+                        const task = runningMap.get(cam.id);
+                        return (
+                          <button
+                            key={cam.id}
+                            type="button"
+                            aria-pressed={picked}
+                            onClick={() => toggleCam(cam.id)}
+                            className={cn(
+                              "group flex min-w-0 items-center gap-3 rounded-lg border p-3 text-left transition-colors",
+                              picked ? "border-primary bg-primary/10" : "border-border bg-card hover:bg-accent",
+                            )}
+                          >
+                            <Cctv className="size-4 shrink-0 text-muted-foreground" />
+                            <span className="min-w-0 flex-1 truncate text-sm font-medium">{shortCamName(cam)}</span>
+                            {task ? (
+                              <span className="shrink-0 text-xs" style={{ color: "#dc2626" }}>{task.scheduled ? "已预约" : "录制中"}</span>
+                            ) : null}
+                            <span className={cn("size-4 shrink-0 rounded border", picked ? "border-primary bg-primary" : "border-border bg-background")} aria-hidden />
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </section>
+                ))}
+                {unmapped.length > 0 ? (
+                  <section className="min-w-0 space-y-2.5">
+                    <h2 className="text-sm font-semibold text-foreground">其他未定位通道</h2>
+                    <div className="flex flex-wrap gap-1.5">
+                      {unmapped.map((cam) => {
+                        const picked = selected.has(cam.id);
+                        const task = runningMap.get(cam.id);
+                        return (
+                          <button
+                            key={cam.id}
+                            type="button"
+                            aria-pressed={picked}
+                            onClick={() => toggleCam(cam.id)}
+                            className={cn(
+                              "inline-flex items-center gap-1.5 rounded-md border px-2 py-1 text-xs",
+                              picked ? "border-primary bg-primary/10 text-foreground" : "border-border text-muted-foreground hover:bg-accent",
+                            )}
+                          >
+                            <span>{shortCamName(cam)}</span>
+                            {task ? <span style={{ color: "#dc2626" }}>{task.scheduled ? "已预约" : "录制中"}</span> : null}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </section>
+                ) : null}
+              </div>
+            ) : null}
+          </div>
+        ) : null}
 
         <div className="grid gap-3 border-t border-border pt-3 sm:grid-cols-2 lg:grid-cols-4">
           <fieldset className="space-y-1.5">
@@ -635,6 +891,3 @@ export function RecordingsPage() {
     </div>
   );
 }
-
-// Keep naturalCompare referenced for future room-order sorts in this module.
-void naturalCompare;

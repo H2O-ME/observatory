@@ -10,6 +10,11 @@ interface DssCampus2DProps {
   selectedFloor: number | null;
   onSelectFloor: (segIndex: number, floor: number) => void;
   onOpenCamera: (camId: string) => void;
+  /** Multi-select recording mode: room cells show checkbox state instead of Play. */
+  selectedCams?: Set<string>;
+  onToggleCamera?: (camId: string) => void;
+  /** Cids currently recording/scheduled, marked with a red dot. */
+  busyCams?: Set<string>;
 }
 
 const BAYS = [5, 4, 3, 2, 1]; // West to east
@@ -57,7 +62,12 @@ function Desks() {
   );
 }
 
-export function DssCampus2D({ floorGroups, selectedSeg, selectedFloor, onSelectFloor, onOpenCamera }: DssCampus2DProps) {
+export function DssCampus2D({ floorGroups, selectedSeg, selectedFloor, onSelectFloor, onOpenCamera, selectedCams, onToggleCamera, busyCams }: DssCampus2DProps) {
+  const pickMode = Boolean(selectedCams && onToggleCamera);
+  const pickCamera = (id: string) => {
+    if (pickMode && onToggleCamera) onToggleCamera(id);
+    else onOpenCamera(id);
+  };
   const groupAt = (s: number, f: number) => floorGroups.get(SEGMENTS[s].prefix + FLOOR_LABELS[f - 1]);
   const firstFloor = (s: number) => FLOOR_LABELS.findIndex((_, i) => groupAt(s, i + 1)) + 1;
   const segIndex = selectedSeg ?? Math.max(0, SEGMENTS.findIndex((seg) => firstFloor(seg.segIndex)));
@@ -152,22 +162,40 @@ export function DssCampus2D({ floorGroups, selectedSeg, selectedFloor, onSelectF
             {BAYS.map((b) => {
               const room = rooms.get(b);
               const number = `${floor}0${b}`;
+              const picked = Boolean(room && selectedCams?.has(room.id));
+              const busy = Boolean(room && busyCams?.has(room.id));
               return (
                 <button
                   key={b} type="button" disabled={!room}
-                  onClick={() => room && onOpenCamera(room.id)}
-                  aria-label={room ? `播放 ${shortCamName(room)}` : `${number} 无机位`}
-                  className="group relative flex min-w-0 flex-col items-center justify-center gap-2 bg-card px-0.5 py-4 transition-colors hover:bg-accent disabled:bg-muted disabled:text-muted-foreground sm:px-2"
+                  onClick={() => room && pickCamera(room.id)}
+                  aria-pressed={pickMode ? picked : undefined}
+                  aria-label={room ? (pickMode ? `${picked ? "取消选择" : "选择"}录制 ${shortCamName(room)}` : `播放 ${shortCamName(room)}`) : `${number} 无机位`}
+                  className={cn(
+                    "group relative flex min-w-0 flex-col items-center justify-center gap-2 bg-card px-0.5 py-4 transition-colors hover:bg-accent disabled:bg-muted disabled:text-muted-foreground sm:px-2",
+                    picked && "bg-primary/15 hover:bg-primary/20",
+                  )}
                 >
                   <svg viewBox="0 0 16 16" aria-hidden="true" className="absolute -top-0.5 left-1 size-3 text-muted-foreground sm:left-2 sm:size-4" fill="none" stroke="currentColor">
                     <path d="M0 1H16" stroke="var(--c-bg)" strokeWidth="2" /><path d="M1 1V15A14 14 0 0 0 15 1" />
                   </svg>
+                  {busy ? <span className="absolute right-1 top-1 size-2 rounded-full sm:right-2 sm:top-2" style={{ backgroundColor: "#ef4444" }} aria-label="录制中" /> : null}
                   <span className="text-sm font-semibold tabular-nums sm:text-lg">{number}</span>
                   <Desks />
                   {room ? (
-                    <span className="inline-flex items-center justify-center gap-1 rounded px-2 py-1 text-xs text-white group-hover:shadow-sm" style={{ backgroundColor: seg.accent }}>
-                      <Play className="size-3 fill-current" /><span className="hidden sm:inline">播放</span>
-                    </span>
+                    pickMode ? (
+                      <span
+                        className={cn(
+                          "inline-flex items-center justify-center gap-1 rounded px-2 py-1 text-xs",
+                          picked ? "bg-primary text-primary-foreground" : "border border-border text-muted-foreground group-hover:shadow-sm",
+                        )}
+                      >
+                        {picked ? "已选" : "选择录制"}
+                      </span>
+                    ) : (
+                      <span className="inline-flex items-center justify-center gap-1 rounded px-2 py-1 text-xs text-white group-hover:shadow-sm" style={{ backgroundColor: seg.accent }}>
+                        <Play className="size-3 fill-current" /><span className="hidden sm:inline">播放</span>
+                      </span>
+                    )
                   ) : <span className="py-1 text-[10px] sm:text-xs">无机位</span>}
                   <span className="absolute inset-x-[20%] bottom-0 border-b-2 border-muted-foreground/50" />
                 </button>
@@ -179,11 +207,21 @@ export function DssCampus2D({ floorGroups, selectedSeg, selectedFloor, onSelectF
         {others.length > 0 ? (
           <div className="mt-3 flex flex-wrap items-center gap-2">
             <span className="text-xs text-muted-foreground">其他机位</span>
-            {others.map((cam) => (
-              <Button key={cam.id} size="sm" variant="outline" onClick={() => onOpenCamera(cam.id)}>
-                <Cctv data-icon="inline-start" />{shortCamName(cam)}
-              </Button>
-            ))}
+            {others.map((cam) => {
+              const picked = Boolean(selectedCams?.has(cam.id));
+              const busy = Boolean(busyCams?.has(cam.id));
+              return (
+                <Button
+                  key={cam.id} size="sm" variant={picked ? "default" : "outline"}
+                  aria-pressed={pickMode ? picked : undefined}
+                  onClick={() => pickCamera(cam.id)}
+                >
+                  <Cctv data-icon="inline-start" />{shortCamName(cam)}
+                  {busy ? <span className="size-1.5 rounded-full" style={{ backgroundColor: "#ef4444" }} aria-label="录制中" /> : null}
+                  {pickMode ? (picked ? "·已选" : "") : null}
+                </Button>
+              );
+            })}
           </div>
         ) : null}
       </section>
