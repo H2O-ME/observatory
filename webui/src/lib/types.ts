@@ -398,19 +398,44 @@ export interface ControlGrant {
 
 // ---------------------------------------------------------------------- auth ---
 
+export type UserRole = "admin" | "user";
+
 export interface LoginResult {
   token: string;
   expires_at_ms: number;
   version: string;
+  role?: UserRole;
+  username?: string;
+  display_name?: string;
+  permissions?: string[];
 }
 
 export interface SessionInfo {
   authenticated: boolean;
   totp_enabled: boolean;
+  role?: UserRole;
+  username?: string;
+  display_name?: string;
+  permissions?: string[];
   version: string;
   console_host: string;
   base_urls: string[];
   server_time_ms: number;
+}
+
+export interface ConsoleUserItem {
+  id: number;
+  username: string;
+  display_name: string;
+  enabled: boolean;
+  permissions: string[];
+  created_at_ms: number;
+  updated_at_ms: number;
+}
+
+export interface UsersListResponse {
+  users: ConsoleUserItem[];
+  features: Array<{ key: string; label: string }>;
 }
 
 export interface TotpSetup {
@@ -421,6 +446,7 @@ export interface TotpSetup {
 export interface OkResult {
   ok: boolean;
   message: string;
+  token?: string;
 }
 
 // ------------------------------------------------------------------- settings ---

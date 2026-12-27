@@ -267,10 +267,34 @@ class FileTransfer(Base):
     expires_at_ms: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
 
 
+class ConsoleUser(Base):
+    """Secondary console user with per-feature read grants (v13).
+
+    The primary administrator continues to authenticate against the password
+    hash in ``settings`` (``sub='admin'``); rows here are additional accounts
+    whose sessions carry ``sub='user:<id>'`` and a ``role='user'`` claim.
+    """
+
+    __tablename__ = "console_users"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    username: Mapped[str] = mapped_column(String(64), unique=True, index=True)
+    password_hash: Mapped[str] = mapped_column(String(128), default="")
+    display_name: Mapped[str] = mapped_column(String(64), default="")
+    enabled: Mapped[int] = mapped_column(Integer, default=1)
+    #: JSON list of granted feature keys, e.g. ["dss", "wall"]. Empty = no pages.
+    permissions: Mapped[list[str]] = mapped_column(JSON, default=list)
+    #: Bumped on password reset / disable so outstanding JWTs stop working.
+    token_version: Mapped[int] = mapped_column(Integer, default=1)
+    created_at_ms: Mapped[int] = mapped_column(BigInteger, default=now_ms)
+    updated_at_ms: Mapped[int] = mapped_column(BigInteger, default=now_ms)
+
+
 __all__ = [
     "AuditEntry",
     "Base",
     "Command",
+    "ConsoleUser",
     "Device",
     "DeviceTokenHistory",
     "FileTransfer",

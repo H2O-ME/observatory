@@ -160,4 +160,128 @@ async def require_admin(request: Request) -> dict:
         if key_payload is not None:
             return key_payload
         raise AppError.auth(reason)
+    if str(payload.get("role") or "admin") != "admin":
+        # 子用户令牌即便持有 role/user 声明也不能调用仅管理员的写接口。
+        from .permissions import forbidden  # noqa: PLC0415
+
+        raise forbidden("该操作仅限管理员")
     return payload
+
+
+def _feature_for_request(request: Request) -> str | None:
+    """Map an authenticated console request to its required feature key (read ops only)."""
+
+    path = request.url.path or ""
+    method = (request.method or "GET").upper()
+    parts = [p for p in path.split("/") if p]
+    # Expected shape: /api/v1/...
+    rel = parts[2:] if len(parts) >= 2 and parts[0] == "api" else parts
+    if not rel:
+        return None
+    head = rel[0]
+
+    if head == "dss":
+        return "dss"
+    if head == "devices":
+        # /devices list & detail & frames are under wall; /files are under files or wall
+        if len(rel) >= 2 and rel[1] == "history":
+            return "wall"
+        if len(rel) >= 3 and rel[2] == "files":
+            # File browsing/download allowed for either files-capable grant or wall;
+            # raw binary downloads also serve archive/transfer retrieval.
+            return "__files__"
+        if len(rel) >= 3 and rel[2] in ("commands", "control"):
+            # Only viewing command history is a read; creating commands / control is admin-only.
+            return "wall" if method == "GET" else None
+        if len(rel) >= 3 and rel[2] in ("frames", "timeline"):
+            return "wall"
+        if len(rel) >= 2 and rel[1] == "file-transfers":
+            return "wall"
+        return "wall"
+    if head == "file-transfers":
+        return "transfers" if method in ("GET", "HEAD") else None
+    if head == "backup":
+        return "backup" if method in ("GET", "HEAD") else None
+    if head == "updates":
+        return "updates" if method in ("GET", "HEAD") else None
+    if head == "audit":
+        return "audit"
+    if head == "system":
+        return "__admin_only__"
+    return None
+
+
+async def _db_validate_user(request: Request, payload: dict) -> dict | None:
+    """Return enriched payload for a still-valid secondary user, else None."""
+
+    database = getattr(request.app.state, "db", None)
+    if database is None:
+        return None
+    from ..core.models import ConsoleUser  # noqa: PLC0415
+    from .permissions import user_features, user_id_from_payload  # noqa: PLC0415
+
+    uid = user_id_from_payload(payload)
+    if uid is None:
+        return None
+    async with database.sessionmaker() as session:
+        user = await session.get(ConsoleUser, uid)
+        if user is None or int(user.enabled or 0) != 1:
+            return None
+        if int(payload.get("pv", 0) or 0) != int(user.token_version or 1):
+            return None
+        perms = user_features(user)
+    enriched = dict(payload)
+    enriched["permissions"] = perms
+    return enriched
+
+
+async def require_console_access(request: Request) -> dict:
+    """Accept either an administrator session or a secondary user with the right grant."""
+
+    payload, reason = check_console_session(request)
+    if payload is None:
+        key_payload = await _api_key_payload(request)
+        if key_payload is not None:
+            return key_payload
+        raise AppError.auth(reason)
+
+    if str(payload.get("role") or "admin") == "admin":
+        return payload
+
+    from .permissions import forbidden  # noqa: PLC0415
+
+    user_payload = await _db_validate_user(request, payload)
+    if user_payload is None:
+        raise AppError.auth("账号已被停用或密码已重置，请重新登录")
+
+    method = (request.method or "GET").upper()
+    feature = _feature_for_request(request)
+    perms = set(user_payload.get("permissions") or [])
+
+    if method not in ("GET", "HEAD", "OPTIONS"):
+        # Self-service password change re-verifies the current password inside auth.py.
+        if (request.url.path or "").endswith("/auth/password"):
+            return user_payload
+        # Read-only file listing / search / stat uses POST /devices/{uid}/files/op.
+        parts = [p for p in (request.url.path or "").split("/") if p]
+        rel = parts[2:] if len(parts) >= 2 and parts[0] == "api" else parts
+        is_files_op = len(rel) == 4 and rel[0] == "devices" and rel[2] == "files" and rel[3] == "op"
+        if is_files_op and ("wall" in perms or "transfers" in perms):
+            try:
+                body = await request.json()
+            except Exception:  # noqa: BLE001 - malformed body rejected downstream
+                body = {}
+            op = str(body.get("op") or "") if isinstance(body, dict) else ""
+            if op in ("list", "drives", "search", "stat", "info"):
+                return user_payload
+        raise forbidden("当前账号为只读权限，不能执行该操作")
+
+    if feature == "__admin_only__" or feature is None:
+        raise forbidden("当前账号没有该功能权限")
+    if feature == "__files__":
+        # Allow file browsing when either device-wall or file-retrieval was granted.
+        if not ("wall" in perms or "transfers" in perms):
+            raise forbidden("当前账号没有文件查看权限")
+    elif feature not in perms:
+        raise forbidden(f"当前账号未开通「{feature}」权限")
+    return user_payload

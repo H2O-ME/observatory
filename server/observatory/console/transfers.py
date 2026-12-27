@@ -43,7 +43,7 @@ from ..core.db import get_session
 from ..core.errors import AppError
 from ..core.models import Device, FileTransfer
 from . import audit
-from .deps import client_ip, get_links, require_admin, store
+from .deps import client_ip, get_links, require_console_access, store
 from .devices import load_device, resolve_feature_target
 from .dto import stamp
 from .envelope import ConsoleRoute
@@ -51,7 +51,7 @@ from .files import MAX_CHUNK_BYTES, _unwrap_agent_payload, ensure_reachable
 
 log = logging.getLogger(__name__)
 
-router = APIRouter(tags=["transfers"], dependencies=[Depends(require_admin)], route_class=ConsoleRoute)
+router = APIRouter(tags=["transfers"], dependencies=[Depends(require_console_access)], route_class=ConsoleRoute)
 
 #: Fixed retention: the operator asked for exactly 24 h, no settings key.
 RETENTION_MS = 24 * 60 * 60 * 1000

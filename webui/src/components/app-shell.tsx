@@ -29,6 +29,7 @@ import {
   Sun,
   SunMoon,
   UserRound,
+  UsersRound,
 } from "lucide-react";
 
 import { Button, buttonVariants } from "@/components/ui/button";
@@ -43,7 +44,7 @@ import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip
 import { useViewport } from "@/hooks/use-viewport";
 import { THEME_LABEL, useTheme, type ThemeMode } from "@/lib/theme";
 import { cn } from "@/lib/utils";
-import { useAuth } from "@/store/auth";
+import { canAccessFeature, useAuth } from "@/store/auth";
 import { useLive } from "@/store/live";
 
 type Icon = typeof MonitorSmartphone;
@@ -53,34 +54,47 @@ interface NavEntry {
   label: string;
   hint: string;
   icon: Icon;
+  feature?: string;
 }
 
 const NAV_GROUPS: Array<{ label: string; items: NavEntry[] }> = [
   {
     label: "监控",
     items: [
-      { to: "/wall", label: "设备墙", hint: "全部受控端", icon: MonitorSmartphone },
-      { to: "/dss", label: "视频监控", hint: "校园监控", icon: Cctv },
-      { to: "/transfers", label: "文件取回", hint: "服务器暂存", icon: Download },
-      { to: "/backup", label: "归档", hint: "远端备份", icon: Archive },
-      { to: "/updates", label: "更新", hint: "受控端版本", icon: PackageCheck },
-      { to: "/audit", label: "审计", hint: "操作留痕", icon: ScrollText },
+      { to: "/wall", label: "设备墙", hint: "全部受控端", icon: MonitorSmartphone, feature: "wall" },
+      { to: "/dss", label: "视频监控", hint: "校园监控", icon: Cctv, feature: "dss" },
+      { to: "/transfers", label: "文件取回", hint: "服务器暂存", icon: Download, feature: "transfers" },
+      { to: "/backup", label: "归档", hint: "远端备份", icon: Archive, feature: "backup" },
+      { to: "/updates", label: "更新", hint: "受控端版本", icon: PackageCheck, feature: "updates" },
+      { to: "/audit", label: "审计", hint: "操作留痕", icon: ScrollText, feature: "audit" },
     ],
   },
   {
     label: "管理",
     items: [
-      { to: "/system", label: "系统", hint: "服务端状态", icon: ServerCog },
-      { to: "/settings", label: "设置", hint: "全局配置", icon: SettingsIcon },
-      { to: "/agent-access", label: "Agent 接入", hint: "本地自动化", icon: Bot },
+      { to: "/users", label: "用户管理", hint: "账号与功能授权", icon: UsersRound, feature: "__admin__" },
+      { to: "/system", label: "系统", hint: "服务端状态", icon: ServerCog, feature: "__admin__" },
+      { to: "/settings", label: "设置", hint: "全局配置", icon: SettingsIcon, feature: "__admin__" },
+      { to: "/agent-access", label: "Agent 接入", hint: "本地自动化", icon: Bot, feature: "__admin__" },
     ],
   },
 ];
 
-const NAV = NAV_GROUPS.flatMap((group) => group.items);
+/** The first four granted destinations live in the dock; the rest behind "more". */
+const DOCK_ROUTES = ["/dss", "/wall", "/transfers", "/backup", "/updates", "/audit"];
 
-/** The four most-used destinations live in the dock; the rest behind "more". */
-const DOCK_ROUTES = ["/wall", "/backup", "/updates", "/audit"];
+function useVisibleGroups() {
+  const role = useAuth((s) => s.role);
+  const permissions = useAuth((s) => s.permissions);
+  return NAV_GROUPS.map((g) => ({
+    ...g,
+    items: g.items.filter((entry) => !entry.feature || canAccessFeature({ role, permissions }, entry.feature)),
+  })).filter((g) => g.items.length > 0);
+}
+
+function useVisibleNav() {
+  return useVisibleGroups().flatMap((g) => g.items);
+}
 
 const THEME_ICON: Record<ThemeMode, Icon> = {
   system: SunMoon,
@@ -249,6 +263,7 @@ function SidebarStatus() {
 }
 
 function DesktopSidebar({ active }: { active: (to: string) => boolean }) {
+  const groups = useVisibleGroups();
   return (
     <aside className="hidden w-[240px] shrink-0 flex-col border-r border-border bg-background lg:flex">
       <div className="flex items-center gap-3 px-4 py-5">
@@ -256,7 +271,7 @@ function DesktopSidebar({ active }: { active: (to: string) => boolean }) {
       </div>
 
       <nav aria-label="主导航" className="min-h-0 flex-1 overflow-y-auto hide-scrollbar px-3 pb-4">
-        {NAV_GROUPS.map((group, index) => (
+        {groups.map((group, index) => (
           <div key={group.label} className={index > 0 ? "mt-6" : undefined}>
             <div className="px-2 py-2 text-xs font-semibold text-muted-foreground">{group.label}</div>
             <ul className="flex flex-col gap-0.5">
@@ -330,6 +345,8 @@ function MoreSheet({
   const version = useAuth((state) => state.version);
   const liveVersion = useLive((state) => state.version);
   const { mode, set } = useTheme();
+  const navItems = useVisibleNav();
+  const dockKeys = navItems.filter((entry) => DOCK_ROUTES.includes(entry.to)).slice(0, 4).map((e) => e.to);
 
   const go = (to: string) => {
     onOpenChange(false);
@@ -347,7 +364,7 @@ function MoreSheet({
         </SheetHeader>
 
         <div className="flex flex-col gap-0.5 px-3">
-          {NAV.filter((entry) => !DOCK_ROUTES.includes(entry.to)).map((entry) => {
+          {navItems.filter((entry) => !dockKeys.includes(entry.to)).map((entry) => {
             const Icon = entry.icon;
             const isActive = active(entry.to);
             return (
@@ -433,6 +450,9 @@ function BottomDock({ active }: { active: (to: string) => boolean }) {
   const viewport = useViewport();
   const watch = viewport === "watch";
   const [moreOpen, setMoreOpen] = useState(false);
+  const navItems = useVisibleNav();
+  const dockItems = navItems.filter((entry) => DOCK_ROUTES.includes(entry.to)).slice(0, 4);
+  const hasMore = navItems.length > dockItems.length;
 
   return (
     <>
@@ -440,7 +460,7 @@ function BottomDock({ active }: { active: (to: string) => boolean }) {
         aria-label="主导航"
         className="fixed right-0 bottom-0 left-0 z-20 flex items-stretch border-t border-border bg-background pb-safe"
       >
-        {NAV.filter((entry) => DOCK_ROUTES.includes(entry.to)).map((entry) => {
+        {dockItems.map((entry) => {
           const Icon = entry.icon;
           const isActive = active(entry.to);
           return (
@@ -463,6 +483,7 @@ function BottomDock({ active }: { active: (to: string) => boolean }) {
             </NavLink>
           );
         })}
+        {hasMore ? (
         <button
           type="button"
           onClick={() => setMoreOpen(true)}
@@ -475,6 +496,7 @@ function BottomDock({ active }: { active: (to: string) => boolean }) {
           <MoreHorizontal className={cn(watch ? "size-4" : "size-[1.15rem]")} aria-hidden />
           <span className={cn("truncate", watch ? "text-[0.58rem]" : "text-xs")}>更多</span>
         </button>
+        ) : null}
       </nav>
       <MoreSheet open={moreOpen} onOpenChange={setMoreOpen} active={active} />
     </>

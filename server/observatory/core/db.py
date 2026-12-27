@@ -38,7 +38,7 @@ from .log import log_event
 log = logging.getLogger(__name__)
 
 #: Bump this and append a migration function when the schema changes.
-SCHEMA_VERSION = 12
+SCHEMA_VERSION = 13
 
 #: 每个连接都执行的 PRAGMA（W7/F56：journal_mode 需要短暂拿写锁且只需设一次，
 #: 移到迁移路径；NullPool 下每会话新建连接，这里只留真正 per-connection 的项）。
@@ -716,6 +716,28 @@ async def _migration_v12_agent_impl(conn: AsyncConnection) -> None:
     await conn.execute(text("CREATE INDEX IF NOT EXISTS ix_devices_host_uid ON devices (host_uid)"))
 
 
+async def _migration_v13_console_users(conn: AsyncConnection) -> None:
+    """Secondary console accounts with per-feature read grants."""
+
+    await conn.execute(
+        text(
+            "CREATE TABLE IF NOT EXISTS console_users ("
+            "id INTEGER PRIMARY KEY AUTOINCREMENT, "
+            "username VARCHAR(64) NOT NULL, "
+            "password_hash VARCHAR(128) NOT NULL DEFAULT '', "
+            "display_name VARCHAR(64) NOT NULL DEFAULT '', "
+            "enabled INTEGER NOT NULL DEFAULT 1, "
+            "permissions JSON NOT NULL DEFAULT '[]', "
+            "token_version INTEGER NOT NULL DEFAULT 1, "
+            "created_at_ms BIGINT NOT NULL DEFAULT 0, "
+            "updated_at_ms BIGINT NOT NULL DEFAULT 0)"
+        )
+    )
+    await conn.execute(
+        text("CREATE UNIQUE INDEX IF NOT EXISTS ix_console_users_username ON console_users (username)")
+    )
+
+
 MIGRATIONS: tuple[Migration, ...] = (
     Migration(1, "baseline_0_2_10", _migration_v1_baseline),
     Migration(2, "link_v3_0_3_0", _migration_v2_link_v3),
@@ -729,6 +751,7 @@ MIGRATIONS: tuple[Migration, ...] = (
     Migration(10, "purge_intent", _migration_v10_purge_intent),
     Migration(11, "file_transfers", _migration_v11_file_transfers),
     Migration(12, "agent_impl_and_host_uid", _migration_v12_agent_impl),
+    Migration(13, "console_users", _migration_v13_console_users),
 )
 
 

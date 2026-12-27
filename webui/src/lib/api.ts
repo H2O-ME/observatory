@@ -57,6 +57,7 @@ import type {
   TotpSetup,
   UninstallAccepted,
   UpdateStatus,
+  UsersListResponse,
 } from "@/lib/types";
 
 const TOKEN_KEY = "observatory.token";
@@ -461,10 +462,10 @@ const rawFileUrl = (uid: string, path: string, offset: number, length: number) =
 
 export const api = {
   // ---- auth ----------------------------------------------------------
-  login(password: string, totp?: string) {
+  login(password: string, totp?: string, username?: string) {
     return request<LoginResult>(`${API_ROOT}/auth/login`, {
       method: "POST",
-      json: { password, totp: totp || null },
+      json: { password, totp: totp || null, username: username || "" },
       opKey: "auth.login",
     });
   },
@@ -497,6 +498,18 @@ export const api = {
       json: { current_password: currentPassword, new_password: newPassword },
       opKey: "auth.password",
     });
+  },
+  listUsers() {
+    return request<UsersListResponse>(`${API_ROOT}/users`, { opKey: "users.list" });
+  },
+  createUser(body: { username: string; display_name?: string; password: string; permissions: string[] }) {
+    return request<{ ok: boolean }>(`${API_ROOT}/users`, { method: "POST", json: body, opKey: "users.create" });
+  },
+  updateUser(id: number, body: { display_name?: string; password?: string; enabled?: boolean; permissions?: string[] }) {
+    return request<{ ok: boolean }>(`${API_ROOT}/users/${id}`, { method: "PATCH", json: body, opKey: "users.update" });
+  },
+  deleteUser(id: number) {
+    return request<OkResult>(`${API_ROOT}/users/${id}`, { method: "DELETE", json: {}, opKey: "users.delete" });
   },
 
   // ---- devices -------------------------------------------------------

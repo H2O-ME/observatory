@@ -126,6 +126,31 @@ async def console_socket(websocket: WebSocket) -> None:
         return
 
     await websocket.accept()
+    is_admin = str(payload.get("role") or "admin") == "admin"
+    if not is_admin:
+        # Secondary users only receive fleet broadcast events when granted 设备墙.
+        database = getattr(websocket.app.state, "db", None)
+        allowed_wall = False
+        if database is not None:
+            from ..core.models import ConsoleUser  # noqa: PLC0415
+            from .permissions import user_features, user_id_from_payload  # noqa: PLC0415
+
+            uid = user_id_from_payload(payload)
+            if uid is not None:
+                async with database.sessionmaker() as db_session:
+                    user = await db_session.get(ConsoleUser, uid)
+                    if user is not None and int(user.enabled or 0) == 1:
+                        allowed_wall = "wall" in user_features(user)
+        if not allowed_wall:
+            # Keep a lightweight authenticated heartbeat without fleet event feed.
+            try:
+                while True:
+                    await websocket.send_json(
+                        build("tick", data={"server_time_ms": now_ms(), "channels": {}, "clients": 0})
+                    )
+                    await asyncio.sleep(max(5, int(settings.heartbeat_interval_s)))
+            except Exception:
+                return
     await HUB.register(websocket)
     await websocket.send_json(
         build(

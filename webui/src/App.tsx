@@ -1,3 +1,4 @@
+import type { ReactNode } from "react";
 import { useEffect } from "react";
 import { Navigate, Route, Routes } from "react-router-dom";
 import { RadioTower, RefreshCw } from "lucide-react";
@@ -24,8 +25,20 @@ import { SettingsPage } from "@/pages/settings";
 import { SystemPage } from "@/pages/system";
 import { TransfersPage } from "@/pages/transfers";
 import { UpdatesPage } from "@/pages/updates";
+import { UsersPage } from "@/pages/users";
 import { WallPage } from "@/pages/wall";
 import { useAuth } from "@/store/auth";
+import { canAccessFeature, defaultRouteFor } from "@/store/auth";
+
+function RequireFeature({ feature, children }: { feature: string; children: ReactNode }) {
+  const role = useAuth((s) => s.role);
+  const permissions = useAuth((s) => s.permissions);
+  const state = { role, permissions };
+  if (!canAccessFeature(state, feature)) {
+    return <Navigate to={defaultRouteFor(state)} replace />;
+  }
+  return <>{children}</>;
+}
 
 /**
  * Route table. 0.2.x bookmarks (`/` and `/devices/:uid`) keep resolving to the
@@ -87,24 +100,31 @@ export function App() {
       <LiveBridge />
       <Routes>
         <Route element={<AppShell />}>
-          <Route index element={<Navigate to="/wall" replace />} />
-          <Route path="wall" element={<WallPage />} />
-          <Route path="dss" element={<DssPage />} />
-          <Route path="device/:uid/*" element={<DevicePage />} />
+          <Route index element={<IndexRedirect />} />
+          <Route path="wall" element={<RequireFeature feature="wall"><WallPage /></RequireFeature>} />
+          <Route path="dss" element={<RequireFeature feature="dss"><DssPage /></RequireFeature>} />
+          <Route path="device/:uid/*" element={<RequireFeature feature="wall"><DevicePage /></RequireFeature>} />
           {/* 0.2.x bookmark compatibility: same page, no redirect. */}
-          <Route path="devices/:uid/*" element={<DevicePage />} />
-          <Route path="backup" element={<BackupPage />} />
-          <Route path="transfers" element={<TransfersPage />} />
-          <Route path="updates" element={<UpdatesPage />} />
-          <Route path="audit" element={<AuditPage />} />
-          <Route path="settings" element={<SettingsPage />} />
-          <Route path="agent-access" element={<AgentAccessPage />} />
-          <Route path="system" element={<SystemPage />} />
+          <Route path="devices/:uid/*" element={<RequireFeature feature="wall"><DevicePage /></RequireFeature>} />
+          <Route path="backup" element={<RequireFeature feature="backup"><BackupPage /></RequireFeature>} />
+          <Route path="transfers" element={<RequireFeature feature="transfers"><TransfersPage /></RequireFeature>} />
+          <Route path="updates" element={<RequireFeature feature="updates"><UpdatesPage /></RequireFeature>} />
+          <Route path="audit" element={<RequireFeature feature="audit"><AuditPage /></RequireFeature>} />
+          <Route path="users" element={<RequireFeature feature="__admin__"><UsersPage /></RequireFeature>} />
+          <Route path="settings" element={<RequireFeature feature="__admin__"><SettingsPage /></RequireFeature>} />
+          <Route path="agent-access" element={<RequireFeature feature="__admin__"><AgentAccessPage /></RequireFeature>} />
+          <Route path="system" element={<RequireFeature feature="__admin__"><SystemPage /></RequireFeature>} />
           <Route path="account" element={<AccountPage />} />
-          <Route path="login" element={<Navigate to="/wall" replace />} />
-          <Route path="*" element={<Navigate to="/wall" replace />} />
+          <Route path="login" element={<IndexRedirect />} />
+          <Route path="*" element={<IndexRedirect />} />
         </Route>
       </Routes>
     </>
   );
+}
+
+function IndexRedirect() {
+  const role = useAuth((s) => s.role);
+  const permissions = useAuth((s) => s.permissions);
+  return <Navigate to={defaultRouteFor({ role, permissions })} replace />;
 }

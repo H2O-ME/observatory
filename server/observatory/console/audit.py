@@ -21,13 +21,13 @@ from ..core.clock import now_ms
 from ..core.db import get_session
 from ..core.errors import AppError
 from ..core.models import AuditEntry, Device
-from .deps import client_ip, require_admin
+from .deps import client_ip, require_console_access
 from .dto import stamp
 from .envelope import ConsoleRoute
 
 log = logging.getLogger(__name__)
 
-router = APIRouter(tags=["audit"], dependencies=[Depends(require_admin)], route_class=ConsoleRoute)
+router = APIRouter(tags=["audit"], dependencies=[Depends(require_console_access)], route_class=ConsoleRoute)
 
 ACTION_LOGIN = "auth.login"
 ACTION_LOGIN_FAILED = "auth.login_failed"

@@ -1,0 +1,151 @@
+"""Multi-user management and per-feature grant isolation tests."""
+
+from __future__ import annotations
+
+import secrets
+from pathlib import Path
+
+from fastapi.testclient import TestClient
+
+from tests.helpers import TEST_ADMIN_PASSWORD, running_app
+
+
+def _data(body: dict) -> dict:
+    return body.get("data", body)
+
+
+def test_user_grants_and_isolation(tmp_path: Path, monkeypatch) -> None:
+    from observatory.console import dss as dss_mod
+
+    class _FakePool:
+        def start_keepalive(self) -> None:
+            return None
+
+        def status(self) -> dict:
+            return {"session_cached": True}
+
+        async def list_channels(self) -> list[dict]:
+            return [{"id": "1000001$1$0$0", "name": "1-101", "group": "一段一楼"}]
+
+    fake_pool = _FakePool()
+    monkeypatch.setattr(dss_mod, "get_pool", lambda _settings: fake_pool)
+
+    pw_li = secrets.token_urlsafe(14)
+    pw_li_new = secrets.token_urlsafe(14)
+
+    with running_app(tmp_path) as admin:
+        admin_login = admin.post("/api/v1/auth/login", json={"password": TEST_ADMIN_PASSWORD})
+        assert admin_login.status_code == 200, admin_login.text
+        admin_token = admin_login.json()["data"]["token"]
+        admin_headers = {"Authorization": f"Bearer {admin_token}"}
+
+        sess = admin.get("/api/v1/auth/session", headers=admin_headers).json()
+        sess_data = _data(sess)
+        assert sess_data["role"] == "admin" and "dss" in sess_data["permissions"]
+
+        # User management is admin-only for anonymous callers.
+        with TestClient(admin.app, headers={"host": "localhost"}) as anon:
+            assert anon.get("/api/v1/users").status_code == 401
+
+        created = admin.post(
+            "/api/v1/users",
+            headers=admin_headers,
+            json={
+                "username": "teacher_li",
+                "display_name": "李老师",
+                "password": pw_li,
+                "permissions": ["dss", "unknown_key", "dss"],
+            },
+        )
+        assert created.status_code == 200, created.text
+        user = _data(created.json())["user"]
+        assert user["permissions"] == ["dss"], "非法权限键必须被过滤且去重"
+        user_id = user["id"]
+
+        assert admin.post(
+            "/api/v1/users",
+            headers=admin_headers,
+            json={"username": "shorty", "password": secrets.token_hex(2)},
+        ).status_code == 422
+        assert admin.post(
+            "/api/v1/users",
+            headers=admin_headers,
+            json={"username": "admin", "password": pw_li},
+        ).status_code == 422
+
+        # Sub-user uses bearer token (avoids sharing admin cookie jar in TestClient)
+        with TestClient(admin.app, headers={"host": "localhost"}) as viewer:
+            vlogin = viewer.post(
+                "/api/v1/auth/login", json={"username": "teacher_li", "password": pw_li}
+            )
+            assert vlogin.status_code == 200, vlogin.text
+            vtoken = vlogin.json()["data"]["token"]
+            vh = {"Authorization": f"Bearer {vtoken}"}
+
+            vsess = _data(viewer.get("/api/v1/auth/session", headers=vh).json())
+            assert vsess["authenticated"] is True and vsess["role"] == "user"
+            assert vsess["permissions"] == ["dss"] and vsess["display_name"] == "李老师"
+
+            # Granted feature works; ungranted / admin-only endpoints are forbidden (403, NOT 401).
+            assert viewer.get("/api/v1/dss/cameras", headers=vh).status_code == 200
+            assert viewer.get("/api/v1/dss/status", headers=vh).status_code == 200
+            assert viewer.get("/api/v1/dss/ws/1000001$1$0$0", headers=vh) is not None  # route exists
+            for path in (
+                "/api/v1/devices",
+                "/api/v1/settings",
+                "/api/v1/system",
+                "/api/v1/users",
+                "/api/v1/audit",
+                "/api/v1/file-transfers",
+                "/api/v1/backup",
+            ):
+                resp = viewer.get(path, headers=vh)
+                assert resp.status_code == 403, f"{path} should be 403, got {resp.status_code}"
+            # Write ops are always forbidden for read-only sub-users.
+            assert viewer.post("/api/v1/devices/OBS-X/commands", headers=vh, json={"type": "exec"}).status_code == 403
+            assert viewer.patch("/api/v1/settings", headers=vh, json={}).status_code == 403
+
+            # Wrong-password login for sub-user is rejected; unauthenticated /users CRUD cannot be done by sub-user.
+            bad_login = viewer.post(
+                "/api/v1/auth/login", json={"username": "teacher_li", "password": secrets.token_urlsafe(12)}
+            )
+            assert bad_login.status_code == 401
+
+            # Sub-user changing own password revokes previous tokens and keeps new session working.
+            chg = viewer.post(
+                "/api/v1/auth/password",
+                headers=vh,
+                json={"current_password": pw_li, "new_password": pw_li_new},
+            )
+            assert chg.status_code == 200, chg.text
+            assert viewer.get("/api/v1/dss/cameras", headers=vh).status_code == 401, "旧 pv 令牌应立即失效"
+
+            # Re-login with new password.
+            vlogin2 = viewer.post(
+                "/api/v1/auth/login", json={"username": "teacher_li", "password": pw_li_new}
+            )
+            assert vlogin2.status_code == 200
+            vh2 = {"Authorization": f"Bearer {vlogin2.json()['data']['token']}"}
+
+            # Admin revokes dss grant -> immediate 403 without new login.
+            upd = admin.patch(
+                f"/api/v1/users/{user_id}",
+                headers=admin_headers,
+                json={"permissions": []},
+            )
+            assert upd.status_code == 200
+            assert viewer.get("/api/v1/dss/cameras", headers=vh2).status_code == 403
+
+            # Admin re-grants dss + wall, then disables account -> old token 401 immediately.
+            admin.patch(
+                f"/api/v1/users/{user_id}",
+                headers=admin_headers,
+                json={"permissions": ["dss", "wall"]},
+            )
+            assert viewer.get("/api/v1/dss/cameras", headers=vh2).status_code == 200
+            admin.patch(f"/api/v1/users/{user_id}", headers=admin_headers, json={"enabled": False})
+            assert viewer.get("/api/v1/dss/cameras", headers=vh2).status_code == 401
+
+            # Admin session is unaffected throughout.
+            assert admin.get("/api/v1/users", headers=admin_headers).status_code == 200
+            assert admin.delete(f"/api/v1/users/{user_id}", headers=admin_headers).status_code == 200

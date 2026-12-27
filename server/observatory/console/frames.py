@@ -21,13 +21,13 @@ from ..core.errors import AppError
 from ..core.models import Device, Frame
 from . import audit
 from .companions import companion_ids
-from .deps import client_ip, require_admin
+from .deps import client_ip, require_console_access
 from .dto import stamp
 from .envelope import ConsoleRoute
 
 log = logging.getLogger(__name__)
 
-router = APIRouter(prefix="/devices", tags=["frames"], dependencies=[Depends(require_admin)], route_class=ConsoleRoute)
+router = APIRouter(prefix="/devices", tags=["frames"], dependencies=[Depends(require_console_access)], route_class=ConsoleRoute)
 
 MIN_BUCKET_MS = 5_000
 MAX_BUCKETS = 900

@@ -30,13 +30,13 @@ from ..core.db import get_session
 from ..core.errors import AppError
 from ..core.models import Device, Frame, FrameArchive
 from . import audit
-from .deps import client_ip, require_admin
+from .deps import client_ip, require_console_access
 from .dto import stamp
 from .envelope import ConsoleRoute
 
 log = logging.getLogger(__name__)
 
-router = APIRouter(tags=["backup"], dependencies=[Depends(require_admin)], route_class=ConsoleRoute)
+router = APIRouter(tags=["backup"], dependencies=[Depends(require_console_access)], route_class=ConsoleRoute)
 
 MAX_PAGE = 200
 

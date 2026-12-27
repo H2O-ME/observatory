@@ -11,6 +11,7 @@ import {
   ShieldCheck,
   Sun,
   SunMoon,
+  UserRound,
 } from "lucide-react";
 
 import { Alert, AlertDescription } from "@/components/ui/alert";
@@ -22,7 +23,7 @@ import { Spinner } from "@/components/ui/spinner";
 import { useViewport } from "@/hooks/use-viewport";
 import { THEME_LABEL, useTheme, type ThemeMode } from "@/lib/theme";
 import { isApiError } from "@/lib/api";
-import { useAuth } from "@/store/auth";
+import { canAccessFeature, defaultRouteFor, featureForPath, useAuth } from "@/store/auth";
 
 interface Props {
   version: string;
@@ -54,6 +55,7 @@ export function LoginPage({ version }: Props) {
   const { mode, cycle } = useTheme();
   const ThemeIcon = THEME_ICON[mode];
 
+  const [username, setUsername] = useState("");
   const [password, setPassword] = useState("");
   const [showPassword, setShowPassword] = useState(false);
   const [totp, setTotp] = useState("");
@@ -61,7 +63,9 @@ export function LoginPage({ version }: Props) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
 
-  const showTotp = totpEnabled || needTotp;
+  const trimmedUser = username.trim();
+  const isSubUser = trimmedUser !== "" && trimmedUser.toLowerCase() !== "admin";
+  const showTotp = !isSubUser && (totpEnabled || needTotp);
 
   const submit = async (event: React.FormEvent) => {
     event.preventDefault();
@@ -69,14 +73,20 @@ export function LoginPage({ version }: Props) {
     setBusy(true);
     setError("");
     try {
-      await login(password, showTotp ? totp : undefined);
-      const target =
-        location.pathname !== "/login" ? `${location.pathname}${location.search}` : "/wall";
+      await login(password, showTotp ? totp : undefined, trimmedUser);
+      const state = useAuth.getState();
+      const fallback = defaultRouteFor(state);
+      const reqFeature = featureForPath(location.pathname);
+      const canStay =
+        location.pathname !== "/login" &&
+        location.pathname !== "/" &&
+        canAccessFeature(state, reqFeature || "__admin__");
+      const target = canStay ? `${location.pathname}${location.search}` : fallback;
       navigate(target, { replace: true });
     } catch (failure) {
       const message = isApiError(failure) ? failure.message : "登录失败";
       setError(message);
-      if (/二次验证|验证码/.test(message)) setNeedTotp(true);
+      if (/二次验证|验证码/.test(message) && !isSubUser) setNeedTotp(true);
     } finally {
       setBusy(false);
     }
@@ -174,9 +184,25 @@ export function LoginPage({ version }: Props) {
             <form onSubmit={submit} className={watch ? "mt-3" : "mt-5"}>
               <FieldGroup className="gap-3">
                 <Field>
+                  <FieldLabel htmlFor="username" className="text-xs">
+                    <UserRound className="size-3.5 text-faint" />
+                    用户名
+                  </FieldLabel>
+                  <Input
+                    id="username"
+                    type="text"
+                    autoComplete="username"
+                    value={username}
+                    onChange={(event) => setUsername(event.target.value)}
+                    placeholder="管理员留空或填 admin，子用户填用户名"
+                    autoFocus={!watch}
+                  />
+                </Field>
+
+                <Field>
                   <FieldLabel htmlFor="password" className="text-xs">
                     <KeyRound className="size-3.5 text-faint" />
-                    控制台密码
+                    {isSubUser ? "登录密码" : "控制台密码"}
                   </FieldLabel>
                   <div className="relative min-w-0">
                     <Input
@@ -188,7 +214,6 @@ export function LoginPage({ version }: Props) {
                       placeholder="请输入密码"
                       className="pr-10"
                       required
-                      autoFocus={!watch}
                     />
                     <button
                       type="button"

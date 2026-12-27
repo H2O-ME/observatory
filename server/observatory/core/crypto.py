@@ -89,6 +89,7 @@ def issue_session(
     version: str | None = None,
     actor: str = "admin",
     pwv: int = 0,
+    extra_claims: dict | None = None,
 ) -> tuple[str, int]:
     """Return ``(token, expires_at_ms)`` for a console session.
 
@@ -107,6 +108,10 @@ def issue_session(
         "ver": version or resolve_version(),
         "pwv": int(pwv),
     }
+    if extra_claims:
+        for key, value in extra_claims.items():
+            if key not in {"sub", "scope", "iat", "exp"}:
+                payload[key] = value
     token = jwt.encode(payload, secret_key, algorithm=JWT_ALGORITHM)
     return token, expires_at_s * 1000
 

@@ -25,7 +25,7 @@ from ..core.errors import AppError, ErrorCode
 from ..core.models import Command, Device, Frame
 from . import audit
 from .companions import companions_of, host_family_ids, host_of_go
-from .deps import client_ip, get_journal, get_links, get_settings, require_admin, store
+from .deps import client_ip, get_journal, get_links, get_settings, require_console_access, store
 from .dto import budget_ms, command_out, device_out, device_state, stamp
 from .go_runtime import owns_periodic_capture
 from .envelope import ConsoleRoute
@@ -37,7 +37,7 @@ log = logging.getLogger(__name__)
 router = APIRouter(
     prefix="/devices",
     tags=["devices"],
-    dependencies=[Depends(require_admin)],
+    dependencies=[Depends(require_console_access)],
     route_class=ConsoleRoute,
 )
 

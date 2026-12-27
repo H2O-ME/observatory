@@ -29,6 +29,7 @@ from . import (
     transfers,
     uninstall_ack,
     updates,
+    users,
 )
 
 console_router = APIRouter()
@@ -52,6 +53,7 @@ console_router.include_router(install.public_router)
 console_router.include_router(events.router)
 console_router.include_router(dss.router)
 console_router.include_router(dss.ws_router)
+console_router.include_router(users.router)
 
 router = console_router
 api_router = console_router

@@ -19,7 +19,7 @@ import { Field, FieldLabel } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
 import { Spinner } from "@/components/ui/spinner";
 import { useViewport } from "@/hooks/use-viewport";
-import { api, isApiError } from "@/lib/api";
+import { api, isApiError, writeToken } from "@/lib/api";
 import { useAuth } from "@/store/auth";
 import { cn } from "@/lib/utils";
 
@@ -36,7 +36,8 @@ import { cn } from "@/lib/utils";
  * nothing about the secret leaves the server.
  */
 export function AccountPage() {
-  const { totpEnabled, version, consoleHost, baseUrls, refresh, logout } = useAuth();
+  const { totpEnabled, version, consoleHost, baseUrls, refresh, logout, role, displayName, username } = useAuth();
+  const isAdmin = role === "admin";
   const viewport = useViewport();
   const desktop = viewport === "desktop";
   const watch = viewport === "watch";
@@ -89,6 +90,7 @@ export function AccountPage() {
     setPasswordMessage("");
     try {
       const result = await api.changePassword(current, next);
+      if (result.token) writeToken(result.token);
       setPasswordMessage(result.message || "密码已更新");
       setCurrent("");
       setNext("");
@@ -223,6 +225,7 @@ export function AccountPage() {
           </Section>
 
           {/* --------------------------------------------------------- TOTP card */}
+          {isAdmin ? (
           <Section
             title="二次验证（TOTP）"
             icon={totpEnabled ? ShieldCheck : ShieldOff}
@@ -384,11 +387,15 @@ export function AccountPage() {
               ) : null}
             </div>
           </Section>
+          ) : null}
         </div>
 
         {/* --------------------------------------------------------- session card */}
         <Section title="会话" icon={MonitorSmartphone}>
           <dl className="grid min-w-0 gap-0">
+            <InfoRow label="当前账号">
+              <span>{displayName}（{username}）· {isAdmin ? "管理员" : "子用户（按授权功能查看）"}</span>
+            </InfoRow>
             <InfoRow label="控制台版本">
               <span className="tnum">v{version || "—"}</span>
             </InfoRow>

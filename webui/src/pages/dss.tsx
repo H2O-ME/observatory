@@ -1,9 +1,8 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { Suspense, lazy, useCallback, useEffect, useRef, useState } from "react";
 import { Cctv, Maximize, Minimize, Minus, Play, Plus, RefreshCw, RotateCcw, Volume2, VolumeX, X } from "lucide-react";
 
 import { EmptyBlock, ErrorBlock, LoadingBlock } from "@/components/async-state";
 import { DssCampus2D } from "@/components/dss-campus-2d";
-import { DssCampus3D } from "@/components/dss-campus-3d";
 import { PageHeader } from "@/components/page-header";
 import { Button } from "@/components/ui/button";
 import { useViewport } from "@/hooks/use-viewport";
@@ -119,20 +118,28 @@ function groupSortKey(group: string): string {
   return out;
 }
 
+// Lazy-load the 3D bundle: watch devices never download its JS chunk or model binaries.
+const DssCampus3D = lazy(() =>
+  import("@/components/dss-campus-3d").then((mod) => ({ default: mod.DssCampus3D })),
+);
+
 type CampusViewMode = "campus3d" | "campus2d" | "groups";
 
 function defaultCampusView(watch: boolean): CampusViewMode {
+  // Watch never shows 3D modelling; desktop defaults to 楼层平面 unless user chose otherwise.
+  if (watch) return "campus2d";
   try {
-    const saved = sessionStorage.getItem("obs_dss_view_mode_v1");
+    const saved = sessionStorage.getItem("obs_dss_view_mode_v2");
     if (saved === "campus3d" || saved === "campus2d" || saved === "groups") return saved;
   } catch {
     /* storage disabled */
   }
-  return watch ? "campus2d" : "campus3d";
+  return "campus2d";
 }
 
 export function DssPage() {
   const viewport = useViewport();
+  const isWatch = viewport === "watch";
   const [status, setStatus] = useState<DssStatus | null>(null);
   const [cameras, setCameras] = useState<DssCamera[]>(() => readCachedCameras());
   const [loading, setLoading] = useState(() => readCachedCameras().length === 0);
@@ -141,18 +148,25 @@ export function DssPage() {
   const [activeId, setActiveId] = useState<string | null>(null);
   const [quality, setQuality] = useState<Quality>("mid");
   const [mode, setMode] = useState<Mode>(() => (supportsMse() ? "hd-low" : "mjpeg"));
-  const [viewMode, setViewMode] = useState<CampusViewMode>(() => defaultCampusView(viewport === "watch"));
+  const [viewMode, setViewMode] = useState<CampusViewMode>(() => defaultCampusView(isWatch));
+  const visited3D = useRef(false);
+  if (!isWatch && viewMode === "campus3d") visited3D.current = true;
   const [selectedSeg, setSelectedSeg] = useState<number | null>(null);
   const [selectedFloor, setSelectedFloor] = useState<number | null>(null);
 
   const switchViewMode = (next: CampusViewMode) => {
-    setViewMode(next);
+    const target = isWatch && next === "campus3d" ? "campus2d" : next;
+    setViewMode(target);
     try {
-      sessionStorage.setItem("obs_dss_view_mode_v1", next);
+      sessionStorage.setItem("obs_dss_view_mode_v2", target);
     } catch {
       /* ignore */
     }
   };
+
+  useEffect(() => {
+    if (isWatch && viewMode === "campus3d") setViewMode("campus2d");
+  }, [isWatch, viewMode]);
 
   const handleSelectFloor = useCallback((segIndex: number, floor: number) => {
     if (segIndex < 0 || floor < 0) {
@@ -276,11 +290,9 @@ export function DssPage() {
           <div className="flex flex-wrap items-center gap-2">
             <div className="flex rounded-lg border border-border bg-card p-1">
               {(
-                [
-                  ["campus3d", "3D 导览"],
-                  ["campus2d", "楼层平面"],
-                  ["groups", "分组卡片"],
-                ] as Array<[CampusViewMode, string]>
+                (isWatch
+                  ? [["campus2d", "楼层平面"], ["groups", "分组卡片"]]
+                  : [["campus2d", "楼层平面"], ["campus3d", "3D 导览"], ["groups", "分组卡片"]]) as Array<[CampusViewMode, string]>
               ).map(([key, label]) => (
                 <button
                   key={key}
@@ -317,17 +329,23 @@ export function DssPage() {
         {error ? <ErrorBlock message={error} onRetry={() => void load()} /> : null}
         {!loading && !error && cameras.length === 0 ? <EmptyBlock title="当前账号没有可见监控通道" /> : null}
 
-        {!loading && !error && cameras.length > 0 && viewMode !== "groups" ? (
+        {!loading && !error && cameras.length > 0 ? (
           <div className="space-y-4">
-            {viewMode === "campus3d" ? (
-              <DssCampus3D
-                floorGroups={floorGroups}
-                selectedSeg={selectedSeg}
-                selectedFloor={selectedFloor}
-                onSelectFloor={handleSelectFloor}
-                onOpenCamera={setActiveId}
-              />
-            ) : (
+            {/* Keep one 3D instance alive after first visit (CSS-hidden otherwise) so switching views is instant; never mount on watch */}
+            {!isWatch && (visited3D.current || viewMode === "campus3d") ? (
+              <div className={viewMode === "campus3d" ? "block" : "hidden"}>
+                <Suspense fallback={<LoadingBlock label="正在加载 3D 模型…" />}>
+                  <DssCampus3D
+                    floorGroups={floorGroups}
+                    selectedSeg={selectedSeg}
+                    selectedFloor={selectedFloor}
+                    onSelectFloor={handleSelectFloor}
+                    onOpenCamera={setActiveId}
+                  />
+                </Suspense>
+              </div>
+            ) : null}
+            {viewMode === "campus2d" ? (
               <DssCampus2D
                 floorGroups={floorGroups}
                 selectedSeg={selectedSeg}
@@ -335,10 +353,10 @@ export function DssPage() {
                 onSelectFloor={handleSelectFloor}
                 onOpenCamera={setActiveId}
               />
-            )}
+            ) : null}
 
             {/* Selected floor detail strip (3D view only; 2D plan shows room cards inline) */}
-            {activeFloorGroup && viewMode === "campus3d" ? (
+            {activeFloorGroup && !isWatch && viewMode === "campus3d" ? (
               <section className="space-y-2.5 rounded-lg border border-border bg-card p-3 sm:p-4">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <h2 className="text-sm font-semibold">

@@ -78,12 +78,12 @@ const FOCUS_VIEW = (segIndex: number, floor: number): CameraView => {
   const meta = SEGMENTS[Math.max(0, Math.min(2, segIndex))];
   const f = floor >= 1 && floor <= 5 ? floor : 1;
   return {
-    yaw: -0.42,
-    pitch: 0.62,
+    yaw: 0.38,
+    pitch: 0.66,
     targetX: -51,
-    targetY: FLOOR_ELEVATIONS[f - 1] + 1.2,
-    targetZ: meta.centerZ + 1.5,
-    span: 66,
+    targetY: FLOOR_ELEVATIONS[f - 1] + 1.9,
+    targetZ: meta.centerZ + 1.2,
+    span: 76,
   };
 };
 
@@ -160,11 +160,17 @@ uniform vec3 uTintColor;
 uniform float uClipEnabled;
 uniform vec4 uClipBoxXZ; // xmin, xmax, zmin, zmax
 uniform float uClipY;
+uniform float uLinkClipY; // also cut connecting-corridor towers above selected storey
 void main() {
   if (uClipEnabled > 0.5) {
     if (vWorld.x >= uClipBoxXZ.x && vWorld.x <= uClipBoxXZ.y &&
         vWorld.z >= uClipBoxXZ.z && vWorld.z <= uClipBoxXZ.w &&
         vWorld.y > uClipY) {
+      discard;
+    }
+    if (uLinkClipY > 0.0 && vWorld.x >= -72.2 && vWorld.x <= -61.0 &&
+        vWorld.z >= -172.0 && vWorld.z <= -82.0 &&
+        vWorld.y > uLinkClipY) {
       discard;
     }
   }
@@ -175,7 +181,7 @@ void main() {
   float lit = 0.55 + 0.55 * diff;
   vec3 col = vColor * lit;
   if (uTintMode > 0.5) {
-    col = mix(col, uTintColor, 0.36);
+    col = mix(col, uTintColor, 0.2);
   }
   gl_FragColor = vec4(col, 1.0);
 }
@@ -359,6 +365,8 @@ export function DssCampus3D({
   const [floorLoading, setFloorLoading] = useState(false);
   const floorPromisesRef = useRef<Map<string, Promise<void>>>(new Map());
   const glReadyRef = useRef(false);
+  const locRef = useRef<{ pos: number; normal: number; color: number; u: Record<string, WebGLUniformLocation | null> } | null>(null);
+  const lineLocRef = useRef<{ pos: number; u: Record<string, WebGLUniformLocation | null> } | null>(null);
 
   const scheduleRef = useRef<() => void>(() => {});
 
@@ -382,16 +390,17 @@ export function DssCampus3D({
     groupMeshesRef.current.set(g.name, gpuList);
   }, []);
 
-  const ensureFloorLoaded = useCallback((segIndex: number, floor: number) => {
+  const ensureFloorLoaded = useCallback((segIndex: number, floor: number, silent?: boolean) => {
     const key = `int_${INTERIOR_KEYS[segIndex]}_f${floor}`;
     if (groupMeshesRef.current.has(key)) {
       scheduleRef.current();
-      return;
+      return Promise.resolve();
     }
     const existingPromise = floorPromisesRef.current.get(key);
-    setFloorLoading(true);
+    if (!silent) setFloorLoading(true);
     const p = existingPromise || (async () => {
       const url = floorAssetUrl(segIndex, floor);
+      if (!url) throw new Error("floor asset missing");
       const r = await fetch(url);
       if (!r.ok) throw new Error(`HTTP ${r.status}`);
       const buf = await r.arrayBuffer();
@@ -399,13 +408,13 @@ export function DssCampus3D({
       decoded.forEach((g) => uploadGroup(g));
     })();
     floorPromisesRef.current.set(key, p);
-    p.then(() => {
+    return p.then(() => {
       if (!glReadyRef.current) return;
-      setFloorLoading(false);
+      if (!silent) setFloorLoading(false);
       scheduleRef.current();
     }).catch(() => {
       floorPromisesRef.current.delete(key);
-      setFloorLoading(false);
+      if (!silent) setFloorLoading(false);
     });
   }, [uploadGroup]);
 
@@ -456,22 +465,35 @@ export function DssCampus3D({
     gl.disable(gl.CULL_FACE);
 
     gl.useProgram(program);
-    const locPos = gl.getAttribLocation(program, "aPos");
-    const locNormal = gl.getAttribLocation(program, "aNormal");
-    const locColor = gl.getAttribLocation(program, "aColor");
-    const uOrigin = gl.getUniformLocation(program, "uOrigin");
-    const uViewport = gl.getUniformLocation(program, "uViewport");
-    const uCamPos = gl.getUniformLocation(program, "uCamPos");
-    const uRight = gl.getUniformLocation(program, "uRight");
-    const uUp = gl.getUniformLocation(program, "uUp");
-    const uFwd = gl.getUniformLocation(program, "uFwd");
-    const uScale = gl.getUniformLocation(program, "uScale");
-    const uLight = gl.getUniformLocation(program, "uLight");
-    const uTintMode = gl.getUniformLocation(program, "uTintMode");
-    const uTintColor = gl.getUniformLocation(program, "uTintColor");
-    const uClipEnabled = gl.getUniformLocation(program, "uClipEnabled");
-    const uClipBoxXZ = gl.getUniformLocation(program, "uClipBoxXZ");
-    const uClipY = gl.getUniformLocation(program, "uClipY");
+    if (!locRef.current) {
+      const u: Record<string, WebGLUniformLocation | null> = {};
+      for (const name of ["uOrigin", "uViewport", "uCamPos", "uRight", "uUp", "uFwd", "uScale", "uLight", "uTintMode", "uTintColor", "uClipEnabled", "uClipBoxXZ", "uClipY", "uLinkClipY"]) {
+        u[name] = gl.getUniformLocation(program, name);
+      }
+      locRef.current = {
+        pos: gl.getAttribLocation(program, "aPos"),
+        normal: gl.getAttribLocation(program, "aNormal"),
+        color: gl.getAttribLocation(program, "aColor"),
+        u,
+      };
+    }
+    const locPos = locRef.current.pos;
+    const locNormal = locRef.current.normal;
+    const locColor = locRef.current.color;
+    const uOrigin = locRef.current.u.uOrigin;
+    const uViewport = locRef.current.u.uViewport;
+    const uCamPos = locRef.current.u.uCamPos;
+    const uRight = locRef.current.u.uRight;
+    const uUp = locRef.current.u.uUp;
+    const uFwd = locRef.current.u.uFwd;
+    const uScale = locRef.current.u.uScale;
+    const uLight = locRef.current.u.uLight;
+    const uTintMode = locRef.current.u.uTintMode;
+    const uTintColor = locRef.current.u.uTintColor;
+    const uClipEnabled = locRef.current.u.uClipEnabled;
+    const uClipBoxXZ = locRef.current.u.uClipBoxXZ;
+    const uClipY = locRef.current.u.uClipY;
+    const uLinkClipY = locRef.current.u.uLinkClipY;
 
     const scale = w / cam.span;
     gl.uniform4f(uViewport, w, h, 0, 0);
@@ -486,6 +508,7 @@ export function DssCampus3D({
     gl.uniform1f(uClipEnabled, 0);
     gl.uniform4f(uClipBoxXZ, 0, 0, 0, 0);
     gl.uniform1f(uClipY, 1e6);
+    gl.uniform1f(uLinkClipY, 0);
 
     const drawGroup = (name: string, tint?: boolean, clip?: { seg: number; floor: number }) => {
       const list = groupMeshesRef.current.get(name);
@@ -493,15 +516,18 @@ export function DssCampus3D({
       gl.uniform1f(uTintMode, tint ? 1 : 0);
       if (clip) {
         const meta = SEGMENTS[clip.seg];
-        const zMin = Math.min(meta.northZ, meta.southZ) - 0.15;
-        const zMax = Math.max(meta.northZ, meta.southZ) + 0.15;
+        const zMin = Math.min(meta.northZ, meta.southZ) - 3.2;
+        const zMax = Math.max(meta.northZ, meta.southZ) + 3.2;
         gl.uniform1f(uClipEnabled, 1);
-        gl.uniform4f(uClipBoxXZ, -72.5, -29.5, zMin, zMax);
+        // Cover full building envelope including roof overhangs (-74.2..-26.8) and north entrance porch.
+        gl.uniform4f(uClipBoxXZ, -75.0, -25.5, zMin, zMax);
         gl.uniform1f(uClipY, FLOOR_CUT_Y[clip.floor - 1]);
+        gl.uniform1f(uLinkClipY, FLOOR_CUT_Y[clip.floor - 1]);
       } else {
         gl.uniform1f(uClipEnabled, 0);
         gl.uniform4f(uClipBoxXZ, 0, 0, 0, 0);
         gl.uniform1f(uClipY, 1e6);
+        gl.uniform1f(uLinkClipY, 0);
       }
       for (const m of list) {
         if (!m.vbo || !m.ibo || m.count === 0) continue;
@@ -545,20 +571,29 @@ export function DssCampus3D({
         lineVerts.push(a[0], a[1], a[2], b[0], b[1], b[2]);
       }
       gl.useProgram(lineProgram);
-      const lPos = gl.getAttribLocation(lineProgram, "aPos");
+      gl.bindBuffer(gl.ARRAY_BUFFER, lineBufRef.current);
+      if (!lineLocRef.current) {
+        const u: Record<string, WebGLUniformLocation | null> = {};
+        for (const name of ["uOrigin", "uViewport", "uCamPos", "uRight", "uUp", "uFwd", "uScale", "uColor"]) {
+          u[name] = gl.getUniformLocation(lineProgram, name);
+        }
+        lineLocRef.current = { pos: gl.getAttribLocation(lineProgram, "aPos"), u };
+      }
+      const lPos = lineLocRef.current.pos;
       gl.enableVertexAttribArray(lPos);
       gl.bindBuffer(gl.ARRAY_BUFFER, lineBufRef.current);
       gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(lineVerts), gl.DYNAMIC_DRAW);
       gl.vertexAttribPointer(lPos, 3, gl.FLOAT, false, 12, 0);
-      gl.uniform3f(gl.getUniformLocation(lineProgram, "uOrigin"), 0, 0, 0);
-      gl.uniform4f(gl.getUniformLocation(lineProgram, "uViewport"), w, h, 0, 0);
-      gl.uniform3fv(gl.getUniformLocation(lineProgram, "uCamPos"), camPos);
-      gl.uniform3fv(gl.getUniformLocation(lineProgram, "uRight"), right);
-      gl.uniform3fv(gl.getUniformLocation(lineProgram, "uUp"), up);
-      gl.uniform3fv(gl.getUniformLocation(lineProgram, "uFwd"), fwd);
-      gl.uniform1f(gl.getUniformLocation(lineProgram, "uScale"), scale);
+      const lu = lineLocRef.current.u;
+      gl.uniform3f(lu.uOrigin, 0, 0, 0);
+      gl.uniform4f(lu.uViewport, w, h, 0, 0);
+      gl.uniform3fv(lu.uCamPos, camPos);
+      gl.uniform3fv(lu.uRight, right);
+      gl.uniform3fv(lu.uUp, up);
+      gl.uniform3fv(lu.uFwd, fwd);
+      gl.uniform1f(lu.uScale, scale);
       const ac = seg.accentRgb;
-      gl.uniform4f(gl.getUniformLocation(lineProgram, "uColor"), ac[0], ac[1], ac[2], 1);
+      gl.uniform4f(lu.uColor, ac[0], ac[1], ac[2], 1);
       gl.drawArrays(gl.LINES, 0, lineVerts.length / 3);
     }
 
@@ -591,8 +626,8 @@ export function DssCampus3D({
       anchors.forEach((a, i) => {
         const camObj = cams[i];
         if (!camObj) return;
-        // Lift label anchor above cut plane for clear visibility
-        const labelY = FLOOR_CUT_Y[selFloor - 1] + 2.4;
+        // Lift label slightly above cut plane so it sits right over its own room
+        const labelY = FLOOR_CUT_Y[selFloor - 1] + 0.9;
         const [px, py] = projectPoint([a.x, labelY, a.z], cam, cssW, cssH);
         placed.push({
           key: `room-${a.camId}`,
@@ -619,8 +654,28 @@ export function DssCampus3D({
       nextLabels.push(...placed);
     }
 
-    labelsRef.current = nextLabels;
-    setLabels(nextLabels);
+    // Avoid triggering a React re-render every animation frame when labels are static.
+    const prev = labelsRef.current;
+    let changed = prev.length !== nextLabels.length;
+    if (!changed) {
+      for (let i = 0; i < nextLabels.length; i++) {
+        const a = prev[i], b = nextLabels[i];
+        if (
+          a.key !== b.key ||
+          a.text !== b.text ||
+          a.sub !== b.sub ||
+          Math.abs(a.x - b.x) > 1.5 ||
+          Math.abs(a.y - b.y) > 1.5
+        ) {
+          changed = true;
+          break;
+        }
+      }
+    }
+    if (changed) {
+      labelsRef.current = nextLabels;
+      setLabels(nextLabels);
+    }
 
     if (!settled) {
       window.requestAnimationFrame(drawFrame);
@@ -681,6 +736,21 @@ export function DssCampus3D({
         glReadyRef.current = true;
         setModelReady(true);
         drawFrame();
+        // Idle-time background prefetch of all floor packages (each ~0.7 MB) so
+        // later floor clicks hit GPU buffers directly with zero network wait.
+        const prefetchQueue: Array<[number, number]> = [];
+        for (let f = 1; f <= 5; f++) {
+          for (let s = 0; s < 3; s++) prefetchQueue.push([s, f]);
+        }
+        const pump = () => {
+          if (cancelled || !glReadyRef.current) return;
+          const next = prefetchQueue.shift();
+          if (!next) return;
+          void ensureFloorLoaded(next[0], next[1], true).finally(() => {
+            window.setTimeout(pump, 120);
+          });
+        };
+        window.setTimeout(pump, 800);
       })
       .catch(() => {
         if (!cancelled) setGlError("3D 楼体模型加载失败，请切换楼层平面或分组卡片。");

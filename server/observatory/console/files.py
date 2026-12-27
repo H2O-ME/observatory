@@ -21,7 +21,7 @@ from ..core.clock import now_ms
 from ..core.db import get_session
 from ..core.errors import AppError
 from . import audit
-from .deps import client_ip, get_links, require_admin, store
+from .deps import client_ip, get_links, require_console_access, store
 from .devices import device_state_for, load_device, resolve_feature_target
 from .dto import budget_ms, file_entry_out, stamp
 from .envelope import ConsoleRoute
@@ -31,7 +31,7 @@ log = logging.getLogger(__name__)
 router = APIRouter(
     prefix="/devices",
     tags=["files"],
-    dependencies=[Depends(require_admin)],
+    dependencies=[Depends(require_console_access)],
     route_class=ConsoleRoute,
 )
 

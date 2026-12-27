@@ -40,13 +40,13 @@ from ..core.models import Device, Package
 from ..core.settings_spec import go_features, rollout_uids, update_rollout_allows
 from . import audit
 from .companions import go_host_uid, host_of_go
-from .deps import client_ip, get_settings, require_admin, store
+from .deps import client_ip, get_settings, require_console_access, store
 from .dto import stamp
 from .envelope import ConsoleRoute
 
 log = logging.getLogger(__name__)
 
-router = APIRouter(tags=["updates"], dependencies=[Depends(require_admin)], route_class=ConsoleRoute)
+router = APIRouter(tags=["updates"], dependencies=[Depends(require_console_access)], route_class=ConsoleRoute)
 
 SEMVER_RE = re.compile(r"\d+\.\d+\.\d+")
 FILENAME_RE = re.compile(

@@ -45,12 +45,12 @@ from fastapi.responses import StreamingResponse
 
 from ..core.crypto import SESSION_COOKIE
 from ..core.errors import AppError
-from .deps import evaluate_session, get_settings, require_admin
+from .deps import evaluate_session, get_settings, require_console_access
 from .envelope import ConsoleRoute
 
 log = logging.getLogger(__name__)
 
-router = APIRouter(prefix="/dss", tags=["dss"], dependencies=[Depends(require_admin)], route_class=ConsoleRoute)
+router = APIRouter(prefix="/dss", tags=["dss"], dependencies=[Depends(require_console_access)], route_class=ConsoleRoute)
 ws_router = APIRouter(prefix="/dss", tags=["dss-ws"])
 
 CHANNEL_ID_RE = re.compile(r"^[0-9]+\$[0-9]+\$[0-9]+\$[0-9]+$")
@@ -1042,6 +1042,26 @@ async def dss_ws(websocket: WebSocket, cid: str, q: str = "mid") -> None:
     if payload is None:
         await websocket.close(code=4401)
         return
+    if str(payload.get("role") or "admin") != "admin":
+        database = getattr(websocket.app.state, "db", None)
+        allowed = False
+        if database is not None:
+            from ..core.models import ConsoleUser  # noqa: PLC0415
+            from .permissions import user_features, user_id_from_payload  # noqa: PLC0415
+
+            uid = user_id_from_payload(payload)
+            if uid is not None:
+                async with database.sessionmaker() as db_session:
+                    user = await db_session.get(ConsoleUser, uid)
+                    if (
+                        user is not None
+                        and int(user.enabled or 0) == 1
+                        and int(payload.get("pv", 0) or 0) == int(user.token_version or 1)
+                    ):
+                        allowed = "dss" in user_features(user)
+        if not allowed:
+            await websocket.close(code=4403)
+            return
     if not CHANNEL_ID_RE.match(cid) or q not in ("low", "mid", "hd"):
         await websocket.close(code=4400)
         return

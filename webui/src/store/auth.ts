@@ -26,20 +26,66 @@ interface AuthState {
   totpEnabled: boolean;
   consoleHost: string;
   baseUrls: string[];
+  role: "admin" | "user";
+  username: string;
+  displayName: string;
+  permissions: string[];
   error: string;
   bootstrap: () => Promise<void>;
-  login: (password: string, totp?: string) => Promise<void>;
+  login: (password: string, totp?: string, username?: string) => Promise<void>;
   logout: () => Promise<void>;
   refresh: () => Promise<void>;
 }
 
+const ALL_FEATURES = ["dss", "wall", "transfers", "backup", "updates", "audit"];
+
 function sessionFields(session: SessionInfo) {
+  const role = session.role || "admin";
   return {
     version: session.version,
     totpEnabled: session.totp_enabled,
     consoleHost: session.console_host,
     baseUrls: session.base_urls,
+    role,
+    username: session.username || (role === "admin" ? "admin" : ""),
+    displayName: session.display_name || session.username || (role === "admin" ? "管理员" : ""),
+    permissions: role === "admin" ? ALL_FEATURES : (session.permissions || []),
   };
+}
+
+export function canAccessFeature(state: { role: "admin" | "user"; permissions: string[] }, feature: string): boolean {
+  if (feature === "account") return true;
+  if (state.role === "admin") return true;
+  return state.permissions.includes(feature);
+}
+
+/** Feature key required by a pathname (device detail routes belong to wall). */
+export function featureForPath(pathname: string): string | null {
+  if (pathname === "/" || pathname === "/wall" || pathname.startsWith("/device/") || pathname.startsWith("/devices/")) return "wall";
+  if (pathname.startsWith("/dss")) return "dss";
+  if (pathname.startsWith("/transfers")) return "transfers";
+  if (pathname.startsWith("/backup")) return "backup";
+  if (pathname.startsWith("/updates")) return "updates";
+  if (pathname.startsWith("/audit")) return "audit";
+  if (pathname.startsWith("/account")) return "account";
+  // /settings, /system, /agent-access are admin-only
+  return "__admin__";
+}
+
+/** Default landing path for the current account. */
+export function defaultRouteFor(state: { role: "admin" | "user"; permissions: string[] }): string {
+  const order: Array<[string, string]> = [
+    ["dss", "/dss"],
+    ["wall", "/wall"],
+    ["transfers", "/transfers"],
+    ["backup", "/backup"],
+    ["updates", "/updates"],
+    ["audit", "/audit"],
+  ];
+  for (const [key, route] of order) {
+    if (canAccessFeature(state, key)) return route;
+  }
+  return "/account";
 }
 
 /** Drop everything that belongs to the current session. */
@@ -68,6 +114,10 @@ export const useAuth = create<AuthState>((set, get) => ({
   totpEnabled: false,
   consoleHost: "",
   baseUrls: [],
+  role: "admin",
+  username: "admin",
+  displayName: "管理员",
+  permissions: ALL_FEATURES,
   error: "",
 
   /**
@@ -108,11 +158,20 @@ export const useAuth = create<AuthState>((set, get) => ({
     }
   },
 
-  async login(password, totp) {
-    const result = await api.login(password, totp);
+  async login(password, totp, username) {
+    const result = await api.login(password, totp, username);
     writeToken(result.token);
     bumpSessionEpoch();
-    set({ status: "authed", version: result.version, error: "" });
+    const role = result.role || "admin";
+    set({
+      status: "authed",
+      version: result.version,
+      role,
+      username: result.username || (role === "admin" ? "admin" : ""),
+      displayName: result.display_name || result.username || "管理员",
+      permissions: role === "admin" ? ALL_FEATURES : (result.permissions || []),
+      error: "",
+    });
     await get().refresh();
   },
 

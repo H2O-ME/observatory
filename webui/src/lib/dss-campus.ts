@@ -92,7 +92,7 @@ export const FLOOR_BAND_Y: Array<[number, number]> = [
  * Official cutaway height (`ip()` in explore engine):
  * min(elevation + 2.85, nextElevation - 0.45); top floor has no next floor.
  */
-export const FLOOR_CUT_Y = [3.46, 7.17, 11.19, 15.21, 20.23];
+export const FLOOR_CUT_Y = [3.46, 7.17, 11.19, 15.21, 19.15];
 
 /** Official classroom centre X positions (5 bays on the south side of each floor). */
 const CLASSROOM_X: number[][] = [
@@ -225,9 +225,11 @@ export function roomBayFromName(cam: DssCamLike): number | null {
 }
 
 /**
- * Map cameras of a floor to official classroom centres from `/spaces.json`.
- * Cameras with explicit room numbers (x-...01..05) go to their exact bay;
- * corridor/public cameras sit along the north-side corridor line.
+ * Map cameras of a floor to south classroom centres.
+ * Site room numbering runs east -> west: room suffix 01 is the eastmost bay
+ * (largest model X), suffix 05 the westmost bay (smallest model X).
+ * CLASSROOM_X is ordered west -> east, so bay b maps to index (5 - b).
+ * Corridor/public cameras sit along the north-side corridor line.
  */
 export function roomAnchorsForFloor(segIndex: number, floor: number, cams: DssCamLike[]): RoomAnchor[] {
   const seg = SEGMENTS[segIndex];
@@ -238,10 +240,11 @@ export function roomAnchorsForFloor(segIndex: number, floor: number, cams: DssCa
   return cams.map((c) => {
     const bay = roomBayFromName(c);
     if (bay !== null) {
+      const idx = Math.max(0, Math.min(xs.length - 1, 5 - bay));
       return {
         camId: c.id,
         bay,
-        x: xs[bay - 1],
+        x: xs[idx],
         y: elev + 1.6,
         z: cz,
       };

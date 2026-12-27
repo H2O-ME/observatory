@@ -64,8 +64,8 @@ def test_v11_to_v12_adds_agent_impl_and_host_uid(tmp_dir: Path) -> None:
 
     report = asyncio.run(run())
     assert report.from_version == 11
-    assert report.to_version == SCHEMA_VERSION == 12
-    assert report.applied == (12,)
+    assert report.to_version == SCHEMA_VERSION
+    assert report.applied == tuple(range(12, SCHEMA_VERSION + 1))
     assert report.backup_path is not None and report.backup_path.exists(), "跨版本迁移必须先备份"
 
     connection = sqlite3.connect(database_path)
@@ -77,7 +77,7 @@ def test_v11_to_v12_adds_agent_impl_and_host_uid(tmp_dir: Path) -> None:
             "SELECT uid, agent_impl, host_uid FROM devices WHERE uid = 'OBS-V12-EXISTING'"
         ).fetchone()
         assert row == ("OBS-V12-EXISTING", "", ""), "既有 Python 设备应落到安全默认值"
-        assert connection.execute("SELECT MAX(version) FROM schema_version").fetchone()[0] == 12
+        assert connection.execute("SELECT MAX(version) FROM schema_version").fetchone()[0] == SCHEMA_VERSION
     finally:
         connection.close()
 
