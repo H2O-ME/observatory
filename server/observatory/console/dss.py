@@ -1322,6 +1322,7 @@ def _discard_dead_hub(hub: Any, relay_mgr: Any) -> None:
 
     with contextlib.suppress(Exception):
         if isinstance(hub, RemoteHub):
+            hub._stopping = True
             hub.mgr._forget(hub)
             t = hub.task
             if t is not None and not t.done():
@@ -1347,27 +1348,39 @@ async def acquire_hub(cid: str, mode: str, quality: str, settings: Any) -> tuple
             _discard_dead_hub(h, relay_mgr)
             _hubs.pop(k, None)
     hub = _hubs.get(key)
-    if hub is not None and isinstance(hub, RemoteHub) and not relay_mgr.online:
-        with contextlib.suppress(Exception):
-            hub.stop()
+    if hub is not None and isinstance(hub, RemoteHub) and (not relay_mgr.online or hub._stopping):
+        if not relay_mgr.online:
+            with contextlib.suppress(Exception):
+                hub.stop()
+        _discard_dead_hub(hub, relay_mgr)
         _hubs.pop(key, None)
         hub = None
     if hub is not None and _hub_task_dead(hub):
         _discard_dead_hub(hub, relay_mgr)
         _hubs.pop(key, None)
-        relay_mgr.hubs.pop(key, None) if isinstance(hub, RemoteHub) else None
         hub = None
     if hub is None:
         if relay_mgr.online:
-            hub = relay_mgr.hubs.get(key)
-            if hub is None:
+            candidate = relay_mgr.hubs.get(key)
+            if candidate is not None and (candidate._stopping or _hub_task_dead(candidate)):
+                relay_mgr._forget(candidate)
+                candidate = None
+            if candidate is None:
                 hub = RemoteHub(cid, mode, quality, relay_mgr)
                 relay_mgr.hubs[key] = hub
+            else:
+                hub = candidate
             _hubs[key] = hub
         else:
             hub = StreamHub(cid, mode, quality, settings)
             _hubs[key] = hub
-    q = await hub.add_subscriber()
+    try:
+        q = await hub.add_subscriber()
+    except RuntimeError:
+        # Hub began stopping between lookup and subscription: discard and retry once.
+        _hubs.pop(key, None)
+        _discard_dead_hub(hub, relay_mgr)
+        return await acquire_hub(cid, mode, quality, settings)
     return hub, q
 
 
@@ -1782,8 +1795,11 @@ async def dss_audio_ws(websocket: WebSocket, cid: str) -> None:
             done, _ = await asyncio.wait({task, recv_task}, return_when=asyncio.FIRST_COMPLETED)
             if task in done:
                 # Retrieve sender exception so asyncio never logs "Task exception was never retrieved".
-                with contextlib.suppress(asyncio.CancelledError):
+                with contextlib.suppress(asyncio.CancelledError, Exception):
                     task.exception()
+                if recv_task in done and not recv_task.cancelled():
+                    with contextlib.suppress(asyncio.CancelledError, Exception):
+                        recv_task.exception()
                 break
             if recv_task in done:
                 with contextlib.suppress(asyncio.TimeoutError):
@@ -1861,8 +1877,11 @@ async def dss_ws(websocket: WebSocket, cid: str, q: str = "mid") -> None:
             done, _ = await asyncio.wait({task, recv_task}, return_when=asyncio.FIRST_COMPLETED)
             if task in done:
                 # Retrieve sender exception so asyncio never logs "Task exception was never retrieved".
-                with contextlib.suppress(asyncio.CancelledError):
+                with contextlib.suppress(asyncio.CancelledError, Exception):
                     task.exception()
+                if recv_task in done and not recv_task.cancelled():
+                    with contextlib.suppress(asyncio.CancelledError, Exception):
+                        recv_task.exception()
                 break
             if recv_task in done:
                 with contextlib.suppress(asyncio.TimeoutError):

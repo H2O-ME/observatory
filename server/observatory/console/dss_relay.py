@@ -63,7 +63,25 @@ class RemoteHub:
     def ref_count(self) -> int:
         return len(self.subs)
 
+    def _terminate_subscribers(self) -> None:
+        """Mark this generation as dying IMMEDIATELY and push end marker.
+
+        Never revive a dying RemoteHub via add_subscriber: a replacement hub
+        must be created cleanly so two _run loops never fight over the school
+        encoder's start/stop lease.
+        """
+        self._stopping = True
+        if self._idle is not None:
+            self._idle.cancel()
+            self._idle = None
+        self.mgr._forget(self)
+        self._broadcast(b"")
+        if self.task is not None and not self.task.done():
+            self.task.cancel()
+
     async def add_subscriber(self) -> asyncio.Queue[bytes]:
+        if self._stopping:
+            raise RuntimeError("relay hub is stopping")
         maxsize = 40 if self.mode == "mp4" else (8 if self.mode == "mjpeg" else 40)
         q: asyncio.Queue[bytes] = asyncio.Queue(maxsize=maxsize)
         self._init_unread[q] = True
@@ -75,11 +93,7 @@ class RemoteHub:
         if self._idle is not None:
             self._idle.cancel()
             self._idle = None
-        if self.task is None or self.task.done():
-            self._stopping = False
-            self._received_media = False
-            self._started_mono = _hub_monotonic()
-            self._last_media_mono = self._started_mono
+        if self.task is None:
             self.task = asyncio.create_task(self._run(), name=f"dss-relay-{self.mode}-{self.cid}")
         return q
 
@@ -174,10 +188,10 @@ class RemoteHub:
         elif kind == 5:  # end
             if agent and self.source_agent and agent != self.source_agent:
                 return
-            self.source_agent = None
-            self.header = b""
-            self._received_media = False
-            self._broadcast(b"")
+                self.source_agent = None
+                self.header = b""
+                self._received_media = False
+                self._terminate_subscribers()
 
     def _broadcast_mp4(self, data: bytes) -> None:
         for q in list(self.subs):
@@ -203,7 +217,6 @@ class RemoteHub:
                 q.put_nowait(data)
 
     async def _run(self) -> None:
-        me = asyncio.current_task()
         self.mgr._register(self)
         self.pinned_agent = self.mgr.pick_agent_for(self.cid, self.mode, self.quality)
         self.mgr.send_stream_cmd("start", self.cid, self.mode, self.quality, pinned_agent=self.pinned_agent)
@@ -241,7 +254,7 @@ class RemoteHub:
                             "dss relay hub %s %s giving up (%s); ending subscribers",
                             self.mode, self.cid, reason,
                         )
-                        self._broadcast(b"")
+                        self._terminate_subscribers()
                         break
                     target = (fresh_candidates or ([alt] if alt else []))[:1]
                     new_agent = target[0] if target else self.pinned_agent
@@ -263,9 +276,10 @@ class RemoteHub:
                     self._started_mono = now
                     self._last_media_mono = now
                     self.pinned_agent = new_agent
-                    for q in list(self.subs):
-                        with contextlib.suppress(asyncio.QueueFull):
-                            q.put_nowait(b"")
+                    # Intentionally do NOT push b"" into subscriber queues here:
+                    # dss_ws treats b"" as a fatal disconnect. The old init is
+                    # already invalidated, so keep existing clients connected and
+                    # resume when fresh kind=2 init arrives from the new encoder.
                     self.mgr.send_stream_cmd("start", self.cid, self.mode, self.quality, pinned_agent=self.pinned_agent)
         except asyncio.CancelledError:
             raise
@@ -273,13 +287,11 @@ class RemoteHub:
             renew_task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await renew_task
-            # If a newer generation already replaced self.task, skip sending stop
-            # so we never cut the fresh encoder's lease.
-            if self.task is me or self.task is None:
-                self._stopping = True
-                if self.mgr.online:
-                    self.mgr.send_stream_cmd("stop", self.cid, self.mode, self.quality, pinned_agent=self.pinned_agent)
-                self.mgr._forget(self)
+            # Retire this generation cleanly. NEVER send stream "stop" here:
+            # a replacement hub or a failover restart may already hold a fresh
+            # encoder lease on the same agent, and stopStream shortens its lease.
+            self._stopping = True
+            self.mgr._forget(self)
                 # Do NOT self.subs.clear(): remove_subscriber() on active WS handlers
                 # still relies on ref_count to drive idle cleanup and ownership.
 

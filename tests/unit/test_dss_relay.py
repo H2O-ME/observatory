@@ -192,3 +192,56 @@ def test_remote_hub_restarts_dead_stream_and_fails_over_agents(monkeypatch) -> N
         assert q.get_nowait() == b""
 
     asyncio.run(run())
+
+
+def test_stopping_remote_hub_never_revives_or_kills_successor_lease() -> None:
+    cmds: list[dict] = []
+
+    class _Mgr:
+        online = True
+        lane_agents = {1: "SEEWO"}
+
+        def __init__(self) -> None:
+            self.hubs: dict = {}
+
+        def send_stream_cmd(self, cmd, cid, mode, q, **kw):
+            cmds.append({"cmd": cmd, "kw": kw})
+
+        def pick_agent_for(self, cid, mode, q, exclude=""):
+            return "SEEWO"
+
+        def _register(self, hub):
+            self.hubs[hub.key] = hub
+
+        def _forget(self, hub):
+            if self.hubs.get(hub.key) is hub:
+                self.hubs.pop(hub.key, None)
+
+    async def run() -> None:
+        import pytest
+
+        mgr = _Mgr()
+        old = RemoteHub("1000043$1$0$0", "mp4", "mid", mgr)  # type: ignore[arg-type]
+        q1 = await old.add_subscriber()
+        old._terminate_subscribers()
+        assert old._stopping is True
+        assert old.task is not None and not old.task.done()
+        # Late joiner arriving while old._run finally block has not run yet MUST fail fast
+        # so acquire_hub creates a brand-new RemoteHub generation.
+        with pytest.raises(RuntimeError):
+            await old.add_subscriber()
+        # Fresh successor hub starts on the same channel.
+        new_hub = RemoteHub("1000043$1$0$0", "mp4", "mid", mgr)  # type: ignore[arg-type]
+        q2 = await new_hub.add_subscriber()
+        cmds.clear()
+        try:
+            await old.task  # wait for old generation to finish its finally block
+        except asyncio.CancelledError:
+            pass
+        assert not any(c["cmd"] == "stop" for c in cmds), "old hub must never send stop that cuts successor's lease"
+        assert mgr.hubs.get(new_hub.key) is new_hub
+        await new_hub.remove_subscriber(q2)
+        await old.remove_subscriber(q1)
+        new_hub.stop()
+
+    asyncio.run(run())
