@@ -445,6 +445,12 @@ class DssClient:
             except _DssAuthRejected:
                 self._tok = None
                 continue
+            except Exception as exc:  # noqa: BLE001 - network timeout/socket error -> retry with fresh token
+                self._tok = None
+                if attempt == 0:
+                    log.info("dss StartVideo via %s transient error (%s), retrying with fresh login", self.username, exc)
+                    continue
+                raise
             data = d.get("data") or {}
             url = str(data.get("url") or "")
             rtok = data.get("token")
@@ -762,6 +768,42 @@ class BridgeManager:
     def __init__(self) -> None:
         self._proc: subprocess.Popen[bytes] | None = None
         self._lock = asyncio.Lock()
+        self._last_restart_mono = 0.0
+
+    async def restart(self, settings: Any) -> None:
+        """Force-recycle the local cloudflared bridge when it goes zombie.
+
+        A long-lived `cloudflared access tcp` can keep port 19100 listening while
+        every upstream websocket silently hangs (observed: 5s OPTIONS timeout on
+        a 1h-old bridge vs 1ms on a fresh bridge). Port-open check alone misses
+        that failure mode, so stream stalls trigger a restart (60s cooldown).
+        """
+        async with self._lock:
+            now = time.monotonic()
+            if now - self._last_restart_mono < 60.0:
+                return
+            self._last_restart_mono = now
+        port = int(settings.dss_local_bridge_port)
+        alive = await asyncio.to_thread(self._rtsp_alive, port)
+        if alive:
+            log.info("dss local RTSP bridge still responds to OPTIONS; skip recycle")
+            return
+        log.warning("dss local RTSP bridge failed OPTIONS probe; recycling cloudflared bridge")
+        async with self._lock:
+            self._stop_locked()
+            self._proc = None
+        await self.ensure(settings)
+
+    @staticmethod
+    def _rtsp_alive(port: int) -> bool:
+        try:
+            with socket.create_connection(("127.0.0.1", port), timeout=3.0) as sock:
+                sock.settimeout(3.0)
+                sock.sendall(b"OPTIONS rtsp://127.0.0.1/ RTSP/1.0\r\nCSeq: 1\r\n\r\n")
+                data = sock.recv(128)
+                return b"RTSP/1." in data
+        except Exception:  # noqa: BLE001
+            return False
 
     async def ensure(self, settings: Any) -> None:
         host = (settings.dss_rtsp_tunnel_host or "").strip()
@@ -778,13 +820,24 @@ class BridgeManager:
             if not exe:
                 raise AppError.internal("服务端未安装 cloudflared，无法桥接 RTSP")
             cmd = [exe, "access", "tcp", "--hostname", host, "--url", f"127.0.0.1:{port}"]
-            self._proc = subprocess.Popen(
-                cmd,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                shell=False,
-                start_new_session=(os.name != "nt"),
-            )
+            log_path = Path(settings.data_dir) / "dss-cloudflared.log"
+            log_f = None
+            try:
+                log_f = open(log_path, "ab", buffering=0)  # noqa: SIM115 - passed to child
+            except Exception:  # noqa: BLE001
+                log_f = None
+            try:
+                self._proc = subprocess.Popen(
+                    cmd,
+                    stdout=log_f or subprocess.DEVNULL,
+                    stderr=log_f or subprocess.DEVNULL,
+                    shell=False,
+                    start_new_session=(os.name != "nt"),
+                )
+            finally:
+                if log_f is not None:
+                    with contextlib.suppress(Exception):
+                        log_f.close()
             for _ in range(20):
                 await asyncio.sleep(0.25)
                 if self._port_open(port):
@@ -848,6 +901,7 @@ class StreamHub:
         self._init_unread: dict[asyncio.Queue[bytes], bool] = {}
         self._idle: asyncio.TimerHandle | None = None
         self._stopping = False
+        self._produced_any = False
 
     @property
     def key(self) -> tuple[str, str, str]:
@@ -959,112 +1013,135 @@ class StreamHub:
 
     async def _run(self) -> None:
         try:
-            await _bridge.ensure(self.settings)
             pool = get_pool(self.settings)
-            url = await pool.start_video(self.cid)
             ffmpeg = shutil.which("ffmpeg") or "ffmpeg"
             w, fps, crf = {"low": (480, 8, 29), "mid": (854, 15, 27), "hd": (1280, 20, 23)}[self.quality]
+            produced_media = False
 
-            if self.mode == "mp4":
-                # Pure video fMP4: every argument MUST be str (an int in argv makes
-                # create_subprocess_exec raise TypeError before ffmpeg even spawns).
-                cmd = [
-                    ffmpeg,
-                    "-threads",
-                    "2",
-                    "-hide_banner",
-                    "-loglevel",
-                    "error",
-                    "-rtsp_transport",
-                    "tcp",
-                    "-analyzeduration",
-                    "300000",
-                    "-probesize",
-                    "65536",
-                    "-i",
-                    url,
-                    "-an",
-                    "-vf",
-                    f"scale={w}:-2",
-                    "-r",
-                    str(fps),
-                    "-c:v",
-                    "libx264",
-                    "-threads",
-                    "2",
-                    "-preset",
-                    "ultrafast",
-                    "-profile:v",
-                    "baseline",
-                    "-pix_fmt",
-                    "yuv420p",
-                    "-tune",
-                    "zerolatency",
-                    "-crf",
-                    str(crf),
-                    "-g",
-                    str(fps),
-                    "-keyint_min",
-                    str(fps),
-                    "-sc_threshold",
-                    "0",
-                    "-f",
-                    "mp4",
-                    "-movflags",
-                    "+frag_keyframe+empty_moov+default_base_moof",
-                    "-flush_packets",
-                    "1",
-                    "-max_muxing_queue_size",
-                    "512",
-                    "pipe:1",
-                ]
-            else:
-                cmd = [
-                    ffmpeg,
-                    "-threads",
-                    "2",
-                    "-hide_banner",
-                    "-loglevel",
-                    "error",
-                    "-rtsp_transport",
-                    "tcp",
-                    "-analyzeduration",
-                    "300000",
-                    "-probesize",
-                    "65536",
-                    "-i",
-                    url,
-                    "-an",
-                    "-vf",
-                    f"fps={fps},scale={w}:-2",
-                    "-f",
-                    "mjpeg",
-                    "-q:v",
-                    "5",
-                    "pipe:1",
-                ]
-            cmd = [str(a) for a in cmd]
-            self.proc = await asyncio.create_subprocess_exec(
-                *cmd,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=subprocess.DEVNULL,
-                limit=4 * 1024 * 1024,
-            )
-            assert self.proc.stdout is not None
-            await self._pump(self.proc.stdout)
+            for attempt in (0, 1):
+                produced_media = False
+                await _bridge.ensure(self.settings)
+                url = await pool.start_video(self.cid)
+                if self.mode == "mp4":
+                    # Pure video fMP4: every argument MUST be str (an int in argv makes
+                    # create_subprocess_exec raise TypeError before ffmpeg even spawns).
+                    # -an BEFORE -i drops the phantom AAC track at input (cameras advertise
+                    # AAC but often send 0 packets -> muxer stalls at frame 0 otherwise).
+                    # Force IDR every 0.5s + scale fps so frag_keyframe emits ~0.5s fragments
+                    # instead of waiting 10s for the camera's native GOP keyframe.
+                    gop = max(fps // 2, 4)
+                    cmd = [
+                        ffmpeg,
+                        "-threads",
+                        "2",
+                        "-hide_banner",
+                        "-loglevel",
+                        "error",
+                        "-rtsp_transport",
+                        "tcp",
+                        "-analyzeduration",
+                        "500000",
+                        "-probesize",
+                        "524288",
+                        "-an",
+                        "-i",
+                        url,
+                        "-map",
+                        "0:v:0",
+                        "-an",
+                        "-vf",
+                        f"fps={fps},scale={w}:-2",
+                        "-c:v",
+                        "libx264",
+                        "-threads",
+                        "2",
+                        "-preset",
+                        "ultrafast",
+                        "-profile:v",
+                        "baseline",
+                        "-pix_fmt",
+                        "yuv420p",
+                        "-tune",
+                        "zerolatency",
+                        "-crf",
+                        str(crf),
+                        "-g",
+                        str(gop),
+                        "-keyint_min",
+                        "2",
+                        "-sc_threshold",
+                        "0",
+                        "-force_key_frames",
+                        "expr:gte(t,n_forced*0.5)",
+                        "-f",
+                        "mp4",
+                        "-movflags",
+                        "+frag_keyframe+empty_moov+default_base_moof",
+                        "-flush_packets",
+                        "1",
+                        "-max_muxing_queue_size",
+                        "512",
+                        "pipe:1",
+                    ]
+                else:
+                    cmd = [
+                        ffmpeg,
+                        "-threads",
+                        "2",
+                        "-hide_banner",
+                        "-loglevel",
+                        "error",
+                        "-rtsp_transport",
+                        "tcp",
+                        "-analyzeduration",
+                        "500000",
+                        "-probesize",
+                        "524288",
+                        "-an",
+                        "-i",
+                        url,
+                        "-map",
+                        "0:v:0",
+                        "-an",
+                        "-vf",
+                        f"fps={fps},scale={w}:-2",
+                        "-f",
+                        "mjpeg",
+                        "-q:v",
+                        "5",
+                        "pipe:1",
+                    ]
+                cmd = [str(a) for a in cmd]
+                self.proc = await asyncio.create_subprocess_exec(
+                    *cmd,
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=subprocess.DEVNULL,
+                    limit=4 * 1024 * 1024,
+                )
+                assert self.proc.stdout is not None
+                try:
+                    await self._pump(self.proc.stdout)
+                finally:
+                    p = self.proc
+                    if p is not None and p.returncode is None:
+                        with contextlib.suppress(ProcessLookupError):
+                            p.kill()
+                        with contextlib.suppress(Exception):
+                            await asyncio.wait_for(p.wait(), timeout=3.0)
+                    self.proc = None
+                # Did _pump produce any subscriber media before ending?
+                produced_media = self._produced_any
+                if produced_media or self._stopping or attempt == 1:
+                    break
+                log.warning("dss %s %s produced no frames on first attempt; recycling RTSP bridge and retrying", self.mode, self.cid)
+                with contextlib.suppress(Exception):
+                    await _bridge.restart(self.settings)
         except asyncio.CancelledError:
             raise
         except Exception as exc:  # noqa: BLE001 - push error sentinel to subscribers
             log.info("dss %s encoder stopped (%s): %s", self.mode, self.cid, exc)
-            self._broadcast(b"")
         finally:
-            p = self.proc
-            self.proc = None
-            if p is not None and p.returncode is None:
-                with contextlib.suppress(ProcessLookupError):
-                    p.kill()
-                with contextlib.suppress(Exception):
-                    await asyncio.wait_for(p.wait(), timeout=3.0)
+            self._stopping = True
             self._broadcast(b"")
 
     async def _pump(self, stdout: asyncio.StreamReader) -> None:
@@ -1085,6 +1162,7 @@ class StreamHub:
                         break
                     jpg = bytes(buf[s : e + 2])
                     del buf[: e + 2]
+                    self._produced_any = True
                     self._broadcast(jpg)
             return
 
@@ -1128,6 +1206,7 @@ class StreamHub:
                     if typ == b"moof":
                         pending += box
                     else:
+                        self._produced_any = True
                         self._broadcast(pending + box)
                         pending = b""
                     self._pending_moof = pending
@@ -1244,12 +1323,14 @@ class AudioHub:
                 "-rtsp_transport",
                 "tcp",
                 "-analyzeduration",
-                "2000000",
+                "1000000",
                 "-probesize",
-                "2000000",
+                "262144",
+                "-vn",
                 "-i",
                 url,
-                "-vn",
+                "-map",
+                "0:a:0?",
                 "-ac",
                 "1",
                 "-ar",
@@ -1270,6 +1351,7 @@ class AudioHub:
             stdout = self.proc.stdout
             first_timeout = True
             empty_rounds = 0
+            carry = b""
             while True:
                 try:
                     timeout = AUDIO_START_TIMEOUT_S if first_timeout else 10.0
@@ -1286,7 +1368,15 @@ class AudioHub:
                 first_timeout = False
                 if not chunk:
                     break
-                self._broadcast(chunk)
+                if carry:
+                    chunk = carry + chunk
+                    carry = b""
+                # Guarantee 16-bit sample alignment (even byte count) on every WS frame.
+                if len(chunk) % 2:
+                    carry = chunk[-1:]
+                    chunk = chunk[:-1]
+                if chunk:
+                    self._broadcast(chunk)
         except asyncio.CancelledError:
             raise
         except Exception as exc:  # noqa: BLE001 - notify subscribers stream ended

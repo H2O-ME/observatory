@@ -237,6 +237,9 @@ def test_audio_hub_broadcasts_pcm_and_closes_on_silent_stream(monkeypatch, tmp_p
         async def ensure(self, _s) -> None:
             return None
 
+        async def restart(self, _s) -> None:
+            return None
+
         async def close(self) -> None:
             return None
 
@@ -298,6 +301,9 @@ def test_streamhub_mp4_argv_all_str_and_pumps_fmp4(monkeypatch, tmp_path) -> Non
         async def ensure(self, _s) -> None:
             return None
 
+        async def restart(self, _s) -> None:
+            return None
+
     monkeypatch.setattr(dss_mod, "_bridge", _Bridge())
     monkeypatch.setattr(dss_mod, "get_pool", lambda _s: _Pool())
     monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_exec)
@@ -313,9 +319,111 @@ def test_streamhub_mp4_argv_all_str_and_pumps_fmp4(monkeypatch, tmp_path) -> Non
             chunks.append(item)
         blob = b"".join(chunks)
         assert b"moov" in blob and b"mdat" in blob
-        assert captured and "-r" in captured[0] and str(15) in captured[0]
+        assert captured and "fps=15,scale=854:-2" in captured[0]
+        # Regression: -an must appear BEFORE -i so ffmpeg drops phantom AAC input
+        # instead of blocking fMP4 output on audio DTS; -force_key_frames bounds fragments.
+        first_i = captured[0].index("-i")
+        assert "-an" in captured[0][:first_i]
+        assert "-force_key_frames" in captured[0]
         await hub.remove_subscriber(q)
         hub.stop()
+
+    asyncio.run(run())
+
+
+def test_start_video_retries_fresh_login_on_timeout(tmp_path, monkeypatch) -> None:
+    from observatory.console import dss as dss_mod
+
+    settings = Settings(
+        secret_key="x" * 32,
+        admin_password="pw",
+        data_dir=tmp_path,
+        dss_api_base="https://dss.123423.xyz",
+        dss_username="jxl0103",
+        dss_password="pw",
+    )
+    client = dss_mod.DssClient(settings)
+    logins = {"n": 0}
+
+    def fake_login():
+        logins["n"] += 1
+        return f"tok-{logins['n']}", time.monotonic() + 1800
+
+    monkeypatch.setattr(client, "_login_sync", fake_login)
+    calls = {"n": 0}
+
+    def fake_api(method, path, body, tok):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise TimeoutError("timed out")
+        return {"code": 1000, "data": {"url": "rtsp://172.16.3.2:9100/dss/monitor/x", "token": "99"}}
+
+    monkeypatch.setattr(client, "_api_json", fake_api)
+
+    async def run():
+        url = await client.start_video("1000043$1$0$0")
+        assert url == "rtsp://127.0.0.1:19100/dss/monitor/x?token=99"
+        assert calls["n"] == 2 and logins["n"] == 2
+
+    asyncio.run(run())
+
+
+def test_streamhub_recycles_bridge_when_first_pull_is_stalled(monkeypatch, tmp_path) -> None:
+    """A zombie bridge that yields no media must be restarted once automatically."""
+    from observatory.console import dss as dss_mod
+
+    settings = Settings(secret_key="x" * 32, admin_password="pw", data_dir=tmp_path)
+    restarted = {"n": 0}
+    exec_n = {"n": 0}
+    init_box = (20).to_bytes(4, "big") + b"moov" + b"m" * 12
+    frag = (16).to_bytes(4, "big") + b"moof" + b"a" * 8 + (12).to_bytes(4, "big") + b"mdat" + b"z" * 4
+
+    class _FakeProc:
+        def __init__(self, payload: bytes) -> None:
+            self.stdout = asyncio.StreamReader()
+            self.stdout.feed_data(payload)
+            self.stdout.feed_eof()
+            self.returncode = 0
+
+        async def wait(self) -> int:
+            return 0
+
+        def kill(self) -> None:
+            return None
+
+    async def fake_exec(*cmd, **_kw):
+        exec_n["n"] += 1
+        # First ffmpeg exits immediately producing nothing (zombie RTSP bridge).
+        return _FakeProc(b"" if exec_n["n"] == 1 else init_box + frag)
+
+    class _Pool:
+        async def start_video(self, cid: str) -> str:
+            return "rtsp://127.0.0.1:19100/test?token=1"
+
+    class _Bridge:
+        async def ensure(self, _s) -> None:
+            return None
+
+        async def restart(self, _s) -> None:
+            restarted["n"] += 1
+
+    monkeypatch.setattr(dss_mod, "_bridge", _Bridge())
+    monkeypatch.setattr(dss_mod, "get_pool", lambda _s: _Pool())
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_exec)
+
+    async def run():
+        hub = dss_mod.StreamHub("1000043$1$0$0", "mp4", "mid", settings)
+        q = await hub.add_subscriber()
+        got_mdat = False
+        for _ in range(10):
+            item = await asyncio.wait_for(q.get(), timeout=2)
+            if item and b"mdat" in item:
+                got_mdat = True
+                break
+        assert got_mdat and restarted["n"] == 1 and exec_n["n"] == 2
+        await hub.remove_subscriber(q)
+        hub.stop()
+        await asyncio.sleep(0.05)
 
     asyncio.run(run())
 

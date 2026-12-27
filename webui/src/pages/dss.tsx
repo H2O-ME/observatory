@@ -669,26 +669,21 @@ function StreamViewer({
           try {
             sb.appendBuffer(next as BufferSource);
             lastAppend = performance.now();
-            if (!gotFrame) {
-              gotFrame = true;
-              retryDelayMs = 1500;
-              setError(null);
-            }
           } catch {
             pending.length = 0;
-            try {
-              if (sb.buffered.length > 0) {
-                sb.remove(0, sb.buffered.end(0) - 2);
-              }
-            } catch {
-              return;
-            }
+            scheduleReconnect("解码缓冲异常，正在重连…");
+            return;
           }
         }
       }
       try {
         if (video.buffered.length > 0) {
           const end = video.buffered.end(video.buffered.length - 1);
+          if (!gotFrame) {
+            gotFrame = true;
+            retryDelayMs = 1500;
+            setError(null);
+          }
           if (end - video.currentTime > 1.5) {
             video.currentTime = Math.max(0, end - 0.3);
           }

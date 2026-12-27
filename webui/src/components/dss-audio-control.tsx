@@ -6,6 +6,11 @@ import { cn } from "@/lib/utils";
 type AudioState = "off" | "connecting" | "live" | "quiet" | "unavailable";
 
 const BARS = 10;
+// Source PCM arrives as s16le at 16 kHz. Never push raw samples into a 48 kHz
+// ScriptProcessorNode (that plays audio at 3x pitch -> shrill screeching).
+// Use AudioBufferSourceNode with createBuffer(1, n, 16000): Web Audio resamples
+// natively to ctx.sampleRate while keeping original pitch.
+const SOURCE_PCM_RATE = 16000;
 // Hex colors only (never Tailwind palette classes that emit oklch on Chromium 81).
 const BAR_ACTIVE = "#10b981";
 const BAR_LOUD = "#f59e0b";
@@ -27,15 +32,16 @@ export function DssAudioControl({
 
   const wsRef = useRef<WebSocket | null>(null);
   const ctxRef = useRef<AudioContext | null>(null);
-  const nodeRef = useRef<ScriptProcessorNode | null>(null);
   const gainRef = useRef<GainNode | null>(null);
   const analyserRef = useRef<AnalyserNode | null>(null);
-  const pcmQueueRef = useRef<Float32Array[]>([]);
-  const queuedSamplesRef = useRef(0);
+  const nextStartTimeRef = useRef<number>(0);
+  const activeSourcesRef = useRef<number>(0);
+  const sourcesRef = useRef<AudioBufferSourceNode[]>([]);
   const reconnectTimerRef = useRef<number | undefined>(undefined);
   const retryRef = useRef(0);
   const userWantsSoundRef = useRef(false);
   const gotAudioFrameRef = useRef(false);
+  const lastSignalTimeRef = useRef<number>(0);
 
   const stopAudio = useCallback(() => {
     if (reconnectTimerRef.current !== undefined) {
@@ -55,7 +61,23 @@ export function DssAudioControl({
         /* ignore */
       }
     }
-    for (const ref of [nodeRef, gainRef]) {
+    for (const src of sourcesRef.current) {
+      try {
+        src.onended = null;
+        src.stop();
+      } catch {
+        /* ignore */
+      }
+      try {
+        src.disconnect();
+      } catch {
+        /* ignore */
+      }
+    }
+    sourcesRef.current = [];
+    activeSourcesRef.current = 0;
+    nextStartTimeRef.current = 0;
+    for (const ref of [gainRef, analyserRef]) {
       if (ref.current) {
         try {
           ref.current.disconnect();
@@ -65,7 +87,6 @@ export function DssAudioControl({
         ref.current = null;
       }
     }
-    analyserRef.current = null;
     if (ctxRef.current) {
       try {
         void ctxRef.current.close();
@@ -74,9 +95,8 @@ export function DssAudioControl({
       }
       ctxRef.current = null;
     }
-    pcmQueueRef.current = [];
-    queuedSamplesRef.current = 0;
     gotAudioFrameRef.current = false;
+    lastSignalTimeRef.current = 0;
   }, []);
 
   // Reset when switching camera or leaving low-latency mode.
@@ -96,7 +116,7 @@ export function DssAudioControl({
     let raf = 0;
     let last = 0;
     const freq = new Uint8Array(128);
-    const timeBuf = new Float32Array(256);
+    const timeBuf = new Float32Array(512);
     const bins = [2, 4, 7, 11, 16, 23, 32, 45, 64, 95];
     const tick = (now: number) => {
       if (now - last >= 66) {
@@ -113,20 +133,25 @@ export function DssAudioControl({
             for (let b = prev; b < hi; b++) acc += freq[b];
             const avg = acc / Math.max(1, hi - prev);
             prev = hi;
-            // Mild perceptual boost so classroom speech is clearly visible.
             next.push(Math.max(12, Math.min(100, Math.round(Math.sqrt(avg / 255) * 100))));
           }
           let sq = 0;
           for (let i = 0; i < timeBuf.length; i++) sq += timeBuf[i] * timeBuf[i];
           const rms = Math.sqrt(sq / timeBuf.length);
-          const hasSignal = rms > 0.004 || next.some((v) => v > 30);
+          const isPlaying = activeSourcesRef.current > 0;
+          const hasSignal = isPlaying && rms > 0.004;
+          if (hasSignal) lastSignalTimeRef.current = performance.now();
           setLevels(next);
-          setPeakDb(hasSignal ? Math.max(-60, Math.min(0, Math.round(20 * Math.log10(Math.max(rms, 0.001))))) : null);
-          if (hasSignal) {
-            setState((s) => (s === "unavailable" ? s : "live"));
-          } else {
-            setState((s) => (s === "unavailable" ? s : gotAudioFrameRef.current ? "quiet" : "connecting"));
-          }
+          setPeakDb(
+            hasSignal ? Math.max(-60, Math.min(0, Math.round(20 * Math.log10(Math.max(rms, 0.001))))) : null,
+          );
+          setState((s) => {
+            if (s === "unavailable") return s;
+            if (hasSignal || (isPlaying && now - lastSignalTimeRef.current < 1200)) return "live";
+            if (gotAudioFrameRef.current && now - lastSignalTimeRef.current > 900) return "quiet";
+            if (lastSignalTimeRef.current > 0) return "quiet";
+            return s;
+          });
         }
       }
       raf = requestAnimationFrame(tick);
@@ -134,6 +159,44 @@ export function DssAudioControl({
     raf = requestAnimationFrame(tick);
     return () => cancelAnimationFrame(raf);
   }, [enabled]);
+
+  const schedulePcm = useCallback((buf: ArrayBuffer) => {
+    const ctx = ctxRef.current;
+    const gain = gainRef.current;
+    if (!ctx || !gain) return;
+    // Trim to whole int16 samples in case an odd byte tail ever arrives.
+    const byteLen = buf.byteLength - (buf.byteLength % 2);
+    if (byteLen < 2) return;
+    const view = new DataView(buf, 0, byteLen);
+    const n = byteLen / 2;
+    const audioBuf = ctx.createBuffer(1, n, SOURCE_PCM_RATE);
+    const ch = audioBuf.getChannelData(0);
+    for (let i = 0; i < n; i++) ch[i] = view.getInt16(i * 2, true) / 32768;
+
+    const now = ctx.currentTime;
+    let startAt = nextStartTimeRef.current;
+    // Re-anchor if playback underran (gap from network stall) or queue grew too
+    // large (burst of buffered packets) -> never let audio lag more than ~1.2s.
+    if (startAt < now + 0.08 || startAt - now > 1.2) {
+      startAt = now + 0.2;
+    }
+    const src = ctx.createBufferSource();
+    src.buffer = audioBuf;
+    src.connect(gain);
+    src.onended = () => {
+      activeSourcesRef.current = Math.max(0, activeSourcesRef.current - 1);
+      sourcesRef.current = sourcesRef.current.filter((s) => s !== src);
+      try {
+        src.disconnect();
+      } catch {
+        /* ignore */
+      }
+    };
+    src.start(startAt);
+    nextStartTimeRef.current = startAt + audioBuf.duration;
+    activeSourcesRef.current += 1;
+    sourcesRef.current.push(src);
+  }, []);
 
   const startSound = useCallback(() => {
     stopAudio();
@@ -155,33 +218,15 @@ export function DssAudioControl({
       ctxRef.current = ctx;
       void ctx.resume().catch(() => {});
       const analyser = ctx.createAnalyser();
-      analyser.fftSize = 256;
-      analyser.smoothingTimeConstant = 0.7;
+      analyser.fftSize = 512;
+      analyser.smoothingTimeConstant = 0.6;
       const gain = ctx.createGain();
       gain.gain.value = 1.0;
-      const node = ctx.createScriptProcessor(1024, 1, 1);
       gainRef.current = gain;
       analyserRef.current = analyser;
-      nodeRef.current = node;
 
-      node.onaudioprocess = (ev) => {
-        const out = ev.outputBuffer.getChannelData(0);
-        const q = pcmQueueRef.current;
-        let written = 0;
-        while (written < out.length && q.length > 0) {
-          const head = q[0];
-          const n = Math.min(head.length, out.length - written);
-          out.set(head.subarray(0, n), written);
-          written += n;
-          queuedSamplesRef.current -= n;
-          if (n === head.length) q.shift();
-          else q[0] = head.subarray(n);
-        }
-        if (written < out.length) out.fill(0, written);
-      };
-      node.connect(analyser);
-      analyser.connect(gain);
-      gain.connect(ctx.destination);
+      gain.connect(analyser);
+      analyser.connect(ctx.destination);
 
       const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
       const wsUrl = `${proto}//${window.location.host}/api/v1/dss/ws-audio/${encodeURIComponent(camId)}`;
@@ -199,6 +244,8 @@ export function DssAudioControl({
             const msg = JSON.parse(ev.data) as { type?: string; state?: string };
             if (msg.type === "status" && msg.state === "silent") {
               setState((s) => (s === "live" ? s : "quiet"));
+            } else if (msg.type === "status" && msg.state === "unavailable") {
+              setState("unavailable");
             }
           } catch {
             /* ignore */
@@ -208,16 +255,7 @@ export function DssAudioControl({
         const buf = ev.data as ArrayBuffer;
         if (buf.byteLength < 2) return;
         gotAudioFrameRef.current = true;
-        const int16 = new Int16Array(buf);
-        const f32 = new Float32Array(int16.length);
-        for (let i = 0; i < int16.length; i++) f32[i] = int16[i] / 32768;
-        pcmQueueRef.current.push(f32);
-        queuedSamplesRef.current += f32.length;
-        // Bound latency: drop audio older than ~0.6s if network jitters.
-        while (queuedSamplesRef.current > 9600 && pcmQueueRef.current.length > 1) {
-          const dropped = pcmQueueRef.current.shift();
-          if (dropped) queuedSamplesRef.current -= dropped.length;
-        }
+        schedulePcm(buf);
       };
       ws.onclose = () => {
         if (!userWantsSoundRef.current || wsRef.current !== ws) return;
@@ -242,7 +280,7 @@ export function DssAudioControl({
     } catch {
       setState("unavailable");
     }
-  }, [camId, stopAudio]);
+  }, [camId, schedulePcm, stopAudio]);
 
   const toggle = useCallback(() => {
     if (enabled) {
