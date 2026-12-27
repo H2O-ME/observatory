@@ -107,7 +107,10 @@ def test_user_grants_and_isolation(tmp_path: Path, monkeypatch) -> None:
 
             # DSS recording control & file delete are granted with dss; WebDAV config stays admin-only.
             class _FakeRecMgr:
-                def start(self, cid: str, label: str, quality: str) -> object:
+                def start(
+                    self, cid: str, label: str, quality: str = "720p", *,
+                    with_audio: bool = True, duration_s=None, start_at_ms=None,
+                ) -> object:
                     return type("T", (), {"to_dict": staticmethod(lambda: {"cid": cid, "quality": quality})})()
 
                 async def stop(self, cid: str) -> bool:

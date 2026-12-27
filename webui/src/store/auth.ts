@@ -62,7 +62,7 @@ export function canAccessFeature(state: { role: "admin" | "user"; permissions: s
 /** Feature key required by a pathname (device detail routes belong to wall). */
 export function featureForPath(pathname: string): string | null {
   if (pathname === "/" || pathname === "/wall" || pathname.startsWith("/device/") || pathname.startsWith("/devices/")) return "wall";
-  if (pathname.startsWith("/dss")) return "dss";
+  if (pathname.startsWith("/dss") || pathname.startsWith("/recordings")) return "dss";
   if (pathname.startsWith("/transfers")) return "transfers";
   if (pathname.startsWith("/backup")) return "backup";
   if (pathname.startsWith("/updates")) return "updates";

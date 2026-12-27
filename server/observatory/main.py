@@ -736,6 +736,10 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     )
     await _start_media(app, database)
     _wire_frame_events(app)
+    with contextlib.suppress(Exception):
+        from .console.dss import start_background_recorder
+
+        start_background_recorder(settings)
     task = asyncio.create_task(_housekeeping(app), name="observatory-housekeeping")
     log_event(
         log,

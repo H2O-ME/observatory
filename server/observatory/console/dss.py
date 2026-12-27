@@ -1913,6 +1913,22 @@ def _ensure_recorder(request: Request) -> Any:
     return rec_mgr
 
 
+def start_background_recorder(settings: Any) -> None:
+    """Initialise recorder manager at app startup so saved schedules resume without HTTP traffic."""
+    from .dss_record import manager as rec_mgr  # noqa: PLC0415
+
+    pool = get_pool(settings)
+    labels: dict[str, str] = {}
+    with contextlib.suppress(Exception):
+        pool._load_channels_disk()
+        for c in pool._merged_cache or []:
+            cid = str(c.get("id") or "")
+            nm = str(c.get("name") or c.get("org") or "").strip()
+            if cid and nm:
+                labels[cid] = nm
+    rec_mgr.init(settings, labels)
+
+
 def _camera_labels(request: Request) -> dict[str, str]:
     labels: dict[str, str] = {}
     with contextlib.suppress(Exception):
@@ -1932,18 +1948,51 @@ async def dss_record_start(request: Request) -> dict[str, Any]:
     body = await request.json()
     if not isinstance(body, dict):
         raise AppError.bad_request("请求体不合法")
-    cid = str(body.get("cid") or "")
-    if not CHANNEL_ID_RE.match(cid):
-        raise AppError.bad_request("通道 ID 不合法")
-    quality = str(body.get("quality") or "hd")
+    raw_cids = body.get("cids") if isinstance(body.get("cids"), list) else [body.get("cid")]
+    cids: list[str] = []
+    for c in raw_cids:
+        cs = str(c or "")
+        if not CHANNEL_ID_RE.match(cs):
+            raise AppError.bad_request("通道 ID 不合法")
+        if cs not in cids:
+            cids.append(cs)
+    if not cids:
+        raise AppError.bad_request("请至少选择一个监控通道")
+    quality = str(body.get("quality") or "720p")
+    with_audio = bool(body.get("with_audio", True))
+    duration_raw = body.get("duration_s")
+    duration_s: int | None = None
+    if duration_raw not in (None, "", 0, "0"):
+        try:
+            duration_s = int(duration_raw)
+        except (TypeError, ValueError):
+            raise AppError.bad_request("录制时长格式不正确") from None
+    start_at_raw = body.get("start_at_ms")
+    start_at_ms: int | None = None
+    if start_at_raw not in (None, "", 0, "0"):
+        try:
+            start_at_ms = int(start_at_raw)
+        except (TypeError, ValueError):
+            raise AppError.bad_request("预约时间格式不正确") from None
     labels = _camera_labels(request)
-    try:
-        task = rec_mgr.start(cid, labels.get(cid, cid), quality)
-    except ValueError as exc:
-        raise AppError.bad_request(str(exc)) from None
-    except RuntimeError as exc:
-        raise AppError.bad_request(str(exc)) from None
-    return {"ok": True, "task": task.to_dict()}
+    started: list[dict[str, Any]] = []
+    errors: list[dict[str, str]] = []
+    for cid in cids:
+        try:
+            task = rec_mgr.start(
+                cid,
+                labels.get(cid, cid),
+                quality,
+                with_audio=with_audio,
+                duration_s=duration_s,
+                start_at_ms=start_at_ms,
+            )
+            started.append(task.to_dict())
+        except (ValueError, RuntimeError) as exc:
+            errors.append({"cid": cid, "label": labels.get(cid, cid), "message": str(exc)})
+    if not started and errors:
+        raise AppError.bad_request("; ".join(f"{e['label']}: {e['message']}" for e in errors[:3]))
+    return {"ok": not errors, "tasks": started, "errors": errors, "task": started[0] if started else None}
 
 
 @router.post("/record/stop")
@@ -1956,7 +2005,7 @@ async def dss_record_stop(request: Request, cid: str = Query(...)) -> dict[str, 
 @router.get("/record/tasks")
 async def dss_record_tasks(request: Request) -> dict[str, Any]:
     rec_mgr = _ensure_recorder(request)
-    return {"tasks": rec_mgr.list_tasks()}
+    return {"tasks": rec_mgr.list_tasks(), "storage": rec_mgr.storage_info()}
 
 
 @router.get("/record/files")

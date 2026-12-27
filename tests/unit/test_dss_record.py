@@ -232,7 +232,7 @@ def test_audio_stall_reconnects_independently(tmp_path: Path, monkeypatch) -> No
     audio_subscribers: list[asyncio.Queue] = []
 
     async def fake_acquire_video(cid, mode, q, settings):
-        assert q == "hd"  # 720p recording source
+        assert q in ("mid", "hd")  # 720p/1080p recording source
         return vhub, await vhub.add_subscriber()
 
     async def fake_acquire_audio(cid, settings):

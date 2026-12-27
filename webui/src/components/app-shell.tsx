@@ -15,6 +15,7 @@ import { NavLink, Outlet, useLocation, useNavigate } from "react-router-dom";
 import {
   Archive,
   Bot,
+  CalendarClock,
   Cctv,
   ChevronRight,
   Download,
@@ -63,6 +64,7 @@ const NAV_GROUPS: Array<{ label: string; items: NavEntry[] }> = [
     items: [
       { to: "/wall", label: "设备墙", hint: "全部受控端", icon: MonitorSmartphone, feature: "wall" },
       { to: "/dss", label: "视频监控", hint: "校园监控", icon: Cctv, feature: "dss" },
+      { to: "/recordings", label: "录制中心", hint: "后台录制与回放", icon: CalendarClock, feature: "dss" },
       { to: "/transfers", label: "文件取回", hint: "服务器暂存", icon: Download, feature: "transfers" },
       { to: "/backup", label: "归档", hint: "远端备份", icon: Archive, feature: "backup" },
       { to: "/updates", label: "更新", hint: "受控端版本", icon: PackageCheck, feature: "updates" },

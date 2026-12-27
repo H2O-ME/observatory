@@ -20,6 +20,7 @@ import { AuditPage } from "@/pages/audit";
 import { BackupPage } from "@/pages/backup";
 import { DevicePage } from "@/pages/device";
 import { DssPage } from "@/pages/dss";
+import { RecordingsPage } from "@/pages/recordings";
 import { LoginPage } from "@/pages/login";
 import { SettingsPage } from "@/pages/settings";
 import { SystemPage } from "@/pages/system";
@@ -103,6 +104,7 @@ export function App() {
           <Route index element={<IndexRedirect />} />
           <Route path="wall" element={<RequireFeature feature="wall"><WallPage /></RequireFeature>} />
           <Route path="dss" element={<RequireFeature feature="dss"><DssPage /></RequireFeature>} />
+          <Route path="recordings" element={<RequireFeature feature="dss"><RecordingsPage /></RequireFeature>} />
           <Route path="device/:uid/*" element={<RequireFeature feature="wall"><DevicePage /></RequireFeature>} />
           {/* 0.2.x bookmark compatibility: same page, no redirect. */}
           <Route path="devices/:uid/*" element={<RequireFeature feature="wall"><DevicePage /></RequireFeature>} />

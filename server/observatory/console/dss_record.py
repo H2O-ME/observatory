@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
 import logging
 import os
 import re
@@ -52,6 +53,40 @@ PART_V_RE = re.compile(r"^rec_\d{13}_[\d-]+\.video\.part$")
 PART_A_RE = re.compile(r"^rec_\d{13}_[\d-]+\.audio\.part$")
 BUILDING_RE = re.compile(r"^build_[\w%.\-]+\.building\.mp4$")
 MARKER_RE = re.compile(r"^[\w%.\-]+\.audio$")
+
+# Recording quality profiles: source quality pulled from DSS + archive encoding parameters.
+# size_bps values are conservative real-world estimates for live UI previews.
+QUALITY_PROFILES: dict[str, dict[str, Any]] = {
+    "720p": {
+        "label": "720p 省空间",
+        "source_q": "mid",
+        "scale": "scale=1280:-2:flags=lanczos,fps=12",
+        "crf": "27",
+        "maxrate": "700k",
+        "video_bps": 620_000,
+    },
+    "1080p": {
+        "label": "1080p 高清",
+        "source_q": "hd",
+        "scale": "scale=1920:-2:flags=lanczos,fps=15",
+        "crf": "25",
+        "maxrate": "1800k",
+        "video_bps": 1_350_000,
+    },
+}
+AUDIO_EST_BPS = 32_000
+MIN_DURATION_S = 10
+MAX_DURATION_S = 7 * 24 * 3600
+MAX_SCHEDULE_AHEAD_S = 30 * 24 * 3600
+
+
+def estimate_recording_bytes(quality: str, duration_s: float | None, with_audio: bool) -> int | None:
+    """Estimate archived file size in bytes; None when duration is open-ended."""
+    prof = QUALITY_PROFILES.get(quality) or QUALITY_PROFILES["720p"]
+    if duration_s is None or duration_s <= 0:
+        return None
+    bps = prof["video_bps"] + (AUDIO_EST_BPS if with_audio else 0)
+    return int(bps * duration_s / 8.0)
 
 
 def _safe_label(label: str, cid: str) -> str:
@@ -157,35 +192,93 @@ def _strip_extra_init(chunk: bytes, has_header: bool) -> bytes:
 
 
 class RecorderTask:
-    def __init__(self, mgr: "DssRecorderManager", cid: str, label: str, quality: str = "hd") -> None:
+    def __init__(
+        self,
+        mgr: "DssRecorderManager",
+        cid: str,
+        label: str,
+        quality: str = "720p",
+        *,
+        with_audio: bool = True,
+        duration_s: int | None = None,
+        start_at_ms: int | None = None,
+        auto_started: bool = True,
+    ) -> None:
         if not SAFE_CID_RE.fullmatch(cid):
             raise ValueError("invalid channel id")
         self.mgr = mgr
         self.cid = cid
         self.label = label
-        # Live viewing quality stays independent; recording pulls 720p ("hd") source
-        # and compresses on archive so 720p clarity is preserved at low file size.
-        self.quality = "hd" if quality in ("mid", "hd") else quality
-        self.started_at_ms = int(time.time() * 1000)
+        if quality in ("mid", "720p"):
+            quality = "720p"
+        elif quality == "hd":
+            quality = "1080p"
+        self.quality = quality if quality in QUALITY_PROFILES else "720p"
+        self.with_audio = bool(with_audio)
+        self.duration_s = int(duration_s) if duration_s else None
+        now_ms = int(time.time() * 1000)
+        self.start_at_ms = int(start_at_ms) if start_at_ms else now_ms
+        self.auto_started = auto_started
+        self.record_started_at_ms = 0 if self.start_at_ms > now_ms + 1000 else now_ms
+        self.deadline_at_ms = (
+            self.record_started_at_ms + self.duration_s * 1000 if self.duration_s and self.record_started_at_ms else 0
+        )
+        self.started_at_ms = self.record_started_at_ms or self.start_at_ms
         self.stopping = False
         self.task: asyncio.Task[None] | None = None
-        self.state = "starting"
+        self.state = "scheduled" if self.start_at_ms > now_ms + 1000 else "starting"
         self.last_error = ""
         self.segments_done = 0
         self.last_segment_at_ms = 0
 
-    def to_dict(self) -> dict[str, Any]:
+    def spec_dict(self) -> dict[str, Any]:
+        """Persistent schedule descriptor (survives server/container restarts)."""
         return {
             "cid": self.cid,
             "label": self.label,
             "quality": self.quality,
+            "with_audio": self.with_audio,
+            "duration_s": self.duration_s,
+            "start_at_ms": self.start_at_ms,
+            "record_started_at_ms": self.record_started_at_ms,
+            "auto_started": self.auto_started,
+        }
+
+    def to_dict(self) -> dict[str, Any]:
+        now_ms = int(time.time() * 1000)
+        running = self.task is not None and not self.task.done()
+        effective_dur: int | None = self.duration_s
+        if self.duration_s and self.record_started_at_ms and self.deadline_at_ms:
+            effective_dur = max(0, round((self.deadline_at_ms - self.record_started_at_ms) / 1000))
+        return {
+            "cid": self.cid,
+            "label": self.label,
+            "quality": self.quality,
+            "quality_label": QUALITY_PROFILES[self.quality]["label"],
+            "with_audio": self.with_audio,
+            "duration_s": self.duration_s,
+            "start_at_ms": self.start_at_ms,
+            "record_started_at_ms": self.record_started_at_ms,
+            "deadline_at_ms": self.deadline_at_ms,
+            "scheduled": bool(running and self.state == "scheduled" and self.start_at_ms > now_ms + 1000),
+            "remaining_s": max(0, round((self.deadline_at_ms - now_ms) / 1000)) if self.deadline_at_ms else None,
+            "elapsed_s": max(0, round((now_ms - self.record_started_at_ms) / 1000)) if self.record_started_at_ms else 0,
+            "estimated_bytes": estimate_recording_bytes(self.quality, effective_dur, self.with_audio),
             "started_at_ms": self.started_at_ms,
-            "running": self.task is not None and not self.task.done(),
+            "running": running,
             "state": self.state,
             "last_error": self.last_error,
             "segments_done": self.segments_done,
             "last_segment_at_ms": self.last_segment_at_ms,
         }
+
+    def _begin_actual_recording(self) -> None:
+        now_ms = int(time.time() * 1000)
+        self.record_started_at_ms = now_ms
+        self.started_at_ms = now_ms
+        self.deadline_at_ms = now_ms + self.duration_s * 1000 if self.duration_s else 0
+        self.state = "starting"
+        self.mgr._persist_schedule()
 
     def _names(self, start_ms: int) -> tuple[str, str, str]:
         dash = _cid_dash(self.cid)
@@ -201,6 +294,18 @@ class RecorderTask:
 
     async def run(self) -> None:
         settings = self.mgr.settings
+        prof = QUALITY_PROFILES[self.quality]
+        source_q = prof["source_q"]
+        if self.state == "scheduled":
+            try:
+                while not self.stopping and int(time.time() * 1000) < self.start_at_ms:
+                    self.state = "scheduled"
+                    await asyncio.sleep(min(2.0, max(0.05, (self.start_at_ms - time.time() * 1000) / 1000.0)))
+                if self.stopping:
+                    return
+                self._begin_actual_recording()
+            except asyncio.CancelledError:
+                raise
         vhub = vq = ah = aq = None
         v_file: IO[bytes] | None = None
         a_file: IO[bytes] | None = None
@@ -267,6 +372,7 @@ class RecorderTask:
                 vp = _safe_child(root, vn, PART_V_RE)
                 ap = _safe_child(root, an, PART_A_RE)
                 if vp.exists() and seg_vbytes > 1024 and remux:
+                    self.mgr._segment_quality[out_name] = self.quality
                     self.mgr._enqueue_remux(
                         vp, ap if ap.exists() else None, out_name, self.cid, seg_pcm_real >= MIN_AUDIO_BYTES_FOR_TRACK
                     )
@@ -290,7 +396,7 @@ class RecorderTask:
                 return
             next_v_retry_mono = time.monotonic() + 8.0
             try:
-                vhub_new, vq_new = await acquire_hub(self.cid, "mp4", self.quality, settings)
+                vhub_new, vq_new = await acquire_hub(self.cid, "mp4", source_q, settings)
             except Exception as exc:  # noqa: BLE001
                 self.last_error = f"视频重连失败: {exc}"[:200]
                 log.warning("dss recorder video reacquire failed cid=%s: %s", self.cid, exc)
@@ -300,17 +406,23 @@ class RecorderTask:
 
         try:
             try:
-                vhub, vq = await acquire_hub(self.cid, "mp4", self.quality, settings)
+                vhub, vq = await acquire_hub(self.cid, "mp4", source_q, settings)
             except Exception as exc:  # noqa: BLE001
                 log.warning("dss recorder initial video acquire failed cid=%s: %s", self.cid, exc)
                 next_v_retry_mono = time.monotonic() + 8.0
-            try:
-                ah, aq = await acquire_audio_hub(self.cid, settings)
-                last_pcm_mono = time.monotonic()
-            except Exception as exc:  # noqa: BLE001
-                log.warning("dss recorder initial audio acquire failed cid=%s: %s", self.cid, exc)
+            if self.with_audio:
+                try:
+                    ah, aq = await acquire_audio_hub(self.cid, settings)
+                    last_pcm_mono = time.monotonic()
+                except Exception as exc:  # noqa: BLE001
+                    log.warning("dss recorder initial audio acquire failed cid=%s: %s", self.cid, exc)
 
             while not self.stopping:
+                now_wall_ms = int(time.time() * 1000)
+                if self.deadline_at_ms and now_wall_ms >= self.deadline_at_ms:
+                    log.info("dss recorder reached duration limit cid=%s duration_s=%s", self.cid, self.duration_s)
+                    self.state = "done"
+                    break
                 now_m = time.monotonic()
 
                 video_end = False
@@ -319,7 +431,7 @@ class RecorderTask:
                     if now_m >= next_v_retry_mono:
                         next_v_retry_mono = now_m + 8.0
                         try:
-                            vhub, vq = await acquire_hub(self.cid, "mp4", self.quality, settings)
+                            vhub, vq = await acquire_hub(self.cid, "mp4", source_q, settings)
                             self.last_error = ""
                         except Exception as exc:  # noqa: BLE001
                             log.debug("dss recorder video acquire retry failed cid=%s: %s", self.cid, exc)
@@ -382,7 +494,7 @@ class RecorderTask:
                         a_file.write(b"\x00" * pad)
 
                     # Audio independent watchdog: real PCM has not arrived for 10s.
-                    audio_stalled = (now_m - last_pcm_mono) >= AUDIO_STALL_RECONNECT_S
+                    audio_stalled = self.with_audio and (now_m - last_pcm_mono) >= AUDIO_STALL_RECONNECT_S
                     if audio_stalled and now_m - last_audio_retry_mono >= 5.0:
                         last_audio_retry_mono = now_m
                         log.info("dss recorder reconnecting audio cid=%s (PCM stalled >=%.0fs)", self.cid, AUDIO_STALL_RECONNECT_S)
@@ -427,8 +539,61 @@ class DssRecorderManager:
         self._janitor: asyncio.Task[None] | None = None
         self._labels: dict[str, str] = {}
         self._reserved_names: set[str] = set()
+        self._segment_quality: dict[str, str] = {}
         self._init_done = False
         self.webdav: Any = None
+
+    def _schedule_path(self) -> Path:
+        return self.rec_dir / "schedule.json"
+
+    def _persist_schedule(self) -> None:
+        specs = [t.spec_dict() for t in self._tasks.values() if t.task is not None and not t.task.done()]
+        tmp = self.rec_dir / "schedule.json.tmp"
+        try:
+            tmp.write_text(json.dumps({"tasks": specs}, ensure_ascii=False, indent=2), encoding="utf-8")
+            os.replace(tmp, self._schedule_path())
+        except Exception as exc:  # noqa: BLE001
+            log.warning("dss recorder schedule persist failed: %s", exc)
+
+    def _restore_schedules(self) -> None:
+        path = self._schedule_path()
+        if not path.is_file():
+            return
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except Exception as exc:  # noqa: BLE001
+            log.warning("dss recorder schedule read failed: %s", exc)
+            return
+        now_ms = int(time.time() * 1000)
+        for spec in (data or {}).get("tasks") or []:
+            with contextlib.suppress(Exception):
+                if not isinstance(spec, dict):
+                    continue
+                cid = str(spec.get("cid") or "")
+                dur = int(spec["duration_s"]) if spec.get("duration_s") else None
+                rec_start = int(spec.get("record_started_at_ms") or 0)
+                orig_deadline = rec_start + dur * 1000 if (rec_start and dur) else 0
+                if orig_deadline and orig_deadline <= now_ms + 2000:
+                    continue  # already finished while server was down
+                task = RecorderTask(
+                    self,
+                    cid,
+                    str(spec.get("label") or cid),
+                    str(spec.get("quality") or "720p"),
+                    with_audio=bool(spec.get("with_audio", True)),
+                    duration_s=dur,
+                    start_at_ms=int(spec.get("start_at_ms") or now_ms),
+                    auto_started=True,
+                )
+                if rec_start and (task.start_at_ms <= now_ms):
+                    # Resume a previously running task without extending its deadline.
+                    task.record_started_at_ms = rec_start
+                    task.deadline_at_ms = orig_deadline
+                    task.started_at_ms = now_ms
+                    task.state = "starting"
+                self._tasks[cid] = task
+                task.task = asyncio.create_task(task.run(), name=f"dss-rec-{cid}")
+        self._persist_schedule()
 
     def init(self, settings: Any, labels: dict[str, str] | None = None) -> None:
         self.settings = settings
@@ -449,6 +614,7 @@ class DssRecorderManager:
             self._remux_queue = asyncio.Queue()
             self._remux_worker = asyncio.create_task(self._run_remux_worker(), name="dss-rec-remux")
             self._janitor = asyncio.create_task(self._run_janitor(), name="dss-rec-janitor")
+            self._restore_schedules()
             for p in list(self.rec_dir.iterdir()):
                 if p.is_file() and PART_V_RE.fullmatch(p.name):
                     m = re.match(r"^rec_(\d{13})_([\d-]+)\.video\.part$", p.name)
@@ -485,22 +651,53 @@ class DssRecorderManager:
         except Exception:  # noqa: BLE001
             return True
 
-    def start(self, cid: str, label: str, quality: str = "hd") -> RecorderTask:
+    def start(
+        self,
+        cid: str,
+        label: str,
+        quality: str = "720p",
+        *,
+        with_audio: bool = True,
+        duration_s: int | None = None,
+        start_at_ms: int | None = None,
+    ) -> RecorderTask:
         if not SAFE_CID_RE.fullmatch(cid):
             raise ValueError("通道 ID 不合法")
         existing = self._tasks.get(cid)
         if existing and existing.task and not existing.task.done():
-            return existing
+            raise RuntimeError("该通道已在录制或预约中，请先停止再重新设置")
         if self.online_count >= MAX_ACTIVE_RECORDERS:
             raise RuntimeError(f"同时录制数已达上限（{MAX_ACTIVE_RECORDERS} 路）")
         if not self.check_disk_ok():
             raise RuntimeError("服务器磁盘空间不足，无法开始录制")
-        if quality not in ("low", "mid", "hd"):
-            quality = "hd"
-        task = RecorderTask(self, cid, label, quality)
+        now_ms = int(time.time() * 1000)
+        if start_at_ms is not None and start_at_ms < now_ms - 60_000:
+            raise ValueError("预约开始时间不能早于当前时间")
+        if start_at_ms is not None and start_at_ms > now_ms + int(MAX_SCHEDULE_AHEAD_S * 1000):
+            raise ValueError("预约开始时间最多提前 30 天")
+        if duration_s is not None:
+            if duration_s < MIN_DURATION_S or duration_s > MAX_DURATION_S:
+                raise ValueError("录制时长需在 10 秒到 7 天之间，或选择不限时长")
+        task = RecorderTask(
+            self,
+            cid,
+            label,
+            quality,
+            with_audio=with_audio,
+            duration_s=duration_s,
+            start_at_ms=start_at_ms,
+        )
         self._tasks[cid] = task
         task.task = asyncio.create_task(task.run(), name=f"dss-rec-{cid}")
+        task.task.add_done_callback(lambda _t, c=cid, ref=task: self._on_task_done(c, ref))
+        self._persist_schedule()
         return task
+
+    def _on_task_done(self, cid: str, task: RecorderTask) -> None:
+        if self._tasks.get(cid) is task and not task.stopping:
+            # Auto-remove completed/expired scheduled tasks once cleanup finished.
+            self._tasks.pop(cid, None)
+            self._persist_schedule()
 
     async def stop(self, cid: str) -> bool:
         task = self._tasks.get(cid)
@@ -512,6 +709,7 @@ class DssRecorderManager:
             with contextlib.suppress(asyncio.CancelledError, Exception):
                 await asyncio.wait_for(task.task, timeout=10.0)
         self._tasks.pop(cid, None)
+        self._persist_schedule()
         return True
 
     def list_tasks(self) -> list[dict[str, Any]]:
@@ -520,7 +718,25 @@ class DssRecorderManager:
             d = t.to_dict()
             if d["running"]:
                 out.append(d)
+        out.sort(key=lambda x: (0 if not x["scheduled"] else 1, x["start_at_ms"]))
         return out
+
+    def storage_info(self) -> dict[str, Any]:
+        try:
+            du = shutil.disk_usage(self.rec_dir)
+            free, total = int(du.free), int(du.total)
+        except Exception:  # noqa: BLE001
+            free, total = 0, 0
+        local_bytes = sum(int(f["size_bytes"]) for f in self.list_files() if not f.get("webdav") or self.resolve_file(f["name"]))
+        return {
+            "free_bytes": free,
+            "total_bytes": total,
+            "local_recordings_bytes": local_bytes,
+            "webdav_enabled": bool(self.webdav is not None and self.webdav.enabled),
+            "profiles": {
+                k: {"label": v["label"], "video_bps": v["video_bps"]} for k, v in QUALITY_PROFILES.items()
+            },
+        }
 
     def list_files(self, labels_map: dict[str, str] | None = None) -> list[dict[str, Any]]:
         lm = dict(self._labels)
@@ -605,22 +821,30 @@ class DssRecorderManager:
             return
         self._remux_queue.put_nowait((vp, ap, out_name, label, has_real_audio))
 
-    def _archive_cmd(self, ffmpeg: str, vp: Path, ap: Path | None, audio_usable: bool, tmp_out: Path) -> list[str]:
-        """Archive encoding: keep 1280x720 resolution, re-encode with high-compression
-        H.264 High (non-zerolatency) + hard VBV cap (700k) and 32k AAC.
-
-        This cuts a 10-min segment from ~120 MB (1.63 Mbps stream copy) down to
-        ~25-45 MB while keeping 720p resolution for text/classroom legibility.
-        """
+    def _archive_cmd(
+        self,
+        ffmpeg: str,
+        vp: Path,
+        ap: Path | None,
+        audio_usable: bool,
+        tmp_out: Path,
+        quality: str = "720p",
+    ) -> list[str]:
+        """Archive encoding by quality profile (720p high-compression or 1080p HD)."""
+        prof = QUALITY_PROFILES.get(quality) or QUALITY_PROFILES["720p"]
+        scale = prof["scale"]
+        crf = prof["crf"]
+        maxrate = prof["maxrate"]
+        gop = "30" if quality == "1080p" else "24"
         cmd = [ffmpeg, "-hide_banner", "-loglevel", "error", "-y", "-i", str(vp)]
         if audio_usable and ap is not None:
             cmd += ["-f", "s16le", "-ar", "16000", "-ac", "1", "-i", str(ap)]
         cmd += [
             "-map", "0:v:0",
-            "-vf", "scale=1280:-2:flags=lanczos,fps=12",
+            "-vf", scale,
             "-c:v", "libx264", "-preset", "medium", "-profile:v", "high",
-            "-crf", "27", "-maxrate", "700k", "-bufsize", "700k",
-            "-g", "24", "-keyint_min", "12", "-sc_threshold", "0",
+            "-crf", crf, "-maxrate", maxrate, "-bufsize", maxrate,
+            "-g", gop, "-keyint_min", "12", "-sc_threshold", "0",
             "-threads", "2", "-pix_fmt", "yuv420p",
         ]
         if audio_usable and ap is not None:
@@ -647,7 +871,9 @@ class DssRecorderManager:
                     audio_usable = False
                 elif ap is not None and ap.exists() and ap.stat().st_size >= MIN_AUDIO_BYTES_FOR_TRACK:
                     audio_usable = True
-                cmd = self._archive_cmd(ffmpeg, vp, ap, audio_usable, tmp_out)
+                cmd = self._archive_cmd(
+                    ffmpeg, vp, ap, audio_usable, tmp_out, quality=self._segment_quality.pop(out_name, "720p")
+                )
                 proc = await asyncio.create_subprocess_exec(
                     *cmd, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE
                 )
