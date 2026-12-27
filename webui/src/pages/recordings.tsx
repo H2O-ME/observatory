@@ -19,6 +19,7 @@ import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
 import { buildFloorGroups, naturalCompare, shortCamName, type DssCamLike } from "@/lib/dss-campus";
 import { useAuth } from "@/store/auth";
+import { serverNow } from "@/store/clock";
 
 interface RecordTask {
   cid: string;
@@ -130,7 +131,7 @@ export function RecordingsPage() {
   const [durationKey, setDurationKey] = useState("open");
   const [customMinutes, setCustomMinutes] = useState("60");
   const [scheduled, setScheduled] = useState(false);
-  const [startAtLocal, setStartAtLocal] = useState(() => toLocalInputValue(Date.now() + 5 * 60 * 1000));
+  const [startAtLocal, setStartAtLocal] = useState(() => toLocalInputValue((serverNow() ?? new Date().getTime()) + 5 * 60 * 1000));
   const [tasks, setTasks] = useState<RecordTask[]>([]);
   const [files, setFiles] = useState<RecordFile[]>([]);
   const [storage, setStorage] = useState<StorageInfo | null>(null);
@@ -225,7 +226,8 @@ export function RecordingsPage() {
     return Number.isFinite(t) ? t : null;
   }, [scheduled, startAtLocal]);
 
-  const canStart = selected.size > 0 && !starting && (!scheduled || (startAtMs != null && startAtMs > Date.now() - 60_000));
+  const nowMs = serverNow();
+  const canStart = selected.size > 0 && !starting && (!scheduled || (startAtMs != null && nowMs != null && startAtMs > nowMs - 60_000));
 
   const start = async () => {
     if (!canStart) return;
@@ -253,7 +255,7 @@ export function RecordingsPage() {
       }
       const started = (j?.data?.tasks || []) as RecordTask[];
       const errors = (j?.data?.errors || []) as Array<{ label: string; message: string }>;
-      const when = scheduled ? `将于 ${fmtTime(startAtMs ?? Date.now())} 开始` : "已开始";
+      const when = scheduled ? `将于 ${fmtTime(startAtMs ?? serverNow() ?? new Date().getTime())} 开始` : "已开始";
       let text = `已提交 ${started.length} 路录制（${when}），关闭网页仍继续。`;
       if (errors.length) text += ` ${errors.length} 路失败：${errors.map((e) => `${e.label}：${e.message}`).join("；")}`;
       setMsg(text);
@@ -503,7 +505,7 @@ export function RecordingsPage() {
             {starting ? "提交中…" : scheduled ? `预约 ${selected.size} 路录制` : `开始录制 ${selected.size} 路`}
           </Button>
           {!canStart && selected.size === 0 ? <span className="text-xs text-muted-foreground">先勾选至少一路监控</span> : null}
-          {scheduled && startAtMs != null && startAtMs <= Date.now() - 60_000 ? (
+          {scheduled && startAtMs != null && nowMs != null && startAtMs <= nowMs - 60_000 ? (
             <span className="text-xs" style={{ color: "#dc2626" }}>预约时间已过去，请改晚一点</span>
           ) : null}
           <span className="text-xs text-muted-foreground">录制在服务器后台进行，不占用你的网络上传</span>
