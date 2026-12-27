@@ -1442,6 +1442,10 @@ async def acquire_audio_hub(cid: str, settings: Any) -> tuple[Any, asyncio.Queue
 
 
 async def close_dss(app: Any) -> None:
+    from .dss_record import manager as rec_mgr  # noqa: PLC0415
+
+    with contextlib.suppress(Exception):
+        await rec_mgr.close()
     for hub in list(_hubs.values()):
         if hub.task and not hub.task.done():
             hub.task.cancel()
@@ -1702,3 +1706,135 @@ async def dss_ws(websocket: WebSocket, cid: str, q: str = "mid") -> None:
         task.cancel()
         await asyncio.gather(*tasks_to_reap, return_exceptions=True)
         await hub.remove_subscriber(queue)
+
+
+# ---------------------------------------------------------------------------
+# Background server-side recording (video + audio)
+# ---------------------------------------------------------------------------
+
+
+def _ensure_recorder(request: Request) -> Any:
+    from .dss_record import manager as rec_mgr  # noqa: PLC0415
+
+    rec_mgr.init(get_settings(request))
+    return rec_mgr
+
+
+def _camera_labels(request: Request) -> dict[str, str]:
+    labels: dict[str, str] = {}
+    with contextlib.suppress(Exception):
+        pool = get_pool(get_settings(request))
+        pool._load_channels_disk()
+        for c in pool._merged_cache or []:
+            cid = str(c.get("id") or "")
+            nm = str(c.get("name") or c.get("org") or "").strip()
+            if cid and nm:
+                labels[cid] = nm
+    return labels
+
+
+@router.post("/record/start")
+async def dss_record_start(request: Request) -> dict[str, Any]:
+    rec_mgr = _ensure_recorder(request)
+    body = await request.json()
+    if not isinstance(body, dict):
+        raise AppError.bad_request("请求体不合法")
+    cid = str(body.get("cid") or "")
+    if not CHANNEL_ID_RE.match(cid):
+        raise AppError.bad_request("通道 ID 不合法")
+    quality = str(body.get("quality") or "mid")
+    labels = _camera_labels(request)
+    try:
+        task = rec_mgr.start(cid, labels.get(cid, cid), quality)
+    except ValueError as exc:
+        raise AppError.bad_request(str(exc)) from None
+    except RuntimeError as exc:
+        raise AppError.bad_request(str(exc)) from None
+    return {"ok": True, "task": task.to_dict()}
+
+
+@router.post("/record/stop")
+async def dss_record_stop(request: Request, cid: str = Query(...)) -> dict[str, Any]:
+    rec_mgr = _ensure_recorder(request)
+    ok = await rec_mgr.stop(cid)
+    return {"ok": ok}
+
+
+@router.get("/record/tasks")
+async def dss_record_tasks(request: Request) -> dict[str, Any]:
+    rec_mgr = _ensure_recorder(request)
+    return {"tasks": rec_mgr.list_tasks()}
+
+
+@router.get("/record/files")
+async def dss_record_files(request: Request) -> dict[str, Any]:
+    rec_mgr = _ensure_recorder(request)
+    return {"files": rec_mgr.list_files(_camera_labels(request))}
+
+
+def _stream_file_range(path: Path, request: Request, download: bool, filename: str) -> StreamingResponse:
+    size = path.stat().st_size
+    range_hdr = request.headers.get("range") or request.headers.get("Range")
+    start, end = 0, max(0, size - 1)
+    status = 200
+    if range_hdr and range_hdr.startswith("bytes=") and not download:
+        spec = range_hdr[6:].split(",", 1)[0].strip()
+        parts = spec.split("-", 1)
+        with contextlib.suppress(ValueError):
+            if parts[0]:
+                start = int(parts[0])
+                if len(parts) > 1 and parts[1]:
+                    end = min(end, int(parts[1]))
+            elif len(parts) > 1 and parts[1]:
+                start = max(0, size - int(parts[1]))
+        if start >= size:
+            start, end = 0, max(0, size - 1)
+        status = 206
+    length = max(0, end - start + 1)
+
+    def iter_chunks():
+        with path.open("rb") as f:
+            f.seek(start)
+            remaining = length
+            while remaining > 0:
+                chunk = f.read(min(256 * 1024, remaining))
+                if not chunk:
+                    break
+                remaining -= len(chunk)
+                yield chunk
+
+    headers = {
+        "Content-Type": "video/mp4",
+        "Accept-Ranges": "bytes",
+        "Content-Length": str(length),
+        "Cache-Control": "private, max-age=0",
+    }
+    if download:
+        headers["Content-Disposition"] = f'attachment; filename="{filename}"'
+    if status == 206 and length > 0:
+        headers["Content-Range"] = f"bytes {start}-{end}/{size}"
+    return StreamingResponse(iter_chunks(), status_code=status, headers=headers)
+
+
+@router.get("/record/files/{name}/play")
+async def dss_record_play(name: str, request: Request) -> StreamingResponse:
+    rec_mgr = _ensure_recorder(request)
+    p = rec_mgr.resolve_file(name)
+    if p is None:
+        raise AppError.gone("录像文件不存在")
+    return _stream_file_range(p, request, False, name)
+
+
+@router.get("/record/files/{name}")
+async def dss_record_download(name: str, request: Request, download: int = Query(default=0)) -> StreamingResponse:
+    rec_mgr = _ensure_recorder(request)
+    p = rec_mgr.resolve_file(name)
+    if p is None:
+        raise AppError.gone("录像文件不存在")
+    return _stream_file_range(p, request, bool(download), name)
+
+
+@router.delete("/record/files/{name}")
+async def dss_record_delete(name: str, request: Request) -> dict[str, Any]:
+    rec_mgr = _ensure_recorder(request)
+    return {"ok": rec_mgr.delete_file(name)}

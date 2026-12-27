@@ -1,13 +1,15 @@
-import { Suspense, lazy, useCallback, useEffect, useRef, useState } from "react";
+import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ChevronLeft, Cctv, Maximize, Minimize, Minus, Play, Plus, RefreshCw, RotateCcw, X } from "lucide-react";
 
 import { EmptyBlock, ErrorBlock, LoadingBlock } from "@/components/async-state";
 import { DssAudioControl } from "@/components/dss-audio-control";
 import { DssCampus2D } from "@/components/dss-campus-2d";
+import { DssQuickRecordButton, DssRecordPanel } from "@/components/dss-record-panel";
 import { PageHeader } from "@/components/page-header";
 import { Button } from "@/components/ui/button";
+import { supportsDssMse, useDssVideo, type DssMode as Mode, type DssQuality as Quality } from "@/hooks/use-dss-playback";
 import { useViewport } from "@/hooks/use-viewport";
-import { FLOOR_LABELS, SEGMENTS, buildFloorGroups, shortCamName } from "@/lib/dss-campus";
+import { FLOOR_LABELS, SEGMENTS, buildFloorGroups, locateCamera, shortCamName, naturalCompare } from "@/lib/dss-campus";
 import { cn } from "@/lib/utils";
 
 interface DssCamera {
@@ -26,65 +28,11 @@ interface DssStatus {
   channels_cached?: number;
 }
 
-type Quality = "low" | "mid" | "hd";
-type Mode = "hd-low" | "mjpeg";
-
 const PRESETS: Array<{ key: Quality; label: string }> = [
   { key: "low", label: "省流" },
   { key: "mid", label: "标清" },
   { key: "hd", label: "高清" },
 ];
-
-const MP4_MIME_CANDIDATES = [
-  'video/mp4; codecs="avc1.42E01F"',
-  'video/mp4; codecs="avc1.42E01E"',
-  "video/mp4",
-];
-
-function supportsMse(): boolean {
-  try {
-    return (
-      typeof MediaSource !== "undefined" &&
-      typeof MediaSource.isTypeSupported === "function" &&
-      MP4_MIME_CANDIDATES.some((m) => MediaSource.isTypeSupported(m))
-    );
-  } catch {
-    return false;
-  }
-}
-
-function pickMime(serverMime?: string): string | null {
-  try {
-    const candidates = [serverMime, ...MP4_MIME_CANDIDATES].filter((m): m is string => Boolean(m));
-    for (const m of candidates) {
-      if (MediaSource.isTypeSupported(m)) return m;
-    }
-  } catch {
-    return null;
-  }
-  return null;
-}
-
-const CAM_CACHE_KEY = "obs_dss_cameras_v3";
-
-function readCachedCameras(): DssCamera[] {
-  try {
-    const raw = sessionStorage.getItem(CAM_CACHE_KEY);
-    if (!raw) return [];
-    const parsed = JSON.parse(raw) as DssCamera[];
-    return Array.isArray(parsed) ? parsed : [];
-  } catch {
-    return [];
-  }
-}
-
-function writeCachedCameras(list: DssCamera[]): void {
-  try {
-    sessionStorage.setItem(CAM_CACHE_KEY, JSON.stringify(list));
-  } catch {
-    /* storage disabled on some watches */
-  }
-}
 
 function shortName(cam: DssCamera): string {
   return shortCamName(cam);
@@ -92,21 +40,6 @@ function shortName(cam: DssCamera): string {
 
 function branchOf(cam: DssCamera): string {
   return (cam.group || cam.org || cam.org_path || "未分组").trim();
-}
-
-function naturalCompare(a: string, b: string): number {
-  const pa = a.split(/(\d+)/).filter(Boolean);
-  const pb = b.split(/(\d+)/).filter(Boolean);
-  for (let i = 0; i < Math.min(pa.length, pb.length); i++) {
-    const xa = Number(pa[i]);
-    const xb = Number(pb[i]);
-    if (!Number.isNaN(xa) && !Number.isNaN(xb)) {
-      if (xa !== xb) return xa - xb;
-    } else if (pa[i] !== pb[i]) {
-      return pa[i].localeCompare(pb[i], "zh-CN");
-    }
-  }
-  return pa.length - pb.length;
 }
 
 function groupSortKey(group: string): string {
@@ -127,7 +60,6 @@ const DssCampus3D = lazy(() =>
 type CampusViewMode = "campus3d" | "campus2d" | "groups";
 
 function defaultCampusView(watch: boolean): CampusViewMode {
-  // Watch never shows 3D modelling; desktop defaults to 楼层平面 unless user chose otherwise.
   if (watch) return "campus2d";
   try {
     const saved = sessionStorage.getItem("obs_dss_view_mode_v2");
@@ -142,18 +74,18 @@ export function DssPage() {
   const viewport = useViewport();
   const isWatch = viewport === "watch";
   const [status, setStatus] = useState<DssStatus | null>(null);
-  const [cameras, setCameras] = useState<DssCamera[]>(() => readCachedCameras());
-  const [loading, setLoading] = useState(() => readCachedCameras().length === 0);
+  const [cameras, setCameras] = useState<DssCamera[]>([]);
+  const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [activeId, setActiveId] = useState<string | null>(null);
-  const [quality, setQuality] = useState<Quality>("mid");
-  const [mode, setMode] = useState<Mode>(() => (supportsMse() ? "hd-low" : "mjpeg"));
+  const [quality, setQuality] = useState<Quality>(() => isWatch || (navigator as Navigator & { connection?: { saveData?: boolean } }).connection?.saveData ? "low" : "mid");
+  const [preferredMode, setMode] = useState<Mode>(() => supportsDssMse() ? "hd-low" : "mjpeg");
+  const mode = isWatch ? "mjpeg" : preferredMode;
   const [viewMode, setViewMode] = useState<CampusViewMode>(() => defaultCampusView(isWatch));
-  const visited3D = useRef(false);
-  if (!isWatch && viewMode === "campus3d") visited3D.current = true;
   const [selectedSeg, setSelectedSeg] = useState<number | null>(null);
   const [selectedFloor, setSelectedFloor] = useState<number | null>(null);
+  const [showRecords, setShowRecords] = useState(false);
 
   const switchViewMode = (next: CampusViewMode) => {
     const target = isWatch && next === "campus3d" ? "campus2d" : next;
@@ -184,83 +116,83 @@ export function DssPage() {
     setSelectedFloor(floor);
   }, []);
 
-  useEffect(() => {
-    if (viewport === "watch") setMode("mjpeg");
-  }, [viewport]);
-
-  const load = useCallback(async (manual = false) => {
-    const cached = readCachedCameras();
-    if (cached.length > 0) {
-      setCameras((prev) => (prev.length > cached.length ? prev : cached));
-      setLoading(false);
-      setRefreshing(true);
-    } else {
-      setLoading(true);
-    }
-    setError(null);
+  const requestRef = useRef<AbortController | null>(null);
+  const load = useCallback(async () => {
+    requestRef.current?.abort();
     const ctrl = new AbortController();
-    const timer = window.setTimeout(() => ctrl.abort(), 60000);
+    requestRef.current = ctrl;
+    setRefreshing(true);
+    setError(null);
+    const timer = window.setTimeout(() => ctrl.abort(), 12000);
     try {
-      void fetch("/api/v1/dss/status", { credentials: "include", signal: ctrl.signal })
-        .then(async (sr) => {
-          if (sr.ok) setStatus((await sr.json()).data as DssStatus);
-        })
-        .catch(() => {});
-      const cr = await fetch(`/api/v1/dss/cameras${manual ? "?force=1" : ""}`, {
-        credentials: "include",
-        signal: ctrl.signal,
-      });
-      if (!cr.ok) {
-        const body = await cr.json().catch(() => ({}));
-        throw new Error(body?.message || `通道列表获取失败（${cr.status}）`);
+      const req = { credentials: "include" as const, signal: ctrl.signal };
+      void fetch("/api/v1/dss/status", req).then(async (response) => {
+        if (!response.ok) return;
+        const body = await response.json();
+        if (requestRef.current === ctrl && !ctrl.signal.aborted) setStatus(body.data as DssStatus);
+      }).catch(() => { /* The channel list is authoritative. */ });
+      const response = await fetch("/api/v1/dss/cameras", req);
+      const body = await response.json().catch(() => null);
+      if (!response.ok || !Array.isArray(body?.data?.cameras)) {
+        throw new Error(body?.message || `通道列表获取失败（${response.status}）`);
       }
-      const list = ((await cr.json()).data as { cameras: DssCamera[] }).cameras || [];
-      // Guard against partial refreshes wiping out a fuller list on screen.
-      setCameras((prev) => {
-        if (list.length === 0) return prev.length ? prev : list;
-        if (prev.length >= 20 && list.length < prev.length * 0.7) return prev;
-        writeCachedCameras(list);
-        return list;
-      });
+      if (requestRef.current === ctrl) setCameras(body.data.cameras);
     } catch (e) {
-      if (cached.length === 0) {
-        setError(e instanceof Error ? (e.name === "AbortError" ? "读取超时，请点重试" : e.message) : "加载失败");
-      }
+      if (requestRef.current === ctrl) setError(ctrl.signal.aborted ? "读取超时，请点重试" : e instanceof Error ? e.message : "加载失败");
     } finally {
       window.clearTimeout(timer);
-      setLoading(false);
-      setRefreshing(false);
+      if (requestRef.current === ctrl) {
+        setLoading(false);
+        setRefreshing(false);
+      }
     }
   }, []);
 
   useEffect(() => {
     void load();
+    return () => {
+      requestRef.current?.abort();
+      requestRef.current = null;
+    };
   }, [load]);
 
   const activeCam = cameras.find((c) => c.id === activeId) || null;
-  const groups = new Map<string, DssCamera[]>();
-  for (const cam of cameras) {
-    const branch = branchOf(cam);
-    const list = groups.get(branch);
-    if (list) list.push(cam);
-    else groups.set(branch, [cam]);
-  }
-  const groupEntries = [...groups.entries()].sort((a, b) =>
-    naturalCompare(groupSortKey(a[0]), groupSortKey(b[0])),
-  );
-  for (const [, list] of groupEntries) {
-    list.sort((x, y) => naturalCompare(shortName(x), shortName(y)));
-  }
+  const groupEntries = useMemo(() => {
+    const groups = new Map<string, DssCamera[]>();
+    for (const cam of cameras) {
+      const branch = branchOf(cam);
+      const list = groups.get(branch);
+      if (list) list.push(cam);
+      else groups.set(branch, [cam]);
+    }
+    const entries = [...groups.entries()].sort((a, b) => naturalCompare(groupSortKey(a[0]), groupSortKey(b[0])));
+    for (const [, list] of entries) list.sort((a, b) => naturalCompare(shortName(a), shortName(b)));
+    return entries;
+  }, [cameras]);
 
-  const { groups: floorGroups, unmapped } = buildFloorGroups(cameras);
-  const activeFloorGroup =
-    selectedSeg !== null && selectedFloor !== null
-      ? floorGroups.get(`${SEGMENTS[selectedSeg].prefix}${FLOOR_LABELS[selectedFloor - 1]}`)
-      : undefined;
+  const { groups: floorGroups, unmapped } = useMemo(() => buildFloorGroups(cameras), [cameras]);
+  const floorGroup = (seg: number, floor: number) => floorGroups.get(`${SEGMENTS[seg].prefix}${FLOOR_LABELS[floor - 1]}`);
+  const activeFloorGroup = selectedSeg !== null && selectedFloor !== null ? floorGroup(selectedSeg, selectedFloor) : undefined;
+  const browseScrollRef = useRef(0);
+  const returnedRef = useRef(false);
+  const openCamera = useCallback((id: string) => {
+    browseScrollRef.current = window.scrollY;
+    setActiveId(id);
+  }, []);
+
+  useEffect(() => {
+    if (activeId) {
+      returnedRef.current = true;
+    } else if (returnedRef.current) {
+      returnedRef.current = false;
+      window.scrollTo(0, browseScrollRef.current);
+    }
+  }, [activeId]);
 
   if (activeCam) {
-    const locFloorCams =
-      activeFloorGroup?.cameras || groupEntries.find(([g]) => g === branchOf(activeCam))?.[1] || [];
+    const loc = locateCamera(activeCam);
+    const locFloorCams = (loc && floorGroup(loc.segIndex, loc.floor)?.cameras) ||
+      groupEntries.find(([branch]) => branch === branchOf(activeCam))?.[1] || [];
     return (
       <StreamViewer
         cam={activeCam}
@@ -269,6 +201,7 @@ export function DssPage() {
         mode={mode}
         onModeChange={setMode}
         onClose={() => setActiveId(null)}
+        isWatch={isWatch}
         siblings={locFloorCams}
         onSelectSibling={setActiveId}
       />
@@ -280,7 +213,7 @@ export function DssPage() {
       <PageHeader
         eyebrow="LIVE VIDEO"
         title="视频监控"
-        description="按教学楼（一段 / 二段 / 三段）真实结构选楼层、点教室查看监控；支持手表端、全屏、缩放和声音。"
+        description="选择楼段与楼层，点机位打开实时画面。"
         actions={
           <div className="flex flex-wrap items-center gap-2">
             <div className="flex rounded-lg border border-border bg-card p-1">
@@ -292,6 +225,7 @@ export function DssPage() {
                 <button
                   key={key}
                   type="button"
+                  aria-pressed={viewMode === key}
                   onClick={() => switchViewMode(key)}
                   className={cn(
                     "rounded-md px-2.5 py-1 text-xs font-medium transition-colors",
@@ -302,7 +236,10 @@ export function DssPage() {
                 </button>
               ))}
             </div>
-            <Button variant="outline" size="sm" onClick={() => void load(true)} disabled={loading || refreshing}>
+            <Button variant={showRecords ? "default" : "outline"} size="sm" onClick={() => setShowRecords((v) => !v)}>
+              {showRecords ? "返回监控" : "后台录制"}
+            </Button>
+            <Button variant="outline" size="sm" onClick={() => void load()} disabled={loading || refreshing}>
               <RefreshCw className={cn("size-4", (loading || refreshing) && "animate-spin")} />
               刷新列表
             </Button>
@@ -319,26 +256,28 @@ export function DssPage() {
         }
       />
 
+      {showRecords ? (
+        <div className="mt-4">
+          <DssRecordPanel cameras={cameras} />
+        </div>
+      ) : (
       <div className="mt-4 space-y-5">
         {loading ? <LoadingBlock label="正在读取监控通道…" /> : null}
-        {error ? <ErrorBlock message={error} onRetry={() => void load()} /> : null}
+        {error ? <ErrorBlock message={cameras.length ? `保留上次加载的通道。${error}` : error} onRetry={() => void load()} /> : null}
         {!loading && !error && cameras.length === 0 ? <EmptyBlock title="当前账号没有可见监控通道" /> : null}
 
-        {!loading && !error && cameras.length > 0 ? (
+        {!loading && cameras.length > 0 ? (
           <div className="space-y-4">
-            {/* Keep one 3D instance alive after first visit (CSS-hidden otherwise) so switching views is instant; never mount on watch */}
-            {!isWatch && (visited3D.current || viewMode === "campus3d") ? (
-              <div className={viewMode === "campus3d" ? "block" : "hidden"}>
+            {!isWatch && viewMode === "campus3d" ? (
                 <Suspense fallback={<LoadingBlock label="正在加载 3D 模型…" />}>
                   <DssCampus3D
                     floorGroups={floorGroups}
                     selectedSeg={selectedSeg}
                     selectedFloor={selectedFloor}
                     onSelectFloor={handleSelectFloor}
-                    onOpenCamera={setActiveId}
+                    onOpenCamera={openCamera}
                   />
                 </Suspense>
-              </div>
             ) : null}
             {viewMode === "campus2d" ? (
               <DssCampus2D
@@ -346,11 +285,10 @@ export function DssPage() {
                 selectedSeg={selectedSeg}
                 selectedFloor={selectedFloor}
                 onSelectFloor={handleSelectFloor}
-                onOpenCamera={setActiveId}
+                onOpenCamera={openCamera}
               />
             ) : null}
 
-            {/* Selected floor detail strip (3D view only; 2D plan shows room cards inline) */}
             {activeFloorGroup && !isWatch && viewMode === "campus3d" ? (
               <section className="space-y-2.5 rounded-lg border border-border bg-card p-3 sm:p-4">
                 <div className="flex flex-wrap items-center justify-between gap-2">
@@ -373,7 +311,7 @@ export function DssPage() {
                     <button
                       key={cam.id}
                       type="button"
-                      onClick={() => setActiveId(cam.id)}
+                      onClick={() => openCamera(cam.id)}
                       className="group flex flex-col items-start rounded-lg border border-border bg-background p-3 text-left transition-colors hover:border-foreground/40 active:bg-muted"
                     >
                       <div className="flex w-full items-center justify-between text-muted-foreground">
@@ -388,12 +326,12 @@ export function DssPage() {
               </section>
             ) : null}
 
-            {unmapped.length > 0 ? (
+            {viewMode !== "groups" && unmapped.length > 0 ? (
               <section className="space-y-2 rounded-lg border border-border bg-card p-3 sm:p-4">
                 <h2 className="text-sm font-semibold">其他未定位通道（{unmapped.length}）</h2>
                 <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
                   {unmapped.map((cam) => (
-                    <Button key={cam.id} size="sm" variant="outline" onClick={() => setActiveId(cam.id)}>
+                    <Button key={cam.id} size="sm" variant="outline" onClick={() => openCamera(cam.id)}>
                       {shortName(cam)}
                     </Button>
                   ))}
@@ -403,7 +341,7 @@ export function DssPage() {
           </div>
         ) : null}
 
-        {!loading && !error && cameras.length > 0 && viewMode === "groups" ? (
+        {!loading && cameras.length > 0 && viewMode === "groups" ? (
           <div className="space-y-5">
             {groupEntries.map(([branch, list]) => (
               <section key={branch} className="min-w-0 space-y-2.5">
@@ -416,23 +354,12 @@ export function DssPage() {
                     <button
                       key={cam.id}
                       type="button"
-                      onClick={() => setActiveId(cam.id)}
-                      className="group flex flex-col rounded-lg border border-border bg-card p-4 text-left transition-colors hover:border-foreground/40 active:bg-muted"
+                      onClick={() => openCamera(cam.id)}
+                      className="group flex min-w-0 items-center gap-3 rounded-lg border border-border bg-card p-3 text-left transition-colors hover:bg-accent"
                     >
-                      <div className="flex aspect-video w-full items-center justify-center rounded-md border border-dashed border-border bg-muted/40">
-                        <div className="flex flex-col items-center gap-2 text-muted-foreground">
-                          <Cctv className="size-8 stroke-[1.5]" />
-                          <span className="inline-flex items-center gap-1 text-xs font-medium text-foreground">
-                            <Play className="size-3.5" /> 点击播放
-                          </span>
-                        </div>
-                      </div>
-                      <div className="mt-3 flex min-w-0 items-center justify-between gap-2">
-                        <span className="truncate text-sm font-semibold">{shortName(cam)}</span>
-                        <span className="shrink-0 font-mono text-xs text-muted-foreground">
-                          {cam.id.split("$")[0]}
-                        </span>
-                      </div>
+                      <Cctv className="size-4 shrink-0 text-muted-foreground" />
+                      <span className="min-w-0 flex-1 truncate text-sm font-medium">{shortName(cam)}</span>
+                      <Play className="size-3.5 shrink-0 text-muted-foreground" />
                     </button>
                   ))}
                 </div>
@@ -441,6 +368,7 @@ export function DssPage() {
           </div>
         ) : null}
       </div>
+      )}
     </div>
   );
 }
@@ -452,6 +380,7 @@ function StreamViewer({
   mode,
   onModeChange,
   onClose,
+  isWatch,
   siblings = [],
   onSelectSibling,
 }: {
@@ -461,13 +390,14 @@ function StreamViewer({
   mode: Mode;
   onModeChange: (m: Mode) => void;
   onClose: () => void;
+  isWatch: boolean;
   siblings?: DssCamera[];
   onSelectSibling?: (id: string) => void;
 }) {
   const [scale, setScale] = useState(1);
   const [tx, setTx] = useState(0);
   const [ty, setTy] = useState(0);
-  const [error, setError] = useState<string | null>(null);
+  const [size, setSize] = useState("");
   const [nonce, setNonce] = useState(0);
   const [fs, setFs] = useState(false);
   const [fallbackFs, setFallbackFs] = useState(false);
@@ -484,8 +414,8 @@ function StreamViewer({
 
   const apply = useCallback((ns: number, ntx: number, nty: number) => {
     const s = Math.max(1, Math.min(5, ns));
-    const mx = (s - 1) * 300;
-    const my = (s - 1) * 300;
+    const mx = (s - 1) * (wrapRef.current?.clientWidth ?? 0) / 2;
+    const my = (s - 1) * (wrapRef.current?.clientHeight ?? 0) / 2;
     const nx = s === 1 ? 0 : Math.max(-mx, Math.min(mx, ntx));
     const ny = s === 1 ? 0 : Math.max(-my, Math.min(my, nty));
     viewRef.current = { scale: s, tx: nx, ty: ny };
@@ -494,7 +424,6 @@ function StreamViewer({
     setTy(ny);
   }, []);
 
-  // Fullscreen API listener (falls back to CSS fixed overlay on watches that block it).
   useEffect(() => {
     const onFsChange = () => {
       setFs(Boolean(document.fullscreenElement));
@@ -518,6 +447,10 @@ function StreamViewer({
       }
       return;
     }
+    if (isWatch) {
+      setFallbackFs(true);
+      return;
+    }
     try {
       if (el.requestFullscreen) {
         await el.requestFullscreen();
@@ -527,11 +460,10 @@ function StreamViewer({
     } catch {
       setFallbackFs(true);
     }
-  }, [fallbackFs]);
+  }, [fallbackFs, isWatch]);
 
-  // Touch zoom / pan on the stage container.
   useEffect(() => {
-    const el = wrapRef.current?.querySelector("[data-stage]") as HTMLDivElement | null;
+    const el = wrapRef.current;
     if (!el) return;
 
     const onTouchStart = (e: TouchEvent) => {
@@ -587,258 +519,70 @@ function StreamViewer({
       el.removeEventListener("touchend", onTouchEnd);
       el.removeEventListener("touchcancel", onTouchEnd);
     };
-  }, [apply, mode, cam.id]);
+  }, [apply]);
 
-  // Mode 1: low-latency fMP4 over WebSocket -> MediaSource Extensions (<video>).
+  useEffect(() => { apply(1, 0, 0); }, [apply, cam.id]);
   useEffect(() => {
-    if (mode !== "hd-low") return;
-    const video = videoRef.current;
-    if (!video) return;
+    if (!fallbackFs) return;
+    const exitOnEscape = (ev: KeyboardEvent) => { if (ev.key === "Escape") setFallbackFs(false); };
+    document.addEventListener("keydown", exitOnEscape);
+    return () => document.removeEventListener("keydown", exitOnEscape);
+  }, [fallbackFs]);
 
-    let closed = false;
-    let ws: WebSocket | null = null;
-    let ms: MediaSource | null = null;
-    let objectUrl = "";
-    let sb: SourceBuffer | null = null;
-    let mimeChosen: string | null = null;
-    const pending: Uint8Array[] = [];
-    let retryTimer: number | undefined;
-    let pingTimer: number | undefined;
-    let stallTimer: number | undefined;
-    let lastAppend = performance.now();
-    let gotFrame = false;
-
-    const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
-    const wsUrl = `${proto}//${window.location.host}/api/v1/dss/ws/${encodeURIComponent(cam.id)}?q=${quality}`;
-
-    const teardownSocket = () => {
-      if (pingTimer) window.clearInterval(pingTimer);
-      pingTimer = undefined;
-      if (ws) {
-        ws.onopen = null;
-        ws.onmessage = null;
-        ws.onerror = null;
-        ws.onclose = null;
-        try {
-          ws.close();
-        } catch {
-          /* ignore */
-        }
-        ws = null;
-      }
-    };
-
-    let retryDelayMs = 1500;
-    const scheduleReconnect = (msg: string) => {
-      if (closed || retryTimer) return;
-      teardownSocket();
-      setError(msg);
-      const wait = retryDelayMs;
-      retryDelayMs = Math.min(retryDelayMs * 2, 20000);
-      retryTimer = window.setTimeout(() => {
-        retryTimer = undefined;
-        connect();
-      }, wait);
-    };
-
-    const tryCreateSourceBuffer = (serverMime?: string) => {
-      if (!ms || ms.readyState !== "open" || sb) return;
-      const chosen = pickMime(mimeChosen || serverMime);
-      if (!chosen) {
-        closed = true;
-        onModeChange("mjpeg");
-        return;
-      }
-      mimeChosen = chosen;
-      try {
-        sb = ms.addSourceBuffer(chosen);
-      } catch {
-        closed = true;
-        onModeChange("mjpeg");
-        return;
-      }
-      sb.addEventListener("updateend", flush);
-      flush();
-    };
-
-    const flush = () => {
-      if (!sb || !ms || ms.readyState !== "open" || sb.updating) return;
-      if (pending.length > 0) {
-        const next = pending.shift();
-        if (next) {
-          try {
-            sb.appendBuffer(next as BufferSource);
-            lastAppend = performance.now();
-          } catch {
-            pending.length = 0;
-            scheduleReconnect("解码缓冲异常，正在重连…");
-            return;
-          }
-        }
-      }
-      try {
-        if (video.buffered.length > 0) {
-          const end = video.buffered.end(video.buffered.length - 1);
-          if (!gotFrame) {
-            gotFrame = true;
-            retryDelayMs = 1500;
-            setError(null);
-          }
-          if (end - video.currentTime > 1.5) {
-            video.currentTime = Math.max(0, end - 0.3);
-          }
-        }
-        if (video.paused && sb.buffered.length >= 0) {
-          void video.play().catch(() => {});
-        }
-      } catch {
-        /* ignore */
-      }
-    };
-
-    const connect = () => {
-      if (closed) return;
-      setError("正在建立低延迟连接（首次约需 5~10 秒）…");
-      pending.length = 0;
-      sb = null;
-      gotFrame = false;
-      lastAppend = performance.now();
-
-      ms = new MediaSource();
-      objectUrl = URL.createObjectURL(ms);
-      ms.addEventListener("sourceopen", () => {
-        if (closed) return;
-        tryCreateSourceBuffer();
-      });
-      video.muted = true;
-      video.src = objectUrl;
-
-      ws = new WebSocket(wsUrl);
-      ws.binaryType = "arraybuffer";
-
-      ws.onopen = () => {
-        pingTimer = window.setInterval(() => {
-          if (ws && ws.readyState === WebSocket.OPEN) {
-            try {
-              ws.send("ping");
-            } catch {
-              /* ignore */
-            }
-          }
-        }, 15000);
-      };
-
-      ws.onmessage = (ev) => {
-        if (closed) return;
-        lastAppend = performance.now();
-        if (typeof ev.data === "string") {
-          try {
-            const msg = JSON.parse(ev.data) as { type?: string; mime?: string };
-            if (msg.type === "init") {
-              mimeChosen = pickMime(msg.mime);
-              if (!mimeChosen) {
-                closed = true;
-                teardownSocket();
-                onModeChange("mjpeg");
-                return;
-              }
-              tryCreateSourceBuffer(msg.mime);
-            }
-          } catch {
-            /* ignore malformed control message */
-          }
-          return;
-        }
-        pending.push(new Uint8Array(ev.data as ArrayBuffer));
-        if (pending.length > 120) pending.splice(0, pending.length - 40);
-        flush();
-      };
-
-      ws.onerror = () => {
-        scheduleReconnect("视频连接异常，正在自动重连…");
-      };
-
-      ws.onclose = () => {
-        if (!closed) scheduleReconnect("连接断开，正在自动重连…");
-      };
-    };
-
-    connect();
-
-    // If MSE cannot decode within 35s (cold RTSP+encode start takes 5~12s), or
-    // stalls >20s mid-stream, fall back to MJPEG. Never abort early: a retry
-    // restarts RTSP from zero and makes first paint even slower.
-    stallTimer = window.setInterval(() => {
-      if (closed) return;
-      const idleMs = performance.now() - lastAppend;
-      if ((!gotFrame && idleMs > 35000) || (gotFrame && idleMs > 20000)) {
-        if (!gotFrame) {
-          closed = true;
-          teardownSocket();
-          setError("低延迟流无响应，已切换到兼容模式");
-          onModeChange("mjpeg");
-        } else {
-          scheduleReconnect("画面卡住，正在重连…");
-        }
-      }
-    }, 2000);
-
+  // Never pause or tear down video/audio on blur or tab switch.
+  const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
+  const streamId = encodeURIComponent(cam.id);
+  const query = `q=${quality}&r=${nonce}`;
+  const useVideo = mode === "hd-low";
+  const useImage = mode === "mjpeg";
+  const onUnsupported = useCallback(() => onModeChange("mjpeg"), [onModeChange]);
+  const videoNotice = useDssVideo({
+    videoRef, url: useVideo ? `${proto}//${window.location.host}/api/v1/dss/ws/${streamId}?${query}` : undefined, onUnsupported,
+  });
+  const mjpegSrc = useImage ? `/api/v1/dss/stream/${streamId}?${query}` : undefined;
+  const [imageNotice, setImageNotice] = useState<string | null>(null);
+  const [imageRetry, setImageRetry] = useState(0);
+  const markImage = useCallback(() => {
+    const image = imgRef.current;
+    if (!image?.naturalWidth) return;
+    setSize(`${image.naturalWidth} × ${image.naturalHeight}`);
+    setImageNotice(null);
+  }, []);
+  useEffect(() => {
+    setSize("");
+  }, [query, cam.id, mode]);
+  useEffect(() => {
+    setImageRetry(0);
+  }, [mjpegSrc]);
+  useEffect(() => {
+    if (!mjpegSrc) return;
+    setImageNotice(imageRetry ? "连接中断，正在恢复兼容画面…" : "正在连接兼容模式…");
+    const timer = window.setInterval(() => {
+      if (!imgRef.current?.naturalWidth) return;
+      markImage();
+      window.clearInterval(timer);
+    }, 400);
+    const watchdog = window.setTimeout(() => {
+      if (!imgRef.current?.naturalWidth) setImageNotice("暂未收到画面，可手动重连");
+    }, 10000);
     return () => {
-      closed = true;
-      if (retryTimer) window.clearTimeout(retryTimer);
-      if (stallTimer) window.clearInterval(stallTimer);
-      teardownSocket();
-      if (sb && ms) {
-        try {
-          if (ms.readyState === "open") ms.removeSourceBuffer(sb);
-        } catch {
-          /* ignore */
-        }
-      }
-      sb = null;
-      if (video) {
-        video.pause();
-        try {
-          video.removeAttribute("src");
-          video.load();
-        } catch {
-          /* ignore */
-        }
-      }
-      if (objectUrl) URL.revokeObjectURL(objectUrl);
+      window.clearInterval(timer);
+      window.clearTimeout(watchdog);
     };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [cam.id, quality, mode, nonce, onModeChange]);
-
-  // Video element always stays muted: sound is played via the dedicated PCM WebSocket
-  // (DssAudioControl) so missing camera audio never stalls video and never double-plays.
+  }, [mjpegSrc, imageRetry, markImage]);
   useEffect(() => {
-    if (videoRef.current) videoRef.current.muted = true;
-  }, [mode]);
+    if (!mjpegSrc || imageNotice !== "画面已断开") return;
+    if (imageRetry >= 3) {
+      setImageNotice("视频流已断开，请点重连");
+      return;
+    }
+    const timer = window.setTimeout(() => setImageRetry((r) => r + 1), 800 * (2 ** imageRetry));
+    return () => window.clearTimeout(timer);
+  }, [mjpegSrc, imageNotice, imageRetry]);
 
-  // Mode 2: MJPEG stream (<img>) for watch / fallback.
-  const mjpegSrc =
-    mode === "mjpeg" ? `/api/v1/dss/stream/${encodeURIComponent(cam.id)}?q=${quality}&r=${nonce}` : undefined;
-
-  // MJPEG has no <video> events: clear error once frames arrive, warn if none in 12s.
-  const mjpegLiveRef = useRef(false);
-  useEffect(() => {
-    mjpegLiveRef.current = false;
-    if (mode !== "mjpeg") return;
-    setError("正在连接兼容模式视频流…");
-    const t = window.setTimeout(() => {
-      if (!mjpegLiveRef.current) {
-        setError("视频流 12 秒未出画面，可点右上角重连或切低延迟模式");
-      }
-    }, 12000);
-    return () => window.clearTimeout(t);
-  }, [mode, mjpegSrc]);
-
+  const notice = mode === "hd-low" ? videoNotice : imageNotice;
   const isOverlay = fs || fallbackFs;
 
-  // CSS-fallback fullscreen (watches without Fullscreen API): ancestor .page-enter
-  // keeps `transform` forever via animation-fill-mode:both, which would otherwise
-  // trap position:fixed inside the content column. Disable that animation while open.
   useEffect(() => {
     if (!isOverlay) return;
     const els = Array.from(document.querySelectorAll<HTMLElement>(".page-enter"));
@@ -865,7 +609,6 @@ function StreamViewer({
           : undefined
       }
     >
-      {/* Compact two-row toolbar card (replaces the previous 3 separate floating rows) */}
       <div
         className={cn("space-y-2 px-3 pt-2.5 pb-2.5", isOverlay && "rounded-lg")}
         style={isOverlay ? { backgroundColor: "rgba(24, 24, 27, 0.92)" } : undefined}
@@ -898,6 +641,7 @@ function StreamViewer({
                     <button
                       key={c.id}
                       type="button"
+                      aria-pressed={selected}
                       onClick={() => onSelectSibling(c.id)}
                       className={cn(
                         "shrink-0 rounded-md px-2 py-1 text-xs font-medium tabular-nums transition-colors",
@@ -917,12 +661,12 @@ function StreamViewer({
 
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex flex-wrap items-center gap-2">
-            {/* Segmented quality preset */}
             <div className="flex items-center rounded-lg border border-border bg-muted p-0.5">
               {PRESETS.map((p) => (
                 <button
                   key={p.key}
                   type="button"
+                  aria-pressed={quality === p.key}
                   onClick={() => onQualityChange(p.key)}
                   className={cn(
                     "rounded-md px-2.5 py-1 text-xs font-medium transition-colors",
@@ -935,11 +679,11 @@ function StreamViewer({
                 </button>
               ))}
             </div>
-            {supportsMse() ? (
+            {!isWatch && supportsDssMse() ? (
               <button
                 type="button"
                 onClick={() => onModeChange(mode === "hd-low" ? "mjpeg" : "hd-low")}
-                title="低延迟模式流量更省；兼容模式适配手表但无声音"
+                title={mode === "hd-low" ? "切换到兼容模式（耗流量较多，无声音）" : "切换到低延迟模式"}
                 className={cn(
                   "h-8 rounded-md border px-2.5 text-xs font-medium transition-colors",
                   mode === "mjpeg"
@@ -950,11 +694,12 @@ function StreamViewer({
                 {mode === "hd-low" ? "兼容模式" : "低延迟模式"}
               </button>
             ) : null}
+            <DssQuickRecordButton cid={cam.id} />
           </div>
 
           <div className="flex flex-wrap items-center gap-1.5">
             {mode === "hd-low" ? (
-              <DssAudioControl camId={cam.id} active={mode === "hd-low"} overlay={isOverlay} />
+              <DssAudioControl camId={cam.id} active={true} overlay={isOverlay} />
             ) : null}
             <div className="flex items-center rounded-lg border border-border bg-card p-0.5">
               <button
@@ -992,7 +737,6 @@ function StreamViewer({
                 aria-label="重连"
                 title="重新连接"
                 onClick={() => {
-                  setError(null);
                   setNonce((n) => n + 1);
                 }}
                 className="inline-flex size-7 items-center justify-center rounded text-muted-foreground hover:bg-muted hover:text-foreground"
@@ -1001,7 +745,7 @@ function StreamViewer({
               </button>
               <button
                 type="button"
-                aria-label="全屏"
+                aria-label={isOverlay ? "退出全屏" : "全屏"}
                 title={isOverlay ? "退出全屏" : "全屏（含工具栏，可开关声音）"}
                 onClick={() => void toggleFullscreen()}
                 className="inline-flex size-7 items-center justify-center rounded text-muted-foreground hover:bg-muted hover:text-foreground"
@@ -1016,44 +760,48 @@ function StreamViewer({
       <div
         ref={wrapRef}
         className={cn(
-          "relative mx-3 mb-3 flex items-center justify-center overflow-hidden rounded-lg border border-border bg-black select-none",
-          isOverlay && "m-0 min-h-0 flex-1 border-0 rounded-none",
+          "relative overflow-hidden rounded-lg border border-border bg-black select-none",
+          isOverlay ? "min-h-0 flex-1 rounded-none border-0" : "ratio-16-9 mx-3 mb-3",
         )}
-        style={{ aspectRatio: isOverlay ? undefined : "16 / 9", touchAction: "none" }}
+        style={{ touchAction: isWatch && !isOverlay ? "pan-y pinch-zoom" : "none" }}
       >
-        {mode === "hd-low" ? (
+        {useVideo ? (
           <video
             ref={videoRef}
             playsInline
             autoPlay
             muted
             controls={false}
+            aria-label={`监控 ${shortName(cam)}`}
+            onResize={(ev) => {
+              const { videoWidth, videoHeight } = ev.currentTarget;
+              if (videoWidth > 0) setSize(`${videoWidth} × ${videoHeight}`);
+            }}
             onClick={() => {
               if (videoRef.current && videoRef.current.paused) {
                 void videoRef.current.play().catch(() => {});
               }
             }}
-            className="block h-full w-full object-contain"
+            className="absolute inset-0 block size-full object-contain"
             style={{ transform: `translate(${tx}px, ${ty}px) scale(${scale})`, transformOrigin: "center center" }}
           />
-        ) : (
+        ) : useImage ? (
           <img
+            key={`${mjpegSrc}-${imageRetry}`}
             ref={imgRef}
-            src={mjpegSrc}
+            src={`${mjpegSrc}&retry=${imageRetry}`}
             alt={`监控 ${shortName(cam)}`}
             draggable={false}
-            onLoad={() => {
-              mjpegLiveRef.current = true;
-              setError(null);
-            }}
-            onError={() => setError("画面连接中断，点右上角重连")}
-            className="block h-full w-full object-contain"
+            onLoad={markImage}
+            onError={() => setImageNotice("画面已断开")}
+            className="absolute inset-0 block size-full object-contain"
             style={{ transform: `translate(${tx}px, ${ty}px) scale(${scale})`, transformOrigin: "center center" }}
           />
-        )}
-        {error ? (
-          <div className="pointer-events-none absolute left-3 top-3 z-10 rounded bg-black/80 px-3 py-1.5 text-xs text-white">{error}</div>
         ) : null}
+        <div className="pointer-events-none absolute inset-x-2 top-2 flex items-start justify-between gap-2 text-xs text-white">
+          <span role="status" className="rounded bg-black/80 px-2 py-1">{notice ?? "直播中"}</span>
+          {size && !notice ? <span className="rounded bg-black/80 px-2 py-1 tabular-nums">{size}</span> : null}
+        </div>
       </div>
     </div>
   );

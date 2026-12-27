@@ -64,28 +64,36 @@ interface DssCampus3DProps {
 }
 
 const INTERIOR_KEYS = ["south", "middle", "north"] as const;
+const SHELL_GROUPS = ["campus_shell", ...INTERIOR_KEYS.map((key) => `shell_${key}`)];
+const CLOSED_CUT_Y = 26; // Above all baked geometry, including the connector roofs.
+
+interface FloorSelection {
+  seg: number;
+  floor: number;
+}
+
+const floorKey = (seg: number, floor: number) => `int_${INTERIOR_KEYS[seg]}_f${floor}`;
 
 const DEFAULT_VIEW: CameraView = {
-  yaw: -0.66,
-  pitch: 0.45,
+  yaw: -0.78,
+  pitch: 0.43,
   targetX: -51,
-  targetY: 9,
+  targetY: 12,
   targetZ: -127,
-  span: 158,
+  span: 160,
 };
 
-const FOCUS_VIEW = (segIndex: number, floor: number): CameraView => {
-  const meta = SEGMENTS[Math.max(0, Math.min(2, segIndex))];
-  const f = floor >= 1 && floor <= 5 ? floor : 1;
-  return {
-    yaw: 0.38,
-    pitch: 0.66,
-    targetX: -51,
-    targetY: FLOOR_ELEVATIONS[f - 1] + 1.9,
-    targetZ: meta.centerZ + 1.2,
-    span: 76,
-  };
-};
+const FOCUS_VIEW = (seg: number, floor: number): CameraView => ({
+  yaw: 0.96,
+  pitch: 0.51,
+  targetX: -51,
+  targetY: 12 + (FLOOR_ELEVATIONS[floor - 1] - 8.34) * 0.2,
+  targetZ: -127 + (SEGMENTS[seg].centerZ + 127) * 0.12,
+  span: 154,
+});
+
+// Fit by height on wide canvases; labels, hit testing and WebGL must share the same scale.
+const viewScale = (cam: CameraView, w: number, h: number) => Math.min(w, h * 1.7) / cam.span;
 
 function compileShader(gl: WebGLRenderingContext, type: number, src: string): WebGLShader | null {
   const sh = gl.createShader(type);
@@ -132,9 +140,9 @@ varying vec3 vNormal;
 varying vec3 vColor;
 varying vec3 vWorld;
 void main() {
-  vec3 world = aPos + uOrigin;
+  vec3 world = aPos * 0.01 + uOrigin;
   vWorld = world;
-  vNormal = aNormal;
+  vNormal = aNormal - vec3(128.0);
   vColor = aColor;
   vec3 rel = world - uCamPos;
   float x = dot(rel, uRight);
@@ -155,34 +163,15 @@ varying vec3 vNormal;
 varying vec3 vColor;
 varying vec3 vWorld;
 uniform vec3 uLight;
-uniform float uTintMode;
-uniform vec3 uTintColor;
-uniform float uClipEnabled;
-uniform vec4 uClipBoxXZ; // xmin, xmax, zmin, zmax
 uniform float uClipY;
-uniform float uLinkClipY; // also cut connecting-corridor towers above selected storey
 void main() {
-  if (uClipEnabled > 0.5) {
-    if (vWorld.x >= uClipBoxXZ.x && vWorld.x <= uClipBoxXZ.y &&
-        vWorld.z >= uClipBoxXZ.z && vWorld.z <= uClipBoxXZ.w &&
-        vWorld.y > uClipY) {
-      discard;
-    }
-    if (uLinkClipY > 0.0 && vWorld.x >= -72.2 && vWorld.x <= -61.0 &&
-        vWorld.z >= -172.0 && vWorld.z <= -82.0 &&
-        vWorld.y > uLinkClipY) {
-      discard;
-    }
-  }
+  if (vWorld.y > uClipY) discard;
   vec3 n = normalize(vNormal);
   vec3 nFace = gl_FrontFacing ? n : -n;
-  // Flat architectural lighting: favor up-facing and side-facing walls
-  float diff = max(0.0, dot(nFace, uLight));
-  float lit = 0.55 + 0.55 * diff;
-  vec3 col = vColor * lit;
-  if (uTintMode > 0.5) {
-    col = mix(col, uTintColor, 0.2);
-  }
+  // Cool ambient fill preserves stair and furniture detail on shaded surfaces.
+  float sky = 0.5 + 0.5 * nFace.y;
+  float sun = max(0.0, dot(nFace, uLight));
+  vec3 col = vColor * (mix(vec3(0.59, 0.63, 0.69), vec3(0.82, 0.87, 0.90), sky) + 0.26 * sun);
   gl_FragColor = vec4(col, 1.0);
 }
 `;
@@ -239,17 +228,8 @@ function cameraBasis(cam: CameraView) {
 }
 
 function projectPoint(p: [number, number, number], cam: CameraView, w: number, h: number): [number, number] {
-  const { fwd, right, up } = cameraBasis(cam);
-  const camPos: [number, number, number] = [
-    cam.targetX - fwd[0] * 420,
-    cam.targetY - fwd[1] * 420,
-    cam.targetZ - fwd[2] * 420,
-  ];
-  const rel: [number, number, number] = [p[0] - camPos[0], p[1] - camPos[1], p[2] - camPos[2]];
-  const z = Math.max(20, dot3(rel, fwd));
-  // Orthographic-like framing matching shader (uses orthographic x/y)
-  void z;
-  const scale = w / cam.span;
+  const { right, up } = cameraBasis(cam);
+  const scale = viewScale(cam, w, h);
   const r = dot3([p[0] - cam.targetX, p[1] - cam.targetY, p[2] - cam.targetZ], right);
   const u = dot3([p[0] - cam.targetX, p[1] - cam.targetY, p[2] - cam.targetZ], up);
   return [w * 0.5 + r * scale, h * 0.5 - u * scale];
@@ -257,7 +237,7 @@ function projectPoint(p: [number, number, number], cam: CameraView, w: number, h
 
 function unprojectRay(px: number, py: number, cam: CameraView, w: number, h: number) {
   const { fwd, right, up } = cameraBasis(cam);
-  const scale = w / cam.span;
+  const scale = viewScale(cam, w, h);
   const u = (px - w * 0.5) / scale;
   const v = (h * 0.5 - py) / scale;
   const camPos: [number, number, number] = [
@@ -292,13 +272,21 @@ function rayBox(
   return tmax < 0 ? null : tmin;
 }
 
-/** Decode QSCN v5 (batches of <=60000 vertices with uint16 indices) into GPU-ready meshes. */
-function decodeQscnV5(buffer: ArrayBuffer): Array<{ name: string; batches: Array<{ verts: Float32Array; indices: Uint16Array }>; ox: number; oy: number; oz: number }> {
+interface PackedGroup {
+  name: string;
+  batches: Array<{ verts: Uint8Array; indices: Uint8Array }>;
+  ox: number;
+  oy: number;
+  oz: number;
+}
+
+/** QSCN v5 vertex layout: int16 × 3, offset normals × 3, RGB × 3. */
+function decodeQscnV5(buffer: ArrayBuffer): PackedGroup[] {
   const view = new DataView(buffer);
   if (buffer.byteLength < 12 || view.getUint32(0, false) !== 0x5153434e || view.getUint16(4, true) !== 5) {
     throw new Error("bad QSCN v5 mesh magic");
   }
-  const out: Array<{ name: string; batches: Array<{ verts: Float32Array; indices: Uint16Array }>; ox: number; oy: number; oz: number }> = [];
+  const out: PackedGroup[] = [];
   let off = 12;
   const decoder = new TextDecoder("utf-8");
 
@@ -311,28 +299,15 @@ function decodeQscnV5(buffer: ArrayBuffer): Array<{ name: string; batches: Array
     const name = decoder.decode(new Uint8Array(buffer, off + 24, nameLen));
     off += 24 + nameLen;
 
-    const batches: Array<{ verts: Float32Array; indices: Uint16Array }> = [];
+    const batches: PackedGroup["batches"] = [];
     for (let b = 0; b < nb; b++) {
       const nv = view.getUint32(off, true);
       const ni = view.getUint32(off + 4, true);
       off += 8;
-      const verts = new Float32Array(nv * 9);
-      for (let v = 0; v < nv; v++) {
-        const base = off + v * 12;
-        const dst = v * 9;
-        verts[dst] = view.getInt16(base, true) / 100;
-        verts[dst + 1] = view.getInt16(base + 2, true) / 100;
-        verts[dst + 2] = view.getInt16(base + 4, true) / 100;
-        verts[dst + 3] = (view.getUint8(base + 6) - 128) / 127;
-        verts[dst + 4] = (view.getUint8(base + 7) - 128) / 127;
-        verts[dst + 5] = (view.getUint8(base + 8) - 128) / 127;
-        verts[dst + 6] = view.getUint8(base + 9) / 255;
-        verts[dst + 7] = view.getUint8(base + 10) / 255;
-        verts[dst + 8] = view.getUint8(base + 11) / 255;
-      }
+      // WebGL reads the packed signed shorts and normalized bytes directly.
+      const verts = new Uint8Array(buffer, off, nv * 12);
       off += nv * 12;
-      const indices = new Uint16Array(ni);
-      for (let i = 0; i < ni; i++) indices[i] = view.getUint16(off + i * 2, true);
+      const indices = new Uint8Array(buffer, off, ni * 2);
       off += ni * 2;
       batches.push({ verts, indices });
     }
@@ -363,14 +338,21 @@ export function DssCampus3D({
   const [glError, setGlError] = useState<string | null>(null);
   const [modelReady, setModelReady] = useState(false);
   const [floorLoading, setFloorLoading] = useState(false);
-  const floorPromisesRef = useRef<Map<string, Promise<void>>>(new Map());
-  const glReadyRef = useRef(false);
+  const [floorError, setFloorError] = useState(false);
+  const [floorRetry, setFloorRetry] = useState(0);
+  const [contextVersion, setContextVersion] = useState(0);
+  const animationRef = useRef(0);
+  const frameTimeRef = useRef(0);
+  const cutYRef = useRef(SEGMENTS.map(() => CLOSED_CUT_Y));
+  const displayedFloorRef = useRef<FloorSelection | null>(null);
+  const outgoingFloorRef = useRef<FloorSelection | null>(null);
+  const reducedMotionRef = useRef(false);
   const locRef = useRef<{ pos: number; normal: number; color: number; u: Record<string, WebGLUniformLocation | null> } | null>(null);
   const lineLocRef = useRef<{ pos: number; u: Record<string, WebGLUniformLocation | null> } | null>(null);
 
   const scheduleRef = useRef<() => void>(() => {});
 
-  const uploadGroup = useCallback((g: { name: string; batches: Array<{ verts: Float32Array; indices: Uint16Array }>; ox: number; oy: number; oz: number }) => {
+  const uploadGroup = useCallback((g: PackedGroup) => {
     const gl = glRef.current;
     if (!gl) return;
     const existing = groupMeshesRef.current.get(g.name);
@@ -385,52 +367,71 @@ export function DssCampus3D({
       const ibo = gl.createBuffer();
       gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, ibo);
       gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, b.indices, gl.STATIC_DRAW);
-      gpuList.push({ vbo, ibo, count: b.indices.length, ox: g.ox, oy: g.oy, oz: g.oz });
+      gpuList.push({ vbo, ibo, count: b.indices.byteLength / 2, ox: g.ox, oy: g.oy, oz: g.oz });
     }
     groupMeshesRef.current.set(g.name, gpuList);
   }, []);
 
-  const ensureFloorLoaded = useCallback((segIndex: number, floor: number, silent?: boolean) => {
-    const key = `int_${INTERIOR_KEYS[segIndex]}_f${floor}`;
-    if (groupMeshesRef.current.has(key)) {
-      scheduleRef.current();
-      return Promise.resolve();
+  useEffect(() => {
+    setFloorError(false);
+    setFloorLoading(false);
+    if (!modelReady || selectedSeg === null || selectedFloor === null) return;
+    const key = floorKey(selectedSeg, selectedFloor);
+    const meshes = groupMeshesRef.current;
+    const cached = meshes.get(key);
+    if (cached) {
+      meshes.delete(key);
+      meshes.set(key, cached);
+      return;
     }
-    const existingPromise = floorPromisesRef.current.get(key);
-    if (!silent) setFloorLoading(true);
-    const p = existingPromise || (async () => {
-      const url = floorAssetUrl(segIndex, floor);
+
+    const ctrl = new AbortController();
+    setFloorLoading(true);
+    async function loadFloor() {
+      const url = floorAssetUrl(selectedSeg!, selectedFloor!);
       if (!url) throw new Error("floor asset missing");
-      const r = await fetch(url);
-      if (!r.ok) throw new Error(`HTTP ${r.status}`);
-      const buf = await r.arrayBuffer();
-      const decoded = decodeQscnV5(buf);
-      decoded.forEach((g) => uploadGroup(g));
-    })();
-    floorPromisesRef.current.set(key, p);
-    return p.then(() => {
-      if (!glReadyRef.current) return;
-      if (!silent) setFloorLoading(false);
+      const response = await fetch(url, { signal: ctrl.signal });
+      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+      const data = await response.arrayBuffer();
+      const gl = glRef.current;
+      if (ctrl.signal.aborted || !gl || gl.isContextLost()) return;
+      const groups = decodeQscnV5(data);
+      if (!groups.some((group) => group.name === key)) throw new Error("floor mesh mismatch");
+      groups.forEach(uploadGroup);
+      // Keep three floors in GPU memory, including the floor still on screen.
+      const visible = displayedFloorRef.current;
+      const visibleKey = visible && floorKey(visible.seg, visible.floor);
+      for (const [name, list] of meshes) {
+        if (meshes.size <= SHELL_GROUPS.length + 3) break;
+        if (!name.startsWith("int_") || name === key || name === visibleKey) continue;
+        list.forEach(({ vbo, ibo }) => { gl.deleteBuffer(vbo); gl.deleteBuffer(ibo); });
+        meshes.delete(name);
+      }
       scheduleRef.current();
-    }).catch(() => {
-      floorPromisesRef.current.delete(key);
-      if (!silent) setFloorLoading(false);
+    }
+    void loadFloor().catch(() => {
+      if (!ctrl.signal.aborted) setFloorError(true);
+    }).finally(() => {
+      if (!ctrl.signal.aborted) setFloorLoading(false);
     });
-  }, [uploadGroup]);
+    return () => ctrl.abort();
+  }, [selectedSeg, selectedFloor, modelReady, floorRetry, contextVersion, uploadGroup]);
 
   const stateRef = useRef({ floorGroups, selectedSeg, selectedFloor });
   stateRef.current = { floorGroups, selectedSeg, selectedFloor };
 
-  const drawFrame = useCallback(() => {
+  const drawFrame = useCallback((now: number) => {
     const canvas = canvasRef.current;
     const gl = glRef.current;
     const program = programRef.current;
     const lineProgram = lineProgramRef.current;
-    if (!canvas || !gl || !program || groupMeshesRef.current.size === 0) return;
+    animationRef.current = 0;
+    if (!canvas || !gl || gl.isContextLost() || !program || groupMeshesRef.current.size === 0) return;
 
-    const dpr = Math.min(window.devicePixelRatio || 1, 2);
-    const cssW = canvas.clientWidth || 800;
-    const cssH = canvas.clientHeight || 460;
+    const cssW = canvas.clientWidth;
+    const cssH = canvas.clientHeight;
+    if (!cssW || !cssH) return;
+    const dpr = Math.min(window.devicePixelRatio || 1, 2, Math.sqrt(2_000_000 / (cssW * cssH)));
     const w = Math.max(1, Math.round(cssW * dpr));
     const h = Math.max(1, Math.round(cssH * dpr));
     if (canvas.width !== w || canvas.height !== h) {
@@ -438,18 +439,42 @@ export function DssCampus3D({
       canvas.height = h;
     }
 
+    const meshes = groupMeshesRef.current;
+    const { floorGroups, selectedSeg, selectedFloor } = stateRef.current;
+    const previous = displayedFloorRef.current;
+    // Don't cut open an empty shell while the requested room mesh is loading or failed.
+    if (selectedSeg === null || selectedFloor === null) {
+      displayedFloorRef.current = null;
+    } else if (meshes.has(floorKey(selectedSeg, selectedFloor)) &&
+      (previous?.seg !== selectedSeg || previous.floor !== selectedFloor)) {
+      displayedFloorRef.current = { seg: selectedSeg, floor: selectedFloor };
+    }
+    const displayed = displayedFloorRef.current;
+    if (displayed !== previous) {
+      outgoingFloorRef.current = previous;
+      targetCamRef.current = displayed ? FOCUS_VIEW(displayed.seg, displayed.floor) : { ...DEFAULT_VIEW };
+    }
+
+    const elapsed = frameTimeRef.current ? Math.min(50, now - frameTimeRef.current) : 16;
+    const motion = reducedMotionRef.current ? 1 : 1 - Math.exp(-elapsed / 55);
+    let settled = true;
+    const approach = (current: number, target: number, tolerance: number) => {
+      if (motion === 1 || Math.abs(target - current) <= tolerance) return target;
+      settled = false;
+      return current + (target - current) * motion;
+    };
     const cam = camRef.current;
     const target = targetCamRef.current;
-    let settled = true;
-    (["yaw", "pitch", "targetX", "targetY", "targetZ", "span"] as const).forEach((k) => {
-      const diff = target[k] - cam[k];
-      if (Math.abs(diff) > (k === "yaw" || k === "pitch" ? 0.002 : 0.05)) {
-        cam[k] += diff * 0.2;
-        settled = false;
-      } else {
-        cam[k] = target[k];
-      }
-    });
+    for (const key of ["yaw", "pitch", "targetX", "targetY", "targetZ", "span"] as const) {
+      cam[key] = approach(cam[key], target[key], key === "yaw" || key === "pitch" ? 0.002 : 0.05);
+    }
+    const cutY = cutYRef.current;
+    for (const seg of SEGMENTS) {
+      const height = displayed?.seg === seg.segIndex ? FLOOR_CUT_Y[displayed.floor - 1] : CLOSED_CUT_Y;
+      cutY[seg.segIndex] = approach(cutY[seg.segIndex], height, 0.025);
+    }
+    if (settled) outgoingFloorRef.current = null;
+    frameTimeRef.current = settled ? 0 : now;
 
     const { fwd, right, up } = cameraBasis(cam);
     const camPos: [number, number, number] = [
@@ -459,7 +484,7 @@ export function DssCampus3D({
     ];
 
     gl.viewport(0, 0, w, h);
-    gl.clearColor(0.89, 0.92, 0.95, 1);
+    gl.clearColor(0, 0, 0, 0);
     gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
     gl.enable(gl.DEPTH_TEST);
     gl.disable(gl.CULL_FACE);
@@ -467,7 +492,7 @@ export function DssCampus3D({
     gl.useProgram(program);
     if (!locRef.current) {
       const u: Record<string, WebGLUniformLocation | null> = {};
-      for (const name of ["uOrigin", "uViewport", "uCamPos", "uRight", "uUp", "uFwd", "uScale", "uLight", "uTintMode", "uTintColor", "uClipEnabled", "uClipBoxXZ", "uClipY", "uLinkClipY"]) {
+      for (const name of ["uOrigin", "uViewport", "uCamPos", "uRight", "uUp", "uFwd", "uScale", "uLight", "uClipY"]) {
         u[name] = gl.getUniformLocation(program, name);
       }
       locRef.current = {
@@ -488,14 +513,9 @@ export function DssCampus3D({
     const uFwd = locRef.current.u.uFwd;
     const uScale = locRef.current.u.uScale;
     const uLight = locRef.current.u.uLight;
-    const uTintMode = locRef.current.u.uTintMode;
-    const uTintColor = locRef.current.u.uTintColor;
-    const uClipEnabled = locRef.current.u.uClipEnabled;
-    const uClipBoxXZ = locRef.current.u.uClipBoxXZ;
     const uClipY = locRef.current.u.uClipY;
-    const uLinkClipY = locRef.current.u.uLinkClipY;
 
-    const scale = w / cam.span;
+    const scale = viewScale(cam, w, h);
     gl.uniform4f(uViewport, w, h, 0, 0);
     gl.uniform3fv(uCamPos, camPos);
     gl.uniform3fv(uRight, right);
@@ -503,64 +523,37 @@ export function DssCampus3D({
     gl.uniform3fv(uFwd, fwd);
     gl.uniform1f(uScale, scale);
     gl.uniform3fv(uLight, normalize3([0.45, 0.85, 0.35]));
-    gl.uniform1f(uTintMode, 0);
-    gl.uniform3fv(uTintColor, [0.88, 0.9, 0.93]);
-    gl.uniform1f(uClipEnabled, 0);
-    gl.uniform4f(uClipBoxXZ, 0, 0, 0, 0);
-    gl.uniform1f(uClipY, 1e6);
-    gl.uniform1f(uLinkClipY, 0);
 
-    const drawGroup = (name: string, tint?: boolean, clip?: { seg: number; floor: number }) => {
-      const list = groupMeshesRef.current.get(name);
+    const drawGroup = (name: string, height = CLOSED_CUT_Y) => {
+      const list = meshes.get(name);
       if (!list) return;
-      gl.uniform1f(uTintMode, tint ? 1 : 0);
-      if (clip) {
-        const meta = SEGMENTS[clip.seg];
-        const zMin = Math.min(meta.northZ, meta.southZ) - 3.2;
-        const zMax = Math.max(meta.northZ, meta.southZ) + 3.2;
-        gl.uniform1f(uClipEnabled, 1);
-        // Cover full building envelope including roof overhangs (-74.2..-26.8) and north entrance porch.
-        gl.uniform4f(uClipBoxXZ, -75.0, -25.5, zMin, zMax);
-        gl.uniform1f(uClipY, FLOOR_CUT_Y[clip.floor - 1]);
-        gl.uniform1f(uLinkClipY, FLOOR_CUT_Y[clip.floor - 1]);
-      } else {
-        gl.uniform1f(uClipEnabled, 0);
-        gl.uniform4f(uClipBoxXZ, 0, 0, 0, 0);
-        gl.uniform1f(uClipY, 1e6);
-        gl.uniform1f(uLinkClipY, 0);
-      }
+      gl.uniform1f(uClipY, height);
       for (const m of list) {
         if (!m.vbo || !m.ibo || m.count === 0) continue;
         gl.bindBuffer(gl.ARRAY_BUFFER, m.vbo);
         gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, m.ibo);
         gl.enableVertexAttribArray(locPos);
-        gl.vertexAttribPointer(locPos, 3, gl.FLOAT, false, 36, 0);
+        gl.vertexAttribPointer(locPos, 3, gl.SHORT, false, 12, 0);
         gl.enableVertexAttribArray(locNormal);
-        gl.vertexAttribPointer(locNormal, 3, gl.FLOAT, false, 36, 12);
+        gl.vertexAttribPointer(locNormal, 3, gl.UNSIGNED_BYTE, false, 12, 6);
         gl.enableVertexAttribArray(locColor);
-        gl.vertexAttribPointer(locColor, 3, gl.FLOAT, false, 36, 24);
+        gl.vertexAttribPointer(locColor, 3, gl.UNSIGNED_BYTE, true, 12, 9);
         gl.uniform3f(uOrigin, m.ox, m.oy, m.oz);
         gl.drawElements(gl.TRIANGLES, m.count, gl.UNSIGNED_SHORT, 0);
       }
-      gl.uniform1f(uClipEnabled, 0);
-      gl.uniform1f(uTintMode, 0);
     };
 
-    const { selectedSeg: selSeg, selectedFloor: selFloor } = stateRef.current;
-    const cutting = selSeg !== null && selFloor !== null;
+    // Draw the ground and connectors without a cut; each building has its own cut height.
+    drawGroup("campus_shell");
+    INTERIOR_KEYS.forEach((key, seg) => drawGroup(`shell_${key}`, cutY[seg]));
+    const outgoing = outgoingFloorRef.current;
+    if (outgoing) drawGroup(floorKey(outgoing.seg, outgoing.floor), cutY[outgoing.seg]);
+    if (displayed) drawGroup(floorKey(displayed.seg, displayed.floor), cutY[displayed.seg]);
 
-    // 1. Exterior shell: clipped on the selected building above official floor cut plane
-    if (cutting && selSeg !== null && selFloor !== null) {
-      drawGroup("campus_shell", true, { seg: selSeg, floor: selFloor });
-      drawGroup(`int_${INTERIOR_KEYS[selSeg]}_f${selFloor}`, false);
-    } else {
-      drawGroup("campus_shell", false);
-    }
-
-    // 2. Thin accent frame on the cut floor outline
-    if (cutting && selSeg !== null && selFloor !== null && lineProgram && lineBufRef.current) {
-      const seg = SEGMENTS[selSeg];
-      const y = FLOOR_CUT_Y[selFloor - 1] + 0.05;
+    // Let the accent follow the section plane once it intersects the building.
+    if (displayed && cutY[displayed.seg] < 22.87 && lineProgram && lineBufRef.current) {
+      const seg = SEGMENTS[displayed.seg];
+      const y = cutY[displayed.seg] + 0.05;
       const x0 = -72.15, x1 = -29.85, z0 = Math.min(seg.northZ, seg.southZ), z1 = Math.max(seg.northZ, seg.southZ);
       const corners: Array<[number, number, number]> = [
         [x0, y, z0], [x1, y, z0], [x1, y, z1], [x0, y, z1],
@@ -599,7 +592,7 @@ export function DssCampus3D({
 
     // 3. Projected labels
     const nextLabels: ProjectedLabel[] = [];
-    if (!cutting) {
+    if (!displayed) {
       for (const seg of SEGMENTS) {
         const [px, py] = projectPoint([seg.centerX, 24.5, seg.centerZ], cam, cssW, cssH);
         let gCount = 0;
@@ -616,10 +609,11 @@ export function DssCampus3D({
           segIndex: seg.segIndex,
         });
       }
-    } else if (selSeg !== null && selFloor !== null) {
+    } else if (Math.abs(cutY[displayed.seg] - FLOOR_CUT_Y[displayed.floor - 1]) < 0.25) {
+      const { seg: selSeg, floor: selFloor } = displayed;
       const seg = SEGMENTS[selSeg];
       const groupKey = `${seg.prefix}${FLOOR_LABELS[selFloor - 1]}`;
-      const cams = stateRef.current.floorGroups.get(groupKey)?.cameras || [];
+      const cams = floorGroups.get(groupKey)?.cameras || [];
       const anchors = roomAnchorsForFloor(selSeg, selFloor, cams);
       // Sort classroom bays left-to-right in screen space to reduce overlap jitter; place labels slightly above cut plane
       const placed: ProjectedLabel[] = [];
@@ -677,36 +671,34 @@ export function DssCampus3D({
       setLabels(nextLabels);
     }
 
-    if (!settled) {
-      window.requestAnimationFrame(drawFrame);
-    }
+    if (!settled) scheduleRef.current();
   }, []);
 
   const scheduleDraw = useCallback(() => {
-    window.requestAnimationFrame(drawFrame);
+    if (!animationRef.current) animationRef.current = window.requestAnimationFrame(drawFrame);
   }, [drawFrame]);
   scheduleRef.current = scheduleDraw;
 
-  // Smooth camera transition and lazy-load interior floor package when selection changes.
   useEffect(() => {
-    if (selectedSeg !== null && selectedFloor !== null) {
-      targetCamRef.current = FOCUS_VIEW(selectedSeg, selectedFloor);
-      if (modelReady) ensureFloorLoaded(selectedSeg, selectedFloor);
-    } else {
-      targetCamRef.current = { ...DEFAULT_VIEW };
-      setFloorLoading(false);
-    }
     scheduleDraw();
-  }, [selectedSeg, selectedFloor, modelReady, ensureFloorLoaded, scheduleDraw]);
+  }, [selectedSeg, selectedFloor, floorGroups, scheduleDraw]);
 
   useEffect(() => {
-    scheduleDraw();
-  }, [floorGroups, scheduleDraw]);
+    const query = window.matchMedia("(prefers-reduced-motion: reduce)");
+    const syncMotion = () => {
+      reducedMotionRef.current = query.matches;
+      scheduleDraw();
+    };
+    syncMotion();
+    query.addEventListener("change", syncMotion);
+    return () => query.removeEventListener("change", syncMotion);
+  }, [scheduleDraw]);
 
   useEffect(() => {
     const canvas = canvasRef.current;
     if (!canvas) return;
-    const gl = (canvas.getContext("webgl", { antialias: true, alpha: false }) ||
+    setGlError(null);
+    const gl = (canvas.getContext("webgl", { antialias: true, alpha: true }) ||
       canvas.getContext("experimental-webgl")) as WebGLRenderingContext | null;
     if (!gl) {
       setGlError("当前浏览器不支持 WebGL，可切换「楼层平面」或「分组卡片」查看监控。");
@@ -723,41 +715,38 @@ export function DssCampus3D({
     lineProgramRef.current = lineProgram;
     lineBufRef.current = gl.createBuffer();
 
-    let cancelled = false;
-    fetch(campusShellUrl)
+    const ctrl = new AbortController();
+    setModelReady(false);
+    fetch(campusShellUrl, { signal: ctrl.signal })
       .then((r) => {
         if (!r.ok) throw new Error(`HTTP ${r.status}`);
         return r.arrayBuffer();
       })
       .then((buf) => {
-        if (cancelled) return;
-        const decoded = decodeQscnV5(buf);
-        for (const g of decoded) uploadGroup(g);
-        glReadyRef.current = true;
-        setModelReady(true);
-        drawFrame();
-        // Idle-time background prefetch of all floor packages (each ~0.7 MB) so
-        // later floor clicks hit GPU buffers directly with zero network wait.
-        const prefetchQueue: Array<[number, number]> = [];
-        for (let f = 1; f <= 5; f++) {
-          for (let s = 0; s < 3; s++) prefetchQueue.push([s, f]);
+        if (ctrl.signal.aborted || gl.isContextLost()) return;
+        const groups = decodeQscnV5(buf);
+        if (!SHELL_GROUPS.every((name) => groups.some((group) => group.name === name && group.batches.length))) {
+          throw new Error("campus shell mismatch");
         }
-        const pump = () => {
-          if (cancelled || !glReadyRef.current) return;
-          const next = prefetchQueue.shift();
-          if (!next) return;
-          void ensureFloorLoaded(next[0], next[1], true).finally(() => {
-            window.setTimeout(pump, 120);
-          });
-        };
-        window.setTimeout(pump, 800);
+        groups.forEach(uploadGroup);
+        setModelReady(true);
+        scheduleDraw();
       })
       .catch(() => {
-        if (!cancelled) setGlError("3D 楼体模型加载失败，请切换楼层平面或分组卡片。");
+        if (!ctrl.signal.aborted) setGlError("3D 楼体模型加载失败，请重试或切换楼层平面。");
       });
 
-    const onResize = () => drawFrame();
-    window.addEventListener("resize", onResize);
+    const resize = new ResizeObserver(scheduleDraw);
+    resize.observe(canvas);
+    const onContextLost = (e: Event) => {
+      e.preventDefault();
+      ctrl.abort();
+      setModelReady(false);
+      setGlError("3D 渲染暂时中断，正在等待浏览器恢复。");
+    };
+    const onContextRestored = () => setContextVersion((v) => v + 1);
+    canvas.addEventListener("webglcontextlost", onContextLost);
+    canvas.addEventListener("webglcontextrestored", onContextRestored);
 
     let drag: { x: number; y: number; yaw: number; pitch: number; moved: boolean } | null = null;
     let pinch: { dist: number; span: number } | null = null;
@@ -791,22 +780,8 @@ export function DssCampus3D({
       const px = e.clientX - rect.left;
       const py = e.clientY - rect.top;
 
-      // Prefer HTML label buttons via elementFromPoint; fallback screen-space distance for canvas taps
+      // Camera pins are explicit buttons. A drag or tap near a pin should not start playback.
       const { selectedSeg: selSeg, selectedFloor: selFloor } = stateRef.current;
-      let bestRoom: string | null = null;
-      let bestDist = 44;
-      for (const l of labelsRef.current) {
-        if ((l.kind !== "room" && l.kind !== "public") || !l.camId) continue;
-        const d = Math.hypot(l.x - px, l.y - py);
-        if (d < bestDist) {
-          bestDist = d;
-          bestRoom = l.camId;
-        }
-      }
-      if (bestRoom) {
-        onOpenCamera(bestRoom);
-        return;
-      }
 
       const { origin, dir } = unprojectRay(px, py, camRef.current, rect.width, rect.height);
       let bestT = Infinity;
@@ -816,16 +791,19 @@ export function DssCampus3D({
       for (const seg of SEGMENTS) {
         const zMin = Math.min(seg.northZ, seg.southZ);
         const zMax = Math.max(seg.northZ, seg.southZ);
-        for (let f = 0; f < 5; f++) {
+        const height = cutYRef.current[seg.segIndex];
+        for (let f = 0; f < FLOOR_BAND_Y.length; f++) {
           const band = FLOOR_BAND_Y[f];
-          const yTop = selSeg === seg.segIndex && selFloor === f + 1 ? FLOOR_CUT_Y[f] : band[1];
+          if (height < band[0]) break;
+          const yTop = Math.min(height, band[1]);
           const t = rayBox(origin, dir, [-72.2, band[0], zMin - 0.3], [-29.8, yTop, zMax + 0.3]);
           if (t !== null && t < bestT) {
             bestT = t;
             hitFloor = { segIndex: seg.segIndex, floor: f + 1 };
           }
         }
-        const roofT = rayBox(origin, dir, [-73, 20.2, zMin - 2.5], [-28, 24.5, zMax + 2.5]);
+        const roofT = height < 20.2 ? null
+          : rayBox(origin, dir, [-73, 20.2, zMin - 2.5], [-28, Math.min(height, 22.87), zMax + 2.5]);
         if (roofT !== null && roofT < bestT) {
           hitFloor = null;
           bestT = roofT;
@@ -848,8 +826,8 @@ export function DssCampus3D({
       }
     };
     const onDblClick = () => {
-      const { selectedSeg: ss, selectedFloor: sf } = stateRef.current;
-      targetCamRef.current = ss !== null && sf !== null ? FOCUS_VIEW(ss, sf) : { ...DEFAULT_VIEW };
+      const floor = displayedFloorRef.current;
+      targetCamRef.current = floor ? FOCUS_VIEW(floor.seg, floor.floor) : { ...DEFAULT_VIEW };
       scheduleDraw();
     };
     const onWheel = (e: WheelEvent) => {
@@ -882,7 +860,9 @@ export function DssCampus3D({
 
     canvas.addEventListener("pointerdown", onPointerDown);
     canvas.addEventListener("pointermove", onPointerMove);
+    const cancelDrag = () => { drag = null; };
     canvas.addEventListener("pointerup", onPointerUp);
+    canvas.addEventListener("pointercancel", cancelDrag);
     canvas.addEventListener("dblclick", onDblClick);
     canvas.addEventListener("wheel", onWheel, { passive: false });
     canvas.addEventListener("touchstart", onTouchStart, { passive: true });
@@ -890,8 +870,13 @@ export function DssCampus3D({
     canvas.addEventListener("touchend", onTouchEnd);
 
     return () => {
-      cancelled = true;
-      window.removeEventListener("resize", onResize);
+      ctrl.abort();
+      window.cancelAnimationFrame(animationRef.current);
+      animationRef.current = 0;
+      resize.disconnect();
+      canvas.removeEventListener("webglcontextlost", onContextLost);
+      canvas.removeEventListener("webglcontextrestored", onContextRestored);
+      canvas.removeEventListener("pointercancel", cancelDrag);
       canvas.removeEventListener("pointerdown", onPointerDown);
       canvas.removeEventListener("pointermove", onPointerMove);
       canvas.removeEventListener("pointerup", onPointerUp);
@@ -907,13 +892,21 @@ export function DssCampus3D({
         });
       });
       groupMeshesRef.current.clear();
+      displayedFloorRef.current = null;
+      outgoingFloorRef.current = null;
+      cutYRef.current.fill(CLOSED_CUT_Y);
+      frameTimeRef.current = 0;
       if (lineBufRef.current) gl.deleteBuffer(lineBufRef.current);
       if (programRef.current) gl.deleteProgram(programRef.current);
       if (lineProgramRef.current) gl.deleteProgram(lineProgramRef.current);
       glRef.current = null;
+      programRef.current = null;
+      lineProgramRef.current = null;
+      lineBufRef.current = null;
+      locRef.current = null;
+      lineLocRef.current = null;
     };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+  }, [contextVersion, onSelectFloor, scheduleDraw, uploadGroup]);
 
   const zoomBy = (factor: number) => {
     targetCamRef.current.span = Math.max(24, Math.min(200, targetCamRef.current.span * factor));
@@ -921,7 +914,8 @@ export function DssCampus3D({
   };
 
   const resetView = () => {
-    targetCamRef.current = selectedSeg !== null && selectedFloor !== null ? FOCUS_VIEW(selectedSeg, selectedFloor) : { ...DEFAULT_VIEW };
+    const floor = displayedFloorRef.current;
+    targetCamRef.current = floor ? FOCUS_VIEW(floor.seg, floor.floor) : { ...DEFAULT_VIEW };
     scheduleDraw();
   };
 
@@ -933,7 +927,10 @@ export function DssCampus3D({
 
   return (
     <div ref={wrapRef} className="relative w-full overflow-hidden rounded-lg border border-border bg-card select-none">
-      <div className="relative h-[440px] w-full sm:h-[540px]">
+      <div className="relative h-[360px] w-full bg-muted sm:h-[500px]" style={{
+        backgroundImage: "linear-gradient(var(--c-border) 1px, transparent 1px), linear-gradient(90deg, var(--c-border) 1px, transparent 1px)",
+        backgroundSize: "24px 24px",
+      }}>
         <canvas ref={canvasRef} className="block h-full w-full touch-none" style={{ touchAction: "none" }} />
 
         <div className="pointer-events-none absolute left-3 top-3 flex flex-wrap items-center gap-2 text-xs">
@@ -942,7 +939,7 @@ export function DssCampus3D({
           </span>
           {selectedSeg !== null && selectedFloor !== null ? (
             <span className="rounded-md bg-primary/90 px-2.5 py-1 text-primary-foreground shadow-sm">
-              剖视 {SEGMENTS[selectedSeg].prefix} · {FLOOR_SHORT_LABELS[selectedFloor - 1]}（南排教室 01–05）
+              {floorLoading || floorError ? "目标楼层" : "剖视"} {SEGMENTS[selectedSeg].prefix} · {FLOOR_SHORT_LABELS[selectedFloor - 1]}
             </span>
           ) : (
             <span className="rounded-md bg-background/90 px-2.5 py-1 text-muted-foreground shadow-sm">
@@ -1002,12 +999,19 @@ export function DssCampus3D({
           : null}
 
         {glError ? (
-          <div className="absolute inset-x-4 bottom-4 rounded-md bg-background/95 p-3 text-center text-xs text-foreground shadow">
+          <div className="absolute inset-x-4 bottom-4 flex flex-wrap items-center justify-center gap-2 rounded-md border border-border bg-background p-3 text-xs" role="status">
             {glError}
+            {!glRef.current?.isContextLost() ? <Button size="sm" variant="outline" onClick={() => setContextVersion((v) => v + 1)}>重试模型</Button> : null}
           </div>
         ) : null}
         {!modelReady && !glError ? (
           <div className="absolute inset-0 flex items-center justify-center text-sm text-muted-foreground">正在加载教学楼 3D 模型…</div>
+        ) : null}
+        {modelReady && floorError ? (
+          <div className="absolute bottom-3 left-3 flex items-center gap-2 rounded-md border border-border bg-background p-2 text-xs" role="status">
+            本层室内模型加载失败
+            <Button size="xs" variant="outline" onClick={() => setFloorRetry((v) => v + 1)}>重新加载</Button>
+          </div>
         ) : null}
         {modelReady && floorLoading && selectedSeg !== null && selectedFloor !== null ? (
           <div className="pointer-events-none absolute left-3 top-14 rounded-md bg-background/95 px-3 py-1.5 text-xs text-foreground shadow">
@@ -1016,13 +1020,13 @@ export function DssCampus3D({
         ) : null}
       </div>
 
-      <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border bg-white/90 px-3 py-2.5">
+      <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border bg-card px-3 py-2.5">
         <div className="flex flex-wrap items-center gap-2">
           <Button size="sm" variant={selectedSeg === null ? "default" : "outline"} onClick={backToOverview}>
             全景
           </Button>
           {SEGMENTS.map((seg) => (
-            <div key={seg.prefix} className="flex items-center rounded-md border border-border bg-white p-0.5">
+            <div key={seg.prefix} className="flex items-center rounded-md border border-border bg-card p-0.5">
               <button
                 type="button"
                 onClick={() => onSelectFloor(seg.segIndex, selectedSeg === seg.segIndex && selectedFloor ? selectedFloor : 1)}
@@ -1035,9 +1039,11 @@ export function DssCampus3D({
                 const active = selectedSeg === seg.segIndex && selectedFloor === f;
                 return (
                   <button
-                    key={f}
-                    type="button"
-                    onClick={() => onSelectFloor(seg.segIndex, f)}
+                      key={f}
+                      type="button"
+                      aria-label={`${seg.prefix} ${f}F`}
+                      aria-pressed={active}
+                      onClick={() => onSelectFloor(seg.segIndex, f)}
                     className={cn(
                       "rounded px-2 py-1 text-xs transition-colors",
                       active ? "bg-foreground font-semibold text-background" : "text-muted-foreground hover:bg-muted",

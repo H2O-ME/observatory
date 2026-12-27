@@ -52,7 +52,7 @@ class RemoteHub:
         return len(self.subs)
 
     async def add_subscriber(self) -> asyncio.Queue[bytes]:
-        maxsize = 8 if self.mode == "mp4" else (4 if self.mode == "mjpeg" else 20)
+        maxsize = 40 if self.mode == "mp4" else (8 if self.mode == "mjpeg" else 40)
         q: asyncio.Queue[bytes] = asyncio.Queue(maxsize=maxsize)
         self._init_unread[q] = True
         if self.header and self.mode == "mp4":
@@ -78,6 +78,16 @@ class RemoteHub:
         self._idle = None
         if not self.subs:
             self.stop()
+
+    async def renew_loop(self) -> None:
+        """Periodically renew the school-side demand lease while viewers exist."""
+        try:
+            while self.subs and not self._stopping:
+                await asyncio.sleep(5.0)
+                if self.subs and not self._stopping and self.mgr.online:
+                    self.mgr.send_stream_cmd("start", self.cid, self.mode, self.quality)
+        except asyncio.CancelledError:
+            raise
 
     def stop(self) -> None:
         self._stopping = True
@@ -149,6 +159,7 @@ class RemoteHub:
     async def _run(self) -> None:
         self.mgr._register(self)
         self.mgr.send_stream_cmd("start", self.cid, self.mode, self.quality)
+        renew_task = asyncio.create_task(self.renew_loop(), name=f"dss-relay-renew-{self.cid}")
         # Watchdog: fail hub if school side cannot start within 25s or stalls >25s.
         try:
             while True:
@@ -165,6 +176,9 @@ class RemoteHub:
         except asyncio.CancelledError:
             raise
         finally:
+            renew_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await renew_task
             if self.mgr.online:
                 self.mgr.send_stream_cmd("stop", self.cid, self.mode, self.quality)
             self.mgr._forget(self)
@@ -174,6 +188,7 @@ class RemoteHub:
 class RelayManager:
     def __init__(self) -> None:
         self.lanes: dict[int, WebSocket] = {}
+        self.lane_agents: dict[int, str] = {}
         self._lane_lock = asyncio.Lock()
         self.hubs: dict[tuple[str, str, str], RemoteHub] = {}
         self.cameras_cache: list[dict[str, Any]] = []
@@ -186,31 +201,37 @@ class RelayManager:
     def online(self) -> bool:
         return len(self.lanes) > 0
 
+    def _agents(self) -> list[str]:
+        return sorted(set(self.lane_agents.values()) or {"default"})
+
     def send_json(self, msg: dict[str, Any]) -> None:
         if not self.lanes:
             return
         self._rr_counter = (self._rr_counter + 1) % 1000
         lanes = sorted(self.lanes.items())
-        # Prefer lowest index healthy lane for control commands (ordered).
         _idx, ws = lanes[self._rr_counter % len(lanes)]
         with contextlib.suppress(Exception):
             asyncio.get_running_loop().create_task(self._safe_send(ws, json.dumps(msg)))
 
     def send_stream_cmd(self, cmd: str, cid: str, mode: str, quality: str) -> None:
-        """Send start/stop for a stream to a deterministic lane.
+        """Send stream start/stop to every lane of ONE deterministic agent.
 
-        With two school agents (SEEWO + class-8) both connected, start and stop
-        must reach the SAME agent; round-robin would leak ffmpeg processes.
+        Every lane of that agent receives the command (agent dedupes via its
+        stream lease map), and the other school agent never starts an upload.
         """
         if not self.lanes:
             return
-        lanes = sorted(self.lanes.items())
+        agents = self._agents()
         h = 0
         for b in f"{cid}|{mode}|{quality}".encode():
             h = (h * 31 + b) & 0x7FFFFFFF
-        _idx, ws = lanes[h % len(lanes)]
-        with contextlib.suppress(Exception):
-            asyncio.get_running_loop().create_task(self._safe_send(ws, json.dumps({"cmd": cmd, "cid": cid, "mode": mode, "q": quality})))
+        target_agent = agents[h % len(agents)]
+        text = json.dumps({"cmd": cmd, "cid": cid, "mode": mode, "q": quality})
+        for lid, ws in list(self.lanes.items()):
+            agent = self.lane_agents.get(lid, target_agent if len(agents) == 1 else "")
+            if agent == target_agent or (len(agents) == 1):
+                with contextlib.suppress(Exception):
+                    asyncio.get_running_loop().create_task(self._safe_send(ws, text))
 
     @staticmethod
     async def _safe_send(ws: WebSocket, text: str) -> None:
@@ -298,10 +319,14 @@ async def relay_ingest_ws(websocket: WebSocket) -> None:
         return
     await websocket.accept()
     lane_id = id(websocket)
+    agent_name = websocket.query_params.get("agent") or "default"
     async with manager._lane_lock:
         manager.lanes[lane_id] = websocket
-        log.info("dss relay lane connected id=%s total_lanes=%s", lane_id, len(manager.lanes))
-        # Ask for fresh channel list shortly after a new agent connects.
+        manager.lane_agents[lane_id] = agent_name
+        log.info(
+            "dss relay lane connected id=%s agent=%s total_lanes=%s",
+            lane_id, agent_name, len(manager.lanes),
+        )
         if len(manager.lanes) == 1:
             await websocket.send_text(json.dumps({"cmd": "list_channels"}))
     try:
@@ -353,6 +378,7 @@ async def relay_ingest_ws(websocket: WebSocket) -> None:
     finally:
         async with manager._lane_lock:
             manager.lanes.pop(lane_id, None)
+            manager.lane_agents.pop(lane_id, None)
             log.info("dss relay lane disconnected id=%s remaining=%s", lane_id, len(manager.lanes))
         with contextlib.suppress(Exception):
             await websocket.close()
