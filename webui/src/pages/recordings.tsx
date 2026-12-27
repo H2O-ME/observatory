@@ -668,7 +668,7 @@ export function RecordingsPage() {
           </div>
         ) : null}
 
-        <div className="grid gap-3 border-t border-border pt-3 sm:grid-cols-2 lg:grid-cols-4">
+        <div className="flex flex-wrap items-start gap-x-10 gap-y-4 border-t border-border pt-3">
           <fieldset className="space-y-1.5">
             <legend className="text-xs font-medium text-muted-foreground">画质</legend>
             <div className="flex gap-1.5">
@@ -693,7 +693,7 @@ export function RecordingsPage() {
 
           <fieldset className="space-y-1.5">
             <legend className="text-xs font-medium text-muted-foreground">录制时长</legend>
-            <div className="flex flex-wrap gap-1.5">
+            <div className="flex flex-wrap items-center gap-1.5">
               {DURATION_PRESETS.map((p) => (
                 <button
                   key={p.key}
@@ -785,33 +785,31 @@ export function RecordingsPage() {
         {activeTasks.length === 0 ? (
           <p className="text-xs text-muted-foreground">暂无正在录制或预约的任务。</p>
         ) : (
-          <div className="space-y-2">
+          <div className="grid gap-2 sm:grid-cols-2">
             {activeTasks.map((t) => {
               const cam = cameras.find((c) => c.id === t.cid);
               const name = cam ? shortCamName(cam) : t.label || t.cid;
               return (
-                <div key={t.cid} className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border px-3 py-2 text-xs">
-                  <div className="min-w-0">
-                    <div className="flex flex-wrap items-center gap-1.5">
-                      <span className="size-2 shrink-0 rounded-full" style={{ backgroundColor: t.scheduled ? "#d97706" : "#ef4444" }} />
-                      <span className="font-medium text-sm">{name}</span>
-                      <span className="rounded border border-border px-1.5 py-0.5 text-[11px] text-muted-foreground">
-                        {t.scheduled ? "预约中" : "录制中"}
-                      </span>
-                      <span className="text-muted-foreground">{t.quality_label || t.quality}{t.with_audio ? " · 含音频" : " · 无音频"}</span>
-                    </div>
-                    <div className="mt-0.5 text-muted-foreground">
-                      {t.scheduled ? (
-                        <>计划 {fmtTime(t.start_at_ms)} 开始 · 时长 {fmtDur(t.duration_s)}</>
-                      ) : (
-                        <>
-                          已录 {fmtDur(t.elapsed_s)} · {fmtRemain(t.remaining_s)} · 时长 {fmtDur(t.duration_s)}
-                        </>
-                      )}
-                      {t.estimated_bytes ? <> · 预估约 {fmtSize(t.estimated_bytes)}</> : null}
-                      {t.segments_done > 0 ? <> · 已合成 {t.segments_done} 段</> : null}
-                      {t.last_error ? <span style={{ color: "#dc2626" }}> · {t.last_error}</span> : null}
-                    </div>
+                <div key={t.cid} className="space-y-1.5 rounded-lg border border-border bg-background px-3 py-2.5 text-xs">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span className={cn("size-2 shrink-0 rounded-full", !t.scheduled && "animate-pulse")} style={{ backgroundColor: t.scheduled ? "#d97706" : "#ef4444" }} />
+                    <span className="font-medium text-sm">{name}</span>
+                    <span className="rounded border border-border px-1.5 py-0.5 text-[11px] text-muted-foreground">
+                      {t.scheduled ? "预约中" : "录制中"}
+                    </span>
+                    <span className="text-muted-foreground">{t.quality_label || t.quality}{t.with_audio ? " · 含音频" : " · 无音频"}</span>
+                  </div>
+                  <div className="text-muted-foreground">
+                    {t.scheduled ? (
+                      <>计划 {fmtTime(t.start_at_ms)} 开始 · 时长 {fmtDur(t.duration_s)}</>
+                    ) : (
+                      <>
+                        已录 {fmtDur(t.elapsed_s)} · {fmtRemain(t.remaining_s)} · 时长 {fmtDur(t.duration_s)}
+                      </>
+                    )}
+                    {t.estimated_bytes ? <> · 预估约 {fmtSize(t.estimated_bytes)}</> : null}
+                    {t.segments_done > 0 ? <> · 已合成 {t.segments_done} 段</> : null}
+                    {t.last_error ? <span style={{ color: "#dc2626" }}> · {t.last_error}</span> : null}
                   </div>
                   <Button variant="outline" size="sm" style={{ borderColor: "#ef4444", color: "#dc2626" }} onClick={() => void stop(t.cid)}>
                     <Square className="size-3.5" /> {t.scheduled ? "取消预约" : "停止"}
@@ -828,27 +826,25 @@ export function RecordingsPage() {
         <section className="rounded-xl border border-border bg-card p-3 sm:p-4 space-y-2">
           <h2 className="text-sm font-semibold">已完成（{doneTasks.length}）</h2>
           <p className="text-xs text-muted-foreground">录完的任务会留在这里方便确认，点「清除」即从列表移除（录像文件不受影响）。</p>
-          <div className="space-y-2">
+          <div className="grid gap-2 sm:grid-cols-2">
             {doneTasks.map((t) => {
               const cam = cameras.find((c) => c.id === t.cid);
               const name = cam ? shortCamName(cam) : t.label || t.cid;
               const isError = t.state === "error";
               return (
-                <div key={t.cid} className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border px-3 py-2 text-xs">
-                  <div className="min-w-0">
-                    <div className="flex flex-wrap items-center gap-1.5">
-                      <span className="size-2 shrink-0 rounded-full" style={{ backgroundColor: isError ? "#dc2626" : "#059669" }} />
-                      <span className="font-medium text-sm">{name}</span>
-                      <span className="rounded border border-border px-1.5 py-0.5 text-[11px] text-muted-foreground">
-                        {isError ? "录制失败" : "已完成"}
-                      </span>
-                      <span className="text-muted-foreground">{t.quality_label || t.quality}{t.with_audio ? " · 含音频" : " · 无音频"}</span>
-                    </div>
-                    <div className="mt-0.5 text-muted-foreground">
-                      {fmtTime(t.record_started_at_ms || t.start_at_ms)} 开始 · 时长 {fmtDur(t.duration_s)}
-                      {t.segments_done > 0 ? <> · 已合成 {t.segments_done} 段</> : null}
-                      {t.last_error ? <span style={{ color: "#dc2626" }}> · {t.last_error}</span> : null}
-                    </div>
+                <div key={t.cid} className="space-y-1.5 rounded-lg border border-border bg-background px-3 py-2.5 text-xs">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span className="size-2 shrink-0 rounded-full" style={{ backgroundColor: isError ? "#dc2626" : "#059669" }} />
+                    <span className="font-medium text-sm">{name}</span>
+                    <span className="rounded border border-border px-1.5 py-0.5 text-[11px] text-muted-foreground">
+                      {isError ? "录制失败" : "已完成"}
+                    </span>
+                    <span className="text-muted-foreground">{t.quality_label || t.quality}{t.with_audio ? " · 含音频" : " · 无音频"}</span>
+                  </div>
+                  <div className="text-muted-foreground">
+                    {fmtTime(t.record_started_at_ms || t.start_at_ms)} 开始 · 时长 {fmtDur(t.duration_s)}
+                    {t.segments_done > 0 ? <> · 已合成 {t.segments_done} 段</> : null}
+                    {t.last_error ? <span style={{ color: "#dc2626" }}> · {t.last_error}</span> : null}
                   </div>
                   <Button variant="outline" size="sm" onClick={() => void dismiss(t.cid)}>
                     <X className="size-3.5" /> 清除
@@ -882,23 +878,28 @@ export function RecordingsPage() {
         {files.length === 0 ? (
           <p className="text-xs text-muted-foreground">暂无录像文件。新建录制后，每 10 分钟合成一段会在这里出现。</p>
         ) : (
-          <div className="divide-y divide-border">
+          <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-3">
             {files.map((f) => (
-              <div key={f.name} className="flex flex-wrap items-center justify-between gap-2 py-2 text-xs">
+              <div key={f.name} className="flex flex-col gap-2 rounded-lg border border-border bg-background px-3 py-2.5 text-xs">
                 <div className="min-w-0">
-                  <div className="font-medium text-sm">
-                    {f.label || f.cid} <span className="font-normal text-muted-foreground">{fmtTime(f.started_at_ms)}</span>
-                    {!f.complete ? <span className="ml-1.5" style={{ color: "#d97706" }}>[录制中]</span> : null}
+                  <div className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5">
+                    <span className="font-medium text-sm">{f.label || f.cid}</span>
+                    <span className="text-muted-foreground">{fmtTime(f.started_at_ms)}</span>
+                    {!f.complete ? (
+                      <span className="rounded border border-border px-1.5 py-0.5 text-[11px]" style={{ color: "#d97706" }}>录制中</span>
+                    ) : null}
                     {f.has_audio ? (
-                      <span className="ml-1.5" style={{ color: "#059669" }}>[含声音]</span>
+                      <span className="rounded border border-border px-1.5 py-0.5 text-[11px]" style={{ color: "#059669" }}>含声音</span>
                     ) : (
-                      <span className="ml-1.5" style={{ color: "#dc2626" }}>[无声音]</span>
+                      <span className="rounded border border-border px-1.5 py-0.5 text-[11px]" style={{ color: "#dc2626" }}>无声音</span>
                     )}
-                    {f.webdav ? <span className="ml-1.5" style={{ color: "#2563eb" }}>[WebDAV]</span> : null}
+                    {f.webdav ? (
+                      <span className="rounded border border-border px-1.5 py-0.5 text-[11px]" style={{ color: "#2563eb" }}>WebDAV</span>
+                    ) : null}
                   </div>
-                  <div className="truncate text-muted-foreground">{fmtSize(f.size_bytes)} · {f.name}</div>
+                  <div className="mt-0.5 truncate text-muted-foreground" title={f.name}>{fmtSize(f.size_bytes)} · {f.name}</div>
                 </div>
-                <div className="flex shrink-0 items-center gap-1.5">
+                <div className="mt-auto flex items-center gap-1.5">
                   <Button
                     variant="outline"
                     size="sm"

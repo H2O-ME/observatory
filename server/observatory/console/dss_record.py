@@ -242,6 +242,10 @@ class RecorderTask:
             "start_at_ms": self.start_at_ms,
             "record_started_at_ms": self.record_started_at_ms,
             "auto_started": self.auto_started,
+            "state": self.state,
+            "started_at_ms": self.started_at_ms,
+            "segments_done": self.segments_done,
+            "last_error": self.last_error,
         }
 
     def to_dict(self) -> dict[str, Any]:
@@ -547,7 +551,10 @@ class DssRecorderManager:
         return self.rec_dir / "schedule.json"
 
     def _persist_schedule(self) -> None:
-        specs = [t.spec_dict() for t in self._tasks.values() if t.task is not None and not t.task.done()]
+        # Persist live tasks so restarts resume them, plus finished
+        # done/error records so completed recordings stay listed after a
+        # deploy/restart until dismissed.
+        specs = [t.spec_dict() for t in self._tasks.values() if (t.task is not None and not t.task.done()) or t.state in ("done", "error")]
         tmp = self.rec_dir / "schedule.json.tmp"
         try:
             tmp.write_text(json.dumps({"tasks": specs}, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -573,8 +580,52 @@ class DssRecorderManager:
                 dur = int(spec["duration_s"]) if spec.get("duration_s") else None
                 rec_start = int(spec.get("record_started_at_ms") or 0)
                 orig_deadline = rec_start + dur * 1000 if (rec_start and dur) else 0
+                if not SAFE_CID_RE.fullmatch(cid):
+                    continue
+                if spec.get("state") in ("done", "error"):
+                    # Restore a finished record as history (no runner) so it
+                    # stays visible in the 已完成 list until dismissed.
+                    task = RecorderTask(
+                        self,
+                        cid,
+                        str(spec.get("label") or cid),
+                        str(spec.get("quality") or "720p"),
+                        with_audio=bool(spec.get("with_audio", True)),
+                        duration_s=dur,
+                        start_at_ms=int(spec.get("start_at_ms") or now_ms),
+                        auto_started=True,
+                    )
+                    task.record_started_at_ms = rec_start
+                    task.deadline_at_ms = orig_deadline
+                    task.started_at_ms = int(spec.get("started_at_ms") or rec_start or task.start_at_ms)
+                    task.state = str(spec["state"])
+                    task.segments_done = int(spec.get("segments_done") or 0)
+                    task.last_error = str(spec.get("last_error") or "")
+                    self._tasks[cid] = task
+                    continue
                 if orig_deadline and orig_deadline <= now_ms + 2000:
-                    continue  # already finished while server was down
+                    # Legacy specs (written before finished records were
+                    # persisted) whose deadline passed while the server was
+                    # down: restore as a done record instead of dropping, so
+                    # naturally-finished recordings stay listed after restart.
+                    task = RecorderTask(
+                        self,
+                        cid,
+                        str(spec.get("label") or cid),
+                        str(spec.get("quality") or "720p"),
+                        with_audio=bool(spec.get("with_audio", True)),
+                        duration_s=dur,
+                        start_at_ms=int(spec.get("start_at_ms") or now_ms),
+                        auto_started=True,
+                    )
+                    task.record_started_at_ms = rec_start
+                    task.deadline_at_ms = orig_deadline
+                    task.started_at_ms = rec_start or task.start_at_ms
+                    task.state = "done"
+                    task.segments_done = int(spec.get("segments_done") or 0)
+                    task.last_error = str(spec.get("last_error") or "")
+                    self._tasks[cid] = task
+                    continue
                 task = RecorderTask(
                     self,
                     cid,
@@ -640,6 +691,11 @@ class DssRecorderManager:
         if task is not None:
             task.segments_done += 1
             task.last_segment_at_ms = int(time.time() * 1000)
+            # Persist immediately so a restart/deploy mid-recording (or a
+            # crash before the task's done-callback runs) doesn't lose the
+            # finished record — the segment count/labels survive too.
+            if task.state in ("done", "error") or task.record_started_at_ms:
+                self._persist_schedule()
 
     @property
     def online_count(self) -> int:
@@ -666,6 +722,10 @@ class DssRecorderManager:
         existing = self._tasks.get(cid)
         if existing and existing.task and not existing.task.done():
             raise RuntimeError("该通道已在录制或预约中，请先停止再重新设置")
+        # A lingering finished record for this channel is replaced by the
+        # new recording instead of blocking it.
+        if existing is not None:
+            self._tasks.pop(cid, None)
         if self.online_count >= MAX_ACTIVE_RECORDERS:
             raise RuntimeError(f"同时录制数已达上限（{MAX_ACTIVE_RECORDERS} 路）")
         if not self.check_disk_ok():
@@ -694,16 +754,17 @@ class DssRecorderManager:
         return task
 
     def _on_task_done(self, cid: str, task: RecorderTask) -> None:
-        # Natural completion (duration reached / finished) keeps the task in
-        # the registry as a visible "done" record until the user dismisses it,
-        # instead of vanishing silently. User-stopped tasks set `stopping`
-        # and are still removed immediately by stop().
-        if task.stopping:
+        # Every finished task (natural duration reached, manual stop, or
+        # error) stays in the registry as a visible "done"/"error" record
+        # until the user dismisses it, instead of vanishing silently.
+        # Cancelled scheduled waits that never recorded are the exception.
+        if self._tasks.get(cid) is not task:
             return
-        if self._tasks.get(cid) is task:
-            if task.state not in ("done", "error"):
-                task.state = "done"
-            self._persist_schedule()
+        if task.state == "scheduled" and not task.record_started_at_ms:
+            self._tasks.pop(cid, None)
+        elif task.state not in ("done", "error"):
+            task.state = "done"
+        self._persist_schedule()
 
     async def stop(self, cid: str) -> bool:
         task = self._tasks.get(cid)
@@ -714,7 +775,12 @@ class DssRecorderManager:
             task.task.cancel()
             with contextlib.suppress(asyncio.CancelledError, Exception):
                 await asyncio.wait_for(task.task, timeout=10.0)
-        self._tasks.pop(cid, None)
+        # Keep the finished record visible (see _on_task_done); only a
+        # not-yet-started scheduled wait is dropped entirely.
+        if task.state == "scheduled" and not task.record_started_at_ms:
+            self._tasks.pop(cid, None)
+        elif task.state not in ("done", "error"):
+            task.state = "done"
         self._persist_schedule()
         return True
 

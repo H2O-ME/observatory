@@ -109,6 +109,10 @@ def test_recorder_lifecycle_writes_and_lists_files(tmp_path: Path, monkeypatch) 
         mgr._enqueue_remux = fake_enqueue  # type: ignore[method-assign]
         await mgr.stop("1000043$1$0$0")
         feeder.cancel()
+        # Stopped tasks stay listed as a finished record until dismissed.
+        finished = mgr.list_tasks()
+        assert len(finished) == 1 and finished[0]["state"] == "done" and not finished[0]["running"]
+        assert mgr.dismiss("1000043$1$0$0") is True
         assert mgr.list_tasks() == []
         assert captured, "expected at least one segment queued for remux"
 
