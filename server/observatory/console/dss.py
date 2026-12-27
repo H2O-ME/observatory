@@ -21,6 +21,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import hashlib
+import http.client
 import http.cookiejar
 import ipaddress
 import json
@@ -123,6 +124,14 @@ class DssClient:
         self._cam_cache: list[dict[str, Any]] = []
         self._cam_cache_until = 0.0
         self._last_login_mono = 0.0
+        # Persistent HTTPS keep-alive connection for REST calls (StartVideo,
+        # updateToken, tree). Fresh TLS per request over the CF tunnel cost 3~6s
+        # and blew past the 15s channel fetch budget. Guarded by a threading lock
+        # because calls run in asyncio.to_thread worker threads.
+        import threading
+
+        self._http_lock = threading.Lock()
+        self._http_conn: http.client.HTTPSConnection | None = None
 
     # ---- disk persistence --------------------------------------------------
     def _load_disk(self) -> None:
@@ -271,24 +280,50 @@ class DssClient:
         until = time.monotonic() + max(300.0, dur_min * 60 - 120)
         return str(tok), until
 
+    def _get_http_conn(self, timeout: float = 15.0) -> http.client.HTTPSConnection:
+        if self._http_conn is None:
+            u = urllib.parse.urlparse(self.base)
+            self._http_conn = http.client.HTTPSConnection(
+                u.hostname,
+                u.port or 443,
+                timeout=timeout,
+                context=ssl.create_default_context(),
+            )
+        return self._http_conn
+
+    def _close_http_conn(self) -> None:
+        if self._http_conn is not None:
+            with contextlib.suppress(Exception):
+                self._http_conn.close()
+            self._http_conn = None
+
     def _api_json(self, method: str, path: str, body: dict[str, Any] | None, tok: str) -> dict[str, Any]:
         data = json.dumps(body).encode("utf-8") if body is not None else None
-        req = urllib.request.Request(
-            self.base + path,
-            data=data,
-            headers={"Content-Type": "application/json", "User-Agent": HTTP_UA, "X-Subject-Token": tok},
-            method=method,
-        )
-        ctx = ssl._create_unverified_context()
-        opener = urllib.request.build_opener(urllib.request.HTTPSHandler(context=ctx), _NoRedirect())
-        try:
-            with opener.open(req, timeout=20) as resp:
-                return json.loads(resp.read().decode("utf-8") or "{}")
-        except urllib.error.HTTPError as exc:
-            if exc.code == 401:
-                raise _DssAuthRejected("token rejected (401)") from exc
-            raw = exc.read().decode("utf-8", "replace")[:200]
-            raise AppError.internal(f"DSS 接口返回 {exc.code}: {raw}") from exc
+        headers = {"Content-Type": "application/json", "User-Agent": HTTP_UA, "X-Subject-Token": tok}
+        with self._http_lock:
+            for attempt in (0, 1):
+                conn = self._get_http_conn(timeout=12.0)
+                try:
+                    conn.request(method, path, body=data, headers=headers)
+                    resp = conn.getresponse()
+                    raw_bytes = resp.read()
+                    if resp.status == 401:
+                        raise _DssAuthRejected("token rejected (401)")
+                    if resp.status >= 400:
+                        raise AppError.internal(f"DSS 接口返回 {resp.status}: {raw_bytes.decode('utf-8', 'replace')[:200]}")
+                    return json.loads(raw_bytes.decode("utf-8") or "{}")
+                except _DssAuthRejected:
+                    raise
+                except AppError:
+                    # Server answered with non-2xx JSON; connection is still healthy unless closed.
+                    if self._http_conn and self._http_conn.sock is None:
+                        self._close_http_conn()
+                    raise
+                except Exception:
+                    # Stale half-closed keep-alive socket or network reset: reconnect once.
+                    self._close_http_conn()
+                    if attempt == 1:
+                        raise
 
     async def list_channels(self) -> list[dict[str, Any]]:
         now = time.monotonic()
@@ -492,6 +527,24 @@ class DssPool:
             self._clients[acct["username"]] = client
         self._merged_cache: list[dict[str, Any]] = []
         self._merged_cache_until = 0.0
+        self._owners_path = Path(settings.data_dir) / "dss_owners_cache.json"
+        self._owners_loaded = False
+
+    def _load_owners_disk(self) -> None:
+        if self._owners_loaded:
+            return
+        self._owners_loaded = True
+        with contextlib.suppress(Exception):
+            data = json.loads(self._owners_path.read_text(encoding="utf-8"))
+            owners = data.get("owners") or {}
+            if isinstance(owners, dict) and time.time() - float(data.get("saved_at") or 0) < 7 * 86400:
+                self._owners.update({str(k): str(v) for k, v in owners.items() if str(v) in self._clients})
+
+    def _save_owners_disk(self) -> None:
+        with contextlib.suppress(Exception):
+            tmp = self._owners_path.with_suffix(".json.tmp")
+            tmp.write_text(json.dumps({"saved_at": time.time(), "owners": self._owners}), encoding="utf-8")
+            tmp.replace(self._owners_path)
 
     @property
     def clients(self) -> list[DssClient]:
@@ -567,7 +620,9 @@ class DssPool:
             return self._merged_cache
         if not merged and results and all(isinstance(r, Exception) for r in results):
             raise AppError.internal("所有 DSS 账号均读取通道失败，请稍后重试")
-        self._owners = owners
+        self._owners.update(owners)
+        self._owners_loaded = True
+        self._save_owners_disk()
         self._merged_cache = merged
         self._merged_cache_until = time.monotonic() + CAMERA_CACHE_TTL_S
         return merged
@@ -575,9 +630,16 @@ class DssPool:
     async def start_video(self, cid: str) -> str:
         if not CHANNEL_ID_RE.match(cid):
             raise AppError.bad_request("通道 ID 不合法")
+        self._load_owners_disk()
         owner = self._owners.get(cid)
         if not owner or owner not in self._clients:
-            # Ownership map cold (fresh boot / cache expired): populate it first.
+            # Ownership map cold: try cached per-account camera lists before
+            # launching a slow 15-account directory refresh.
+            for uname, c in self._clients.items():
+                if any(x.get("id") == cid for x in c._cam_cache):
+                    owner = uname
+                    break
+        if not owner or owner not in self._clients:
             await self.list_channels()
             owner = self._owners.get(cid)
         candidates: list[DssClient] = []
@@ -720,6 +782,7 @@ class StreamHub:
         self.subs: set[asyncio.Queue[bytes]] = set()
         self.header = b""  # fMP4 init segment (ftyp+moov) for late joiners
         self.latest = b""
+        self._init_unread: dict[asyncio.Queue[bytes], bool] = {}
         self._idle: asyncio.TimerHandle | None = None
         self._stopping = False
 
@@ -740,11 +803,13 @@ class StreamHub:
         if self._stopping:
             raise RuntimeError("video encoder is stopping")
         self._cancel_idle()
-        q: asyncio.Queue[bytes] = asyncio.Queue(maxsize=3 if self.mode == "mp4" else 2)
+        q: asyncio.Queue[bytes] = asyncio.Queue(maxsize=8 if self.mode == "mp4" else 2)
+        self._init_unread[q] = True
         if self.header:
             q.put_nowait(self.header)
             if self.latest:
                 q.put_nowait(self.latest)
+            self._init_unread[q] = False
         self.subs.add(q)
         if self.task is None:
             self.task = asyncio.create_task(self._run(), name=f"dss-{self.mode}-{self.cid}")
@@ -753,6 +818,7 @@ class StreamHub:
         return q
 
     async def remove_subscriber(self, q: asyncio.Queue[bytes]) -> None:
+        self._init_unread.pop(q, None)
         if q not in self.subs:
             return
         self.subs.remove(q)
@@ -765,6 +831,10 @@ class StreamHub:
             self._stopping = True
             self.task.cancel()
 
+    def _stop_if_idle_sync(self) -> None:
+        if self.ref_count == 0:
+            self.stop()
+
     def _finished(self, task: asyncio.Task[None]) -> None:
         self._stopping = True
         self._cancel_idle()
@@ -776,17 +846,34 @@ class StreamHub:
             del _hubs[self.key]
 
     def _broadcast(self, data: bytes) -> None:
-        for q in self.subs:
-            if q.full():
-                first = q.get_nowait()
-                if first is self.header and self.header:
-                    # Init is still unread. Keep it and the newest queued GOP,
-                    # even when the incoming item is the end sentinel.
-                    q.get_nowait()
-                    newest = q.get_nowait()
-                    q.put_nowait(first)
-                    q.put_nowait(newest)
-            q.put_nowait(data)
+        for q in list(self.subs):
+            if self.mode == "mjpeg":
+                while q.full():
+                    with contextlib.suppress(asyncio.QueueEmpty):
+                        q.get_nowait()
+                with contextlib.suppress(asyncio.QueueFull):
+                    q.put_nowait(data)
+                continue
+            # MP4: never drop an unread init segment; otherwise keep at most a
+            # couple of newest media fragments so playback never lags.
+            has_init = self._init_unread.get(q, False)
+            items: list[bytes] = []
+            while not q.empty():
+                items.append(q.get_nowait())
+            keep: list[bytes] = []
+            if has_init and self.header:
+                keep.append(self.header)
+            media = [x for x in items if not (has_init and x == self.header)]
+            if not data:
+                # End sentinel: flush stale media so end is observed promptly.
+                keep.extend(media[-1:])
+                keep.append(b"")
+            else:
+                media.append(data)
+                keep.extend(media[-2:])
+            for item in keep:
+                with contextlib.suppress(asyncio.QueueFull):
+                    q.put_nowait(item)
 
     @staticmethod
     def _mp4_output(width: int, fps: int, crf: int) -> list[str]:
@@ -816,10 +903,8 @@ class StreamHub:
             w, fps, crf = {"low": (480, 8, 29), "mid": (854, 15, 27), "hd": (1280, 20, 23)}[self.quality]
 
             if self.mode == "mp4":
-                # Pure video: some DSS cameras advertise an AAC track in SDP but
-                # never send audio RTP packets (nighttime silence). MP4's muxer
-                # would then stall waiting for audio DTS; -an guarantees instant
-                # H.264 streaming and lower bandwidth.
+                # Pure video fMP4: every argument MUST be str (an int in argv makes
+                # create_subprocess_exec raise TypeError before ffmpeg even spawns).
                 cmd = [
                     ffmpeg,
                     "-threads",
@@ -830,12 +915,16 @@ class StreamHub:
                     "-rtsp_transport",
                     "tcp",
                     "-analyzeduration",
-                    "1000000",
+                    "300000",
+                    "-probesize",
+                    "65536",
                     "-i",
                     url,
                     "-an",
                     "-vf",
                     f"scale={w}:-2",
+                    "-r",
+                    str(fps),
                     "-c:v",
                     "libx264",
                     "-threads",
@@ -844,20 +933,24 @@ class StreamHub:
                     "ultrafast",
                     "-profile:v",
                     "baseline",
+                    "-pix_fmt",
+                    "yuv420p",
                     "-tune",
                     "zerolatency",
                     "-crf",
-                    crf,
+                    str(crf),
                     "-g",
-                    "15",
+                    str(fps),
                     "-keyint_min",
-                    "15",
+                    str(fps),
                     "-sc_threshold",
                     "0",
                     "-f",
                     "mp4",
                     "-movflags",
                     "+frag_keyframe+empty_moov+default_base_moof",
+                    "-flush_packets",
+                    "1",
                     "-max_muxing_queue_size",
                     "512",
                     "pipe:1",
@@ -873,7 +966,9 @@ class StreamHub:
                     "-rtsp_transport",
                     "tcp",
                     "-analyzeduration",
-                    "1500000",
+                    "300000",
+                    "-probesize",
+                    "65536",
                     "-i",
                     url,
                     "-an",
@@ -885,6 +980,7 @@ class StreamHub:
                     "5",
                     "pipe:1",
                 ]
+            cmd = [str(a) for a in cmd]
             self.proc = await asyncio.create_subprocess_exec(
                 *cmd,
                 stdout=asyncio.subprocess.PIPE,
@@ -929,51 +1025,61 @@ class StreamHub:
                     self._broadcast(jpg)
             return
 
-        # fMP4: buffer until moov parsed (ftyp + moov boxes) then segment by moof.
+        # fMP4: accumulate ftyp(+free) until moov arrives -> set self.header once and
+        # deliver init to current subscribers; then emit complete moof+mdat pairs.
         buf = bytearray()
-        header_sent = False
         deadline = time.monotonic() + 3600
-
-        def box_type(offset: int) -> tuple[int, bytes]:
-            size = struct.unpack(">I", bytes(buf[offset : offset + 4]))[0]
-            typ = bytes(buf[offset + 4 : offset + 8])
-            if size == 1 and offset + 16 <= len(buf):
-                size = struct.unpack(">Q", bytes(buf[offset + 8 : offset + 16]))[0]
-            return size, typ
+        init_acc = bytearray()
 
         while time.monotonic() < deadline:
-            # emit complete boxes
+            # Drain all complete boxes currently buffered before reading more.
             while len(buf) >= 8:
-                size, typ = box_type(0)
-                if size < 8 or size > 16 * 1024 * 1024:
+                size = struct.unpack(">I", bytes(buf[0:4]))[0]
+                typ = bytes(buf[4:8])
+                hdr_len = 8
+                if size == 1:
+                    if len(buf) < 16:
+                        break
+                    size = struct.unpack(">Q", bytes(buf[8:16]))[0]
+                    hdr_len = 16
+                if size < hdr_len or size > 16 * 1024 * 1024:
+                    # Resync to next plausible box boundary.
                     del buf[0]
                     continue
                 if len(buf) < size:
                     break
                 box = bytes(buf[:size])
                 del buf[:size]
-                if typ in (b"ftyp", b"moov"):
-                    self._emit_init_box(box, typ)
+
+                if not self.header:
+                    init_acc.extend(box)
                     if typ == b"moov":
-                        header_sent = True
-                elif typ == b"moof":
-                    # keep moof together with following mdat; handled below by concatenation
-                    self._pending_moof = getattr(self, "_pending_moof", b"") + box
-                elif typ == b"mdat":
-                    payload = getattr(self, "_pending_moof", b"") + box
-                    self._pending_moof = b""
-                    if header_sent:
-                        self._broadcast(payload)
-                else:
-                    if getattr(self, "_pending_moof", b""):
-                        self._broadcast(self._pending_moof)
-                        self._pending_moof = b""
-            chunk = await asyncio.wait_for(stdout.read(8192), timeout=25)
+                        self.header = bytes(init_acc)
+                        init_acc.clear()
+                        for q in list(self.subs):
+                            self._init_unread[q] = True
+                            with contextlib.suppress(asyncio.QueueFull):
+                                q.put_nowait(self.header)
+                elif typ in (b"moof", b"mdat"):
+                    pending = getattr(self, "_pending_moof", b"")
+                    if typ == b"moof":
+                        pending += box
+                    else:
+                        self._broadcast(pending + box)
+                        pending = b""
+                    self._pending_moof = pending
+                # Ignore other boxes after moov (they are not needed by MSE).
+
+            if len(buf) > 16 * 1024 * 1024:
+                buf.clear()
+            try:
+                chunk = await asyncio.wait_for(stdout.read(65536), timeout=25)
+            except TimeoutError:
+                # Mid-stream stall: end subscribers so WS reconnects cleanly.
+                break
             if not chunk:
                 break
             buf.extend(chunk)
-            if len(buf) > 16 * 1024 * 1024:
-                buf.clear()
 
 
 _hubs: dict[tuple[str, str, str], StreamHub] = {}
@@ -1347,24 +1453,24 @@ async def dss_ws(websocket: WebSocket, cid: str, q: str = "mid") -> None:
     hub, queue = await acquire_hub(cid, "mp4", q, settings)
 
     async def sender() -> None:
-        # Wait for the fMP4 init segment (ftyp+moov) before declaring codec.
+        # Always send init JSON + one init segment first, then pure media fragments.
+        init_chunk = hub.header
         deadline = time.monotonic() + 30.0
-        init_chunk = b""
-        while time.monotonic() < deadline:
+        while not init_chunk and time.monotonic() < deadline:
             data = await asyncio.wait_for(queue.get(), timeout=max(1.0, deadline - time.monotonic()))
             if not data:
                 with contextlib.suppress(Exception):
                     await websocket.close(code=1011)
                 return
-            if b"moov" in data[:256]:
-                init_chunk = data
-                break
-            with contextlib.suppress(Exception):
-                await websocket.send_bytes(data)
+            init_chunk = hub.header
         if not init_chunk:
             with contextlib.suppress(Exception):
                 await websocket.close(code=1011)
             return
+        hub._init_unread.pop(queue, None)
+        # Drain anything queued before init announcement (would only be header/latest).
+        while not queue.empty():
+            queue.get_nowait()
         await websocket.send_json({"type": "init", "mime": MP4_MIME})
         await websocket.send_bytes(init_chunk)
         while True:
@@ -1373,6 +1479,9 @@ async def dss_ws(websocket: WebSocket, cid: str, q: str = "mid") -> None:
                 with contextlib.suppress(Exception):
                     await websocket.close(code=1011)
                 return
+            if data == init_chunk:
+                # Never re-append init segment into an open SourceBuffer.
+                continue
             await websocket.send_bytes(data)
 
     task = asyncio.create_task(sender())

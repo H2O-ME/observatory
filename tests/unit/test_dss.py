@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+from types import SimpleNamespace
 
 import pytest
 
@@ -255,3 +256,109 @@ def test_audio_hub_broadcasts_pcm_and_closes_on_silent_stream(monkeypatch, tmp_p
         await dss_mod.close_dss(None)
 
     asyncio.run(run())
+
+
+def test_streamhub_mp4_argv_all_str_and_pumps_fmp4(monkeypatch, tmp_path) -> None:
+    """Regression: int crf in ffmpeg argv used to crash StreamHub before spawning."""
+    from observatory.console import dss as dss_mod
+
+    settings = Settings(secret_key="x" * 32, admin_password="pw", data_dir=tmp_path)
+    captured: list[list[str]] = []
+    init_box = (28).to_bytes(4, "big") + b"ftyp" + b"0" * 20
+    moov_box = (20).to_bytes(4, "big") + b"moov" + b"m" * 12
+    frag = (16).to_bytes(4, "big") + b"moof" + b"a" * 8 + (12).to_bytes(4, "big") + b"mdat" + b"z" * 4
+
+    class _FakeProc:
+        def __init__(self) -> None:
+            self.stdout = asyncio.StreamReader()
+            self.stdout.feed_data(init_box + moov_box + frag)
+            self.stdout.feed_eof()
+            self.returncode = 0
+
+        async def communicate(self) -> tuple[bytes, bytes]:
+            return b"", b""
+
+        async def wait(self) -> int:
+            return 0
+
+        def kill(self) -> None:
+            return None
+
+    async def fake_exec(*cmd, **_kw):
+        assert all(isinstance(x, str) for x in cmd), f"non-str argv element: {[x for x in cmd if not isinstance(x, str)]}"
+        captured.append(list(cmd))
+        return _FakeProc()
+
+    class _Pool:
+        async def start_video(self, cid: str) -> str:
+            return "rtsp://127.0.0.1:19100/test?token=1"
+
+    class _Bridge:
+        async def ensure(self, _s) -> None:
+            return None
+
+    monkeypatch.setattr(dss_mod, "_bridge", _Bridge())
+    monkeypatch.setattr(dss_mod, "get_pool", lambda _s: _Pool())
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_exec)
+
+    async def run() -> None:
+        hub, q = await dss_mod.acquire_hub("1000035$1$0$0", "mp4", "mid", settings)
+        hub._init_unread.pop(q, None)
+        chunks: list[bytes] = []
+        while True:
+            item = await asyncio.wait_for(q.get(), timeout=2)
+            if not item:
+                break
+            chunks.append(item)
+        blob = b"".join(chunks)
+        assert b"moov" in blob and b"mdat" in blob
+        assert captured and "-r" in captured[0] and str(15) in captured[0]
+        await hub.remove_subscriber(q)
+        hub.stop()
+
+    asyncio.run(run())
+
+
+def test_api_json_reuses_persistent_https_connection(monkeypatch, tmp_path) -> None:
+    from observatory.console import dss as dss_mod
+
+    settings = SimpleNamespace(
+        dss_api_base="https://dss-public-test.example.com",
+        dss_username="u1",
+        dss_password="p1",
+        data_dir=tmp_path,
+    )
+    client = DssClient(settings)
+    made: list[object] = []
+
+    class _Resp:
+        status = 200
+
+        def read(self) -> bytes:
+            return b'{"code": 1000, "data": {}}'
+
+    class _Conn:
+        sock = object()
+
+        def __init__(self) -> None:
+            self.requests = 0
+
+        def request(self, *_a, **_kw) -> None:
+            self.requests += 1
+
+        def getresponse(self) -> _Resp:
+            return _Resp()
+
+        def close(self) -> None:
+            self.sock = None
+
+    def fake_conn(*_a, **_kw):
+        c = _Conn()
+        made.append(c)
+        return c
+
+    monkeypatch.setattr(dss_mod.http.client, "HTTPSConnection", fake_conn)
+    for _ in range(3):
+        d = client._api_json("POST", "/admin/API/MTS/Video/StartVideo?token=t", {"a": 1}, "t")
+        assert d["code"] == 1000
+    assert len(made) == 1 and made[0].requests == 3

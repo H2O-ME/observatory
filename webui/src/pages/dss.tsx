@@ -695,7 +695,7 @@ function StreamViewer({
 
     const connect = () => {
       if (closed) return;
-      setError("正在建立视频连接…");
+      setError("正在建立低延迟连接（首次约需 5~10 秒）…");
       pending.length = 0;
       sb = null;
       gotFrame = false;
@@ -762,11 +762,13 @@ function StreamViewer({
 
     connect();
 
-    // If MSE cannot decode within 12s (or stalls >12s mid-stream), fall back to MJPEG.
+    // If MSE cannot decode within 35s (cold RTSP+encode start takes 5~12s), or
+    // stalls >20s mid-stream, fall back to MJPEG. Never abort early: a retry
+    // restarts RTSP from zero and makes first paint even slower.
     stallTimer = window.setInterval(() => {
       if (closed) return;
       const idleMs = performance.now() - lastAppend;
-      if ((!gotFrame && idleMs > 12000) || (gotFrame && idleMs > 15000)) {
+      if ((!gotFrame && idleMs > 35000) || (gotFrame && idleMs > 20000)) {
         if (!gotFrame) {
           closed = true;
           teardownSocket();
