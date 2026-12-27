@@ -254,7 +254,6 @@ def _parse_key(key_str: str) -> tuple[str, str]:
 
 
 async def _auth_relay_ws(websocket: WebSocket) -> bool:
-    from observatory.core.config import get_settings  # noqa: PLC0415
     from .settings_store import get_store  # noqa: PLC0415
 
     supplied = websocket.headers.get("x-relay-token", "")
@@ -264,7 +263,7 @@ async def _auth_relay_ws(websocket: WebSocket) -> bool:
             supplied = auth[7:].strip()
     if not supplied:
         return False
-    settings = get_settings(websocket)
+    settings = websocket.app.state.settings
     if supplied == str(settings.secret_key):
         return True
     database = getattr(websocket.app.state, "db", None)
