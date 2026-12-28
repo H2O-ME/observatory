@@ -221,10 +221,19 @@ def test_settings_specs_for_capture_backend_and_lockscreen() -> None:
 
     assert "lockscreen_capture_enabled" in AGENT_VISIBLE_KEYS
     assert "capture_backend" in AGENT_VISIBLE_KEYS
-    view = agent_view({"lockscreen_capture_enabled": True, "capture_backend": "auto", "api_key": "secret"})
-    assert view == {"lockscreen_capture_enabled": True, "capture_backend": "auto"}
+    assert "auto_unlock_enabled" in AGENT_VISIBLE_KEYS
+    view = agent_view(
+        {
+            "lockscreen_capture_enabled": True,
+            "capture_backend": "auto",
+            "auto_unlock_enabled": True,
+            "api_key": "secret",
+        }
+    )
+    assert view == {"lockscreen_capture_enabled": True, "capture_backend": "auto", "auto_unlock_enabled": True}
 
     assert norm("lockscreen_capture_enabled", True) is True
+    assert norm("auto_unlock_enabled", False) is False
     assert norm("capture_backend", "dxgi") == "dxgi"
     assert norm("capture_backend", "gdi") == "gdi"
     with pytest.raises(SettingsError):
@@ -232,4 +241,4 @@ def test_settings_specs_for_capture_backend_and_lockscreen() -> None:
 
     safe: dict[str, Any] = {"capture_backend": "bogus", "lockscreen_capture_enabled": False}
     _apply_capture_runtime_knobs(safe)
-    assert safe == {"capture_backend": "auto", "lockscreen_capture_enabled": False}
+    assert safe == {"capture_backend": "auto", "lockscreen_capture_enabled": False, "auto_unlock_enabled": True}

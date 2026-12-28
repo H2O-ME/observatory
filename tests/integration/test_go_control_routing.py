@@ -70,20 +70,23 @@ def _enroll(client, uid: str, *, version: str = "0.3.33", extra: dict | None = N
     return str(response.json()["token"])
 
 
-def _hello(uid: str, version: str = "0.3.33") -> dict:
+def _hello(uid: str, version: str = "0.3.33", capture: dict | None = None) -> dict:
+    body: dict = {
+        "agent_version": version,
+        "protocol": 3,
+        "boot_id": f"boot-{uid}",
+        "device_uid": uid,
+        "last_ack_id": "",
+        "device_time_ms": int(time.time() * 1000),
+    }
+    if capture is not None:
+        body["state"] = {"capture": capture}
     return {
         "v": 3,
         "id": f"hello-{uid}-{time.time_ns()}",
         "t": "hello",
         "ts_ms": int(time.time() * 1000),
-        "body": {
-            "agent_version": version,
-            "protocol": 3,
-            "boot_id": f"boot-{uid}",
-            "device_uid": uid,
-            "last_ack_id": "",
-            "device_time_ms": int(time.time() * 1000),
-        },
+        "body": body,
     }
 
 
@@ -321,6 +324,78 @@ def test_control_go_version_and_transport_gates(client) -> None:
     assert _link_probe(client, go2_token).status_code == 200
     detail2 = client.get(f"/api/v1/devices/{go2}", headers=_admin(client)).json()["data"]["device"]
     assert detail2["presence"]["capabilities"]["control"] is False
+
+
+def test_input_only_control_routes_to_go_when_capture_blocked(client) -> None:
+    """锁屏/安全桌面采屏受阻：画面控制降级，但仅输入解锁仍可折叠并路由到 Go。
+
+    回归：主机卡片折叠 Go 能力时把 control_input 绑定在 control 为真之下，
+    导致采屏 blocked 时 UI/授权都以为触控板模式不可用；且授权解析只按
+    control 能力找执行者，video=false 时也回退到已离线的 Python 主机行。
+    """
+
+    host = "OBS-CTL-BLOCKED"
+    go = host + "-G"
+    _enroll(client, host, version="0.3.57")
+    go_token = _enroll(client, go, version="0.3.57", extra={"agent_impl": "go", "host_uid": host})
+    go_id = _device_id(client, go)
+
+    with client.websocket_connect("/api/v1/agent/link", headers={"X-Device-Token": go_token}) as go_ws:
+        go_ws.send_json(
+            _hello(
+                go,
+                version="0.3.57",
+                capture={
+                    "state": "blocked",
+                    "reason": "采屏失败：GDI BitBlt 失败（GetLastError=5）",
+                    "sessions": 1,
+                    "workers": ["2"],
+                    "session_state": "SECURE_DESKTOP",
+                    "desktop": "Winlogon",
+                    "backend": "gdi",
+                    "session_id": 2,
+                    "error_kind": "secure_desktop",
+                },
+            )
+        )
+        assert go_ws.receive_json()["t"] == "welcome"
+
+        go_detail = None
+        for _ in range(40):
+            go_detail = client.get(f"/api/v1/devices/{go}", headers=_admin(client)).json()["data"]["device"]
+            capture = go_detail["presence"].get("capture") or {}
+            if capture.get("state") == "blocked":
+                break
+            time.sleep(0.05)
+        assert go_detail is not None
+        go_caps = go_detail["presence"]["capabilities"]
+        assert go_caps["control"] is False
+        assert go_caps["control_input"] is True, "采屏受阻不影响仅输入能力"
+
+        host_detail = client.get(f"/api/v1/devices/{host}", headers=_admin(client)).json()["data"]["device"]
+        host_caps = host_detail["presence"]["capabilities"]
+        assert host_caps["control"] is False
+        assert host_caps["control_input"] is True, "主机卡片必须折叠 Go 的仅输入能力"
+
+        video = client.post(
+            f"/api/v1/devices/{host}/control",
+            json={"confirm": True, "ttl_s": 60},
+            headers=_admin(client),
+        )
+        assert video.status_code in (400, 422), video.text
+
+        pad = client.post(
+            f"/api/v1/devices/{host}/control",
+            json={"confirm": True, "ttl_s": 60, "video": False},
+            headers=_admin(client),
+        )
+        assert pad.status_code == 200, pad.text
+        from observatory.console.control import SESSIONS
+
+        grant = SESSIONS.get(pad.json()["data"]["token"])
+        assert grant is not None
+        assert grant.video is False
+        assert grant.agent_device_id == go_id, "仅输入授权应路由到 Go 伴生行"
 
 
 def test_control_respects_host_control_enabled_switch(client) -> None:

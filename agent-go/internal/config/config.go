@@ -60,6 +60,8 @@ func DefaultSettings() map[string]any {
 		"max_width":                  1600,
 		"capture_backend":            "auto",
 		"lockscreen_capture_enabled": true,
+		// 锁屏自动空密码解锁（默认开；服务端可 per-device 关闭）。
+		"auto_unlock_enabled": true,
 		// 实时控制参数：服务端按主机设备级覆盖下发（Go 伴生继承主机 effective），
 		// 必须出现在这里，applyServerConfig 的白名单才会接收；否则 control_max_width
 		// 永远落在本地 1024，设备级覆盖对 Go 控制流不生效。

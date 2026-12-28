@@ -56,6 +56,7 @@ const GROUPS: Array<{ id: string; title: string; hint: string; icon: IconType; k
       "capture_scope",
       "lockscreen_capture_enabled",
       "capture_backend",
+      "auto_unlock_enabled",
     ],
   },
   {

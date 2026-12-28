@@ -1853,12 +1853,17 @@ export function LiveView({ device }: Props) {
     });
   };
 
-  /** 锁屏/登录界面密码：始终走 VK 序列并回车，发送后立即清空，不保存。 */
+  /** 锁屏/登录界面解锁：有密码走 VK 密码序列，无密码留空直接回车解锁；
+   *  发送后立即清空密码，不保存。 */
   const sendUnlockPassword = () => {
-    if (!unlockPassword) return;
+    if (!sessionRef.current) return;
+    if (!unlockPassword) {
+      sendKeyTap(0x0d);
+      window.setTimeout(() => sendKeyTap(0x0d), 700);
+      return;
+    }
     send({ type: "input", ev: { kind: "text", text: unlockPassword, vk: true } });
-    send({ type: "input", ev: { kind: "key", code: 0x0d, down: true } });
-    send({ type: "input", ev: { kind: "key", code: 0x0d, down: false } });
+    sendKeyTap(0x0d);
     setUnlockPassword("");
   };
 
@@ -2244,7 +2249,7 @@ export function LiveView({ device }: Props) {
         <Input
           type="password"
           autoComplete="off"
-          placeholder="远程解锁密码（仅本次发送，不保存；发送后清空）"
+          placeholder="远程解锁密码（无密码留空直接解锁；仅本次发送，不保存）"
           aria-label="远程解锁密码"
           value={unlockPassword}
           onChange={(event) => setUnlockPassword(event.target.value)}
@@ -2259,9 +2264,9 @@ export function LiveView({ device }: Props) {
           variant="outline"
           className="min-h-9"
           onClick={sendUnlockPassword}
-          disabled={!session || !unlockPassword}
+          disabled={!session}
         >
-          输入密码
+          解锁
         </Button>
       </div>
 

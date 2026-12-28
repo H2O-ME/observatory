@@ -77,7 +77,9 @@ func (a *App) applySessionSnapshot(snap session.Snapshot) bool {
 // startSessionWatcher 启动会话事件监听（锁屏/解锁/登录/注销/断开/重连 + 2s 指纹兜底）。
 func (a *App) startSessionWatcher(ctx context.Context) {
 	// 首次立即同步一次，让 hello/首轮心跳就带有正确的会话状态。
-	a.applySessionSnapshot(a.probeSessionSnapshot())
+	snap := a.probeSessionSnapshot()
+	a.applySessionSnapshot(snap)
+	a.maybeAutoUnlock(snap)
 	w := &session.Watcher{ScopeFn: a.captureScopeValue}
 	go w.Run(ctx, a.handleSessionEvent)
 }
@@ -108,6 +110,7 @@ func (a *App) handleSessionEvent(ev session.Event) {
 			a.requestHeartbeatSoon()
 		}
 	}
+	a.maybeAutoUnlock(a.probeSessionSnapshot())
 }
 
 // onControlCaptureMeta 控制流 helper 上报真实桌面/后端变化（drainStderr goroutine 调用）。

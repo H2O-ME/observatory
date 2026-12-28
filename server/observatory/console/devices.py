@@ -256,8 +256,11 @@ def _fold_owner_snapshot(
                 return True
             return feat in features
 
-        if wants("control") and effective.get("control_enabled", True) and go_caps.get("control"):
-            caps["control"] = True
+        if wants("control") and effective.get("control_enabled", True):
+            # 画面控制与仅输入（触控板/远程解锁）是两条独立能力：锁屏/安全桌面
+            # 采屏受阻时 control=false，但 control_input 仍可用，不能互相绑定。
+            if go_caps.get("control"):
+                caps["control"] = True
             if go_caps.get("control_input"):
                 caps["control_input"] = True
         if wants("files") and go_caps.get("files"):
@@ -444,7 +447,12 @@ def _go_version_at_least(agent_version: str, floor: str) -> bool:
 
 
 def _go_supports(
-    feature: str, effective: dict[str, Any], snapshot: dict[str, Any], agent_version: str
+    feature: str,
+    effective: dict[str, Any],
+    snapshot: dict[str, Any],
+    agent_version: str,
+    *,
+    capability: str | None = None,
 ) -> bool:
     floor = _GO_FEATURE_MIN_VERSION.get(feature)
     if floor and not _go_version_at_least(agent_version, floor):
@@ -460,7 +468,7 @@ def _go_supports(
         return companion_supports_update(agent_version)
     if feature == "lifecycle":
         return True
-    capability = _FEATURE_CAPABILITY.get(feature)
+    capability = capability or _FEATURE_CAPABILITY.get(feature)
     return bool(capability and (snapshot.get("capabilities") or {}).get(capability))
 
 
@@ -501,7 +509,11 @@ def _with_go_owner(companion: dict[str, Any] | None, effective: dict[str, Any]) 
 
 
 async def resolve_feature_target(
-    session: AsyncSession, device: Device, feature: str
+    session: AsyncSession,
+    device: Device,
+    feature: str,
+    *,
+    capability: str | None = None,
 ) -> tuple[Device, dict[str, Any]]:
     """Decide which device row executes *feature* for *device* (single owner).
 
@@ -510,6 +522,8 @@ async def resolve_feature_target(
     the feature (or when Python host is offline/uninstalled and ``feature``
     is a safe automatic-failover feature) AND the companion is online and
     capable. Never returns both (no fan-out), and never replays after dispatch.
+    ``capability`` overrides the feature→capability lookup (e.g. control grant
+    with ``video=false`` requires ``control_input`` only).
     """
 
     effective, snapshot = await device_state_for(session, device)
@@ -523,7 +537,13 @@ async def resolve_feature_target(
     if found is None:
         return device, snapshot
     companion, comp_effective, comp_snapshot = found
-    if not _go_supports(feature, comp_effective, comp_snapshot, str(companion.agent_version or "")):
+    if not _go_supports(
+        feature,
+        comp_effective,
+        comp_snapshot,
+        str(companion.agent_version or ""),
+        capability=capability,
+    ):
         return device, snapshot
     return companion, comp_snapshot
 

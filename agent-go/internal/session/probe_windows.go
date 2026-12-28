@@ -193,6 +193,12 @@ func sessionProcessNames(sessionID uint32) map[string]bool {
 	return out
 }
 
+// SessionProcessNames 暴露指定会话内的进程名集合（小写化），供解锁 helper
+// 判断锁屏界面（logonui.exe）与 UAC 安全桌面（consent.exe）。
+func SessionProcessNames(sessionID uint32) map[string]bool {
+	return sessionProcessNames(sessionID)
+}
+
 // Snapshot 服务侧会话/桌面状态快照（用于心跳、事件监听和抓屏目标选择）。
 type Snapshot struct {
 	SessionID    uint32 `json:"session_id"`

@@ -364,7 +364,9 @@ async def create_control_grant(
     # 默认/回退始终是 Python 主机行，Go 离线或能力位不满足时自动留在主机。
     from .devices import resolve_feature_target
 
-    target, snapshot = await resolve_feature_target(session, device, "control")
+    target, snapshot = await resolve_feature_target(
+        session, device, "control", capability="control" if video else "control_input"
+    )
     capabilities = snapshot.get("capabilities", {})
     if not capabilities.get("control" if video else "control_input"):
         if not video:

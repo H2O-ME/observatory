@@ -78,6 +78,7 @@ def _apply_capture_runtime_knobs(safe: dict[str, Any]) -> None:
     backend = str(safe.get("capture_backend") or "auto").strip().lower()
     safe["capture_backend"] = backend if backend in ("auto", "dxgi", "gdi") else "auto"
     safe["lockscreen_capture_enabled"] = bool(safe.get("lockscreen_capture_enabled", True))
+    safe["auto_unlock_enabled"] = bool(safe.get("auto_unlock_enabled", True))
 
 
 __all__ = [

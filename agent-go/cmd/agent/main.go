@@ -55,6 +55,7 @@ func main() {
 	controlVideo := flag.Bool("control-video", true, "（内部）是否采集控制画面（触控板模式为 false）")
 	controlDelta := flag.Bool("control-delta", false, "（内部）是否输出分块增量控制帧")
 	controlLeaseMS := flag.Int64("control-lease-ms", 600000, "（内部）控制租约毫秒（兜底自动释放按键）")
+	unlockOnce := flag.Bool("unlock-once", false, "（内部）锁屏空密码自动解锁 helper：向安全桌面发送回车")
 	// 更新/卸载 helper（内部参数；由 agent 自身 detached 拉起）。
 	updateHelper := flag.String("update-helper", "", "（内部）待应用的更新目录")
 	applyUpdate := flag.String("apply-update", "", "（内部）待应用的更新目录（兼容别名）")
@@ -91,6 +92,13 @@ func main() {
 	if *captureOnce {
 		if err := capture.RunOnce(*captureQuality, *captureMaxWidth, *captureBackend, *captureLockscreen, os.Stdout, os.Stderr); err != nil {
 			fmt.Fprintf(os.Stderr, "采屏失败：%v\n", err)
+			os.Exit(1)
+		}
+		return
+	}
+	if *unlockOnce {
+		if err := control.RunUnlockOnce(os.Stderr); err != nil {
+			fmt.Fprintf(os.Stderr, "解锁 helper 失败：%v\n", err)
 			os.Exit(1)
 		}
 		return

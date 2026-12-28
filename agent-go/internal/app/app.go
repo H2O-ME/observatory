@@ -34,7 +34,7 @@ import (
 )
 
 // FALLBACK_VERSION 与 Python version.py 保持一致；正常取 exe 旁的 VERSION 文件。
-const FALLBACK_VERSION = "0.3.57"
+const FALLBACK_VERSION = "0.3.58"
 
 var versionRE = regexp.MustCompile(`^\d+\.\d+\.\d+$`)
 
@@ -103,6 +103,12 @@ type App struct {
 	captureBackend atomic.Value
 	// lockscreenCapture atomic.Bool：lockscreen_capture_enabled（默认 true）。
 	lockscreenCapture atomic.Bool
+	// autoUnlock atomic.Bool：auto_unlock_enabled（默认 true，锁屏自动空密码解锁）。
+	autoUnlock atomic.Bool
+	// autoUnlockMu/autoUnlockKey/autoUnlockRunning 保证一次锁屏只尝试一次。
+	autoUnlockMu      sync.Mutex
+	autoUnlockKey     string
+	autoUnlockRunning bool
 	// localSession 是否 console 本地调试模式（采屏与状态探针在当前会话执行）。
 	localSession bool
 	// liveControlMeta 控制流 helper 最近一次上报的真实采集元数据。
@@ -175,6 +181,7 @@ func Build(console bool) (*App, error) {
 	backendInit, _ := cfg.Settings["capture_backend"].(string)
 	a.captureBackend.Store(capture.NormalizeBackend(backendInit))
 	a.lockscreenCapture.Store(settingBoolDefault(cfg.Settings, "lockscreen_capture_enabled", true))
+	a.autoUnlock.Store(settingBoolDefault(cfg.Settings, "auto_unlock_enabled", true))
 	a.localSession = console
 
 	// 采屏 helper：console 模式在当前会话直接起子进程；服务模式跨会话拉进
@@ -721,6 +728,11 @@ func (a *App) applyServerConfigLocked(raw map[string]any) bool {
 			a.captureBackend.Store(capture.NormalizeBackend(bv))
 		}
 		a.lockscreenCapture.Store(settingBoolDefault(a.Config.Settings, "lockscreen_capture_enabled", true))
+		prevAutoUnlock := a.autoUnlock.Swap(settingBoolDefault(a.Config.Settings, "auto_unlock_enabled", true))
+		if a.autoUnlock.Load() && !prevAutoUnlock {
+			// 设置从关改开时若设备当前正锁屏，立即补一次自动解锁检查。
+			go a.checkAutoUnlock()
+		}
 		if wasControlEnabled && !a.Config.ControlEnabled() && a.controlMgr != nil {
 			// 管理员关闭实时控制：进行中的会话必须立刻结束（服务端同时撤销
 			// grant 并关闭观看端；这里是受控端自己的纵深防御）。

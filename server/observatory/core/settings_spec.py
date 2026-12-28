@@ -57,6 +57,14 @@ SPECS: dict[str, Spec] = {
         per_device=True,
         description="桌面采集后端（auto=DXGI 优先自动回退 GDI；锁屏/登录界面固定走安全桌面采集）",
     ),
+    # 锁屏自动空密码解锁（0.3.58 起 Go 受控端消费）：默认开启，可全局/单设备关闭；
+    # 关闭后仍可通过实时控制的触控板模式手动解锁（有密码输密码，无密码留空）。
+    "auto_unlock_enabled": Spec(
+        "bool",
+        True,
+        per_device=True,
+        description="锁屏时自动发送空密码解锁（关闭后仍可手动解锁）",
+    ),
     # ---- transport ---------------------------------------------------------
     "poll_interval_s": Spec("int", 5, 2, 120, per_device=True, description="轮询间隔（秒）"),
     "transport_reprobe_s": Spec("int", 120, 30, 3600, per_device=True, description="向上探测间隔（秒）"),
