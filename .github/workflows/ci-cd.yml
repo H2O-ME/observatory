@@ -345,7 +345,7 @@ jobs:
       (needs.build-agent-go.result == 'success' || needs.build-agent-go.result == 'skipped') &&
       (needs.gate-go.result == 'success' || needs.gate-go.result == 'skipped')
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
       - name: 写入部署密钥
@@ -389,15 +389,50 @@ jobs:
           AGENT_CHANGED: ${{ needs.changes.outputs.agent }}
         run: |
           set -euo pipefail
+          IMG="ghcr.io/h2o-me/observatory:${{ github.sha }}"
           ssh_base=(-i "$HOME/obs_deploy_key" -p "$OBS_DEPLOY_PORT" \
             -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new \
-            -o ConnectTimeout=15 -o ServerAliveInterval=15)
+            -o ConnectTimeout=15 -o ServerAliveInterval=15 -o ServerAliveCountMax=4)
+          TARGET="$OBS_DEPLOY_USER@$OBS_DEPLOY_HOST"
+
+          # 先用 5s 预检服务器到 ghcr.io 的 HTTPS 可达性（返回 401 也算通，curl 不带 -f 时 exit 0）；
+          # 机房出境路由阻断 ghcr.io 时不再白等 3 次长超时，直接进入 SSH 镜像直传通道。
+          echo "预检服务器直连 ghcr.io..."
+          ghcr_ok=0
+          if ssh "${ssh_base[@]}" "$TARGET" \
+            "curl -4 -s -o /dev/null --connect-timeout 4 --max-time 5 https://ghcr.io/v2/"; then
+            ghcr_ok=1
+            echo "服务器可达 ghcr.io，走常规在线拉取部署"
+          else
+            echo "服务器当前不可达 ghcr.io，切换到 CI 预拉镜像 + SSH docker save/load 直传通道"
+          fi
+
+          if [[ "$ghcr_ok" == "1" ]]; then
+            for attempt in 1 2 3; do
+              if ssh "${ssh_base[@]}" "$TARGET" \
+                "bash /opt/observatory/deploy/pull-and-restart.sh ${{ github.sha }} $AGENT_CHANGED"; then
+                exit 0
+              fi
+              echo "部署脚本失败（第 $attempt/3 次）" >&2
+              sleep 10
+            done
+            echo "常规在线拉取连续失败，降级尝试 SSH 镜像直传通道" >&2
+          fi
+
+          # 直传通道：CI runner 本地拉镜像后流式 gzip 经 SSH 送进香港机 docker load（docker load 完整读流校验后才打 tag，
+          # 传输中断不会污染本地镜像 tag），随后仍由官方 pull-and-restart.sh 执行快照/切换/健康检查/失败回滚。
           for attempt in 1 2 3; do
-            if ssh "${ssh_base[@]}" "$OBS_DEPLOY_USER@$OBS_DEPLOY_HOST" \
-              "bash /opt/observatory/deploy/pull-and-restart.sh ${{ github.sha }} $AGENT_CHANGED"; then
-              exit 0
+            echo "=== 镜像直传尝试 $attempt/3 ==="
+            ok=1
+            docker pull "$IMG" || ok=0
+            if [[ "$ok" == "1" ]]; then
+              docker save "$IMG" | gzip -1 | ssh "${ssh_base[@]}" "$TARGET" "set -o pipefail; gunzip | docker load" || ok=0
             fi
-            echo "部署脚本失败（第 $attempt/3 次）" >&2
+            if [[ "$ok" == "1" ]]; then
+              ssh "${ssh_base[@]}" "$TARGET" \
+                "OBS_SKIP_PULL=1 bash /opt/observatory/deploy/pull-and-restart.sh ${{ github.sha }} $AGENT_CHANGED" && exit 0
+            fi
+            echo "直传部署失败（第 $attempt/3 次）" >&2
             sleep 10
           done
           exit 1

@@ -89,9 +89,15 @@ if ! docker exec observatory-api test -s /data/.pre-deploy.db; then
   echo "WARN: /data/.pre-deploy.db 不存在或为空（回滚时请改用 /data/backups/pre-migrate-*.db）" >&2
 fi
 
-# 2) 拉镜像 + 切换（香港→ghcr 满速；构建不发生在本机）
+# 2) 拉镜像 + 切换（默认香港→ghcr 拉取；OBS_SKIP_PULL=1 表示 CI 已通过 docker load 预置本地镜像，
+#    用于香港机出境到 ghcr.io 路由被机房清洗/攻击阻断时的直传兜底，后续健康检查与回滚逻辑完全不变）
 export OBS_IMAGE_TAG="ghcr.io/h2o-me/observatory:${SHA}"
-compose pull --quiet
+if [[ "${OBS_SKIP_PULL:-}" == "1" ]]; then
+  echo "OBS_SKIP_PULL=1: 使用本地已预置镜像 ${OBS_IMAGE_TAG}（跳过 compose pull）"
+  docker image inspect "$OBS_IMAGE_TAG" >/dev/null
+else
+  compose pull --quiet
+fi
 compose up -d --no-build
 
 # 3) 健康验证（容器内直连，绕过反代/HostSplit 网络位形；容忍一次性 DB 迁移，最长 6 分钟）
