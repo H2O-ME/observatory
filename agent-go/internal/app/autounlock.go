@@ -4,6 +4,7 @@
 package app
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"log"
@@ -37,14 +38,13 @@ func shouldAutoUnlock(snap session.Snapshot, enabled bool) bool {
 // 回车由 --unlock-once helper 内的 logonui/consent 守卫二次确认。
 func (a *App) maybeAutoUnlock(snap session.Snapshot) {
 	enabled := a.autoUnlock.Load()
-	trigger := shouldAutoUnlock(snap, enabled)
+	trigger := false
 	sessionID := snap.SessionID
 	state := snap.SessionState
 	desktop := snap.Desktop
-	trustedActive := snap.UserSession && snap.SessionID != 0 &&
-		snap.SessionState == session.StateActive &&
-		strings.EqualFold(snap.Desktop, session.DefaultDesktop)
-	if !trigger && enabled && !trustedActive && a.captureEngine != nil {
+	// 采集健康里的真实输入桌面（Winlogon）优先：RDP 断开会话上
+	// WTS 快照可能误报 Active/Default，但 helper 抓屏元数据仍能看到锁屏桌面。
+	if enabled && a.captureEngine != nil {
 		if h := a.captureEngine.Health(); h.SessionID > 0 &&
 			h.Desktop != "" && !strings.EqualFold(h.Desktop, session.DefaultDesktop) {
 			trigger = true
@@ -52,6 +52,9 @@ func (a *App) maybeAutoUnlock(snap session.Snapshot) {
 			state = h.SessionState
 			desktop = h.Desktop
 		}
+	}
+	if !trigger && enabled && shouldAutoUnlock(snap, enabled) {
+		trigger = true
 	}
 	if !trigger {
 		a.autoUnlockMu.Lock()
@@ -77,6 +80,23 @@ func (a *App) checkAutoUnlock() {
 		return
 	}
 	a.maybeAutoUnlock(a.probeSessionSnapshot())
+}
+
+// autoUnlockLoop 2s 周期兜底：启动时首帧采集尚未产出元数据、锁屏后 WTS
+// 事件缺失或快照 Desktop 失真的场景（RDP 断开会话）也能在看采集健康后触发。
+func (a *App) autoUnlockLoop(ctx context.Context) {
+	ticker := time.NewTicker(2 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			if a.autoUnlock.Load() {
+				a.maybeAutoUnlock(a.probeSessionSnapshot())
+			}
+		}
+	}
 }
 
 // runAutoUnlock 跨会话启动 --unlock-once helper 并记录结果。
