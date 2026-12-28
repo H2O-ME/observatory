@@ -19,6 +19,7 @@ import logging
 from dataclasses import dataclass, field
 from typing import Any, Mapping
 
+from .core.capture_health import clean_capture_extra
 from .core.clock import Clock, SYSTEM_CLOCK
 from .core.config import Settings, can_self_update, is_newer, parse_version
 from .core.log import log_event
@@ -37,7 +38,9 @@ TRANSPORT_WS = "ws"
 TRANSPORT_POLL = "poll"
 TRANSPORT_NONE = "none"
 
-_CAPTURE_BLOCKING_STATES = frozenset({"blocked", "no_session"})
+# locked 仅指「锁屏画面采集已被策略关闭」（state=locked）；正常采到锁屏/登录界面画面时
+# Go 受控端上报 state="ok" + session_state="LOCKED"/"LOGON_UI"，能力位照常开放。
+_CAPTURE_BLOCKING_STATES = frozenset({"blocked", "no_session", "locked"})
 
 #: 触控板（仅输入、不传画面）从 0.3.29 起受控端才支持；旧版会忽略 video
 #: 标志继续采屏上行，因此不能向他们开放这个模式。
@@ -151,6 +154,7 @@ def _effective_capture(capture: Mapping[str, Any] | None, settings: Settings, no
         "sessions": sessions,
         "workers": workers,
         "at_ms": reported,
+        **clean_capture_extra(capture),
     }
 
 
@@ -212,8 +216,11 @@ class PresenceContext:
                 detail = str(capture.get("reason") or "")
                 if capture_state == "no_session":
                     reason = detail or "没有已登录的交互式桌面，无法采集屏幕"
+                elif capture_state == "locked":
+                    reason = detail or "桌面已锁屏且未开启锁屏画面采集（仍可仅输入远程解锁）"
                 else:
-                    reason = f"采屏进程未运行：{detail}" if detail else "采屏进程未运行"
+                    # blocked 表示采集持续失败（如 BitBlt 失败），不代表采屏进程不在运行。
+                    reason = detail or "屏幕采集暂时失败（受控端自动重试中）"
                 capabilities = {**capabilities, "screenshot": False, "control": False}
 
         age_ms = max(0, now - last_seen) if last_seen else None
@@ -286,6 +293,15 @@ class PresenceContext:
         return is_newer(latest, state.agent_version or "")
 
 
+def _lockscreen_policy_allows(device: DeviceState, capture: Mapping[str, Any] | None) -> bool:
+    """锁屏/登录界面采集策略闸：关闭时不放画面（截图/视频），但不影响仅输入远程解锁。"""
+
+    if capture is None or bool((device.settings or {}).get("lockscreen_capture_enabled", True)):
+        return True
+    session_state = str(capture.get("session_state") or "").upper()
+    return session_state not in {"LOCKED", "LOGON_UI"}
+
+
 def _capabilities(
     state: str,
     transport: str,
@@ -311,10 +327,10 @@ def _capabilities(
             and _version_at_least(device.agent_version, GO_CONTROL_SINCE)
         )
         return {
-            "control": control_ready and capture_ok,
+            "control": control_ready and capture_ok and _lockscreen_policy_allows(device, capture),
             "control_input": control_ready and session_ok,
             "files": active and _version_at_least(device.agent_version, GO_FILES_SINCE),
-            "screenshot": screenshot_ready and capture_ok,
+            "screenshot": screenshot_ready and capture_ok and _lockscreen_policy_allows(device, capture),
             "timeline": screenshot_ready,
             "update": (
                 active
@@ -332,7 +348,13 @@ def _capabilities(
     session_ok = active and capture_state != "no_session"
     update_owned_by_go = "update" in go_features((device.settings or {}).get("go_features", ""))
     return {
-        "control": active and transport == TRANSPORT_WS and control_enabled and capture_ok,
+        "control": (
+            active
+            and transport == TRANSPORT_WS
+            and control_enabled
+            and capture_ok
+            and _lockscreen_policy_allows(device, capture)
+        ),
         "control_input": (
             active
             and transport == TRANSPORT_WS
@@ -341,7 +363,7 @@ def _capabilities(
             and _supports_input_only(device.agent_version)
         ),
         "files": active,
-        "screenshot": capture_ok,
+        "screenshot": capture_ok and _lockscreen_policy_allows(device, capture),
         "timeline": True,
         "update": (
             active

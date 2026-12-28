@@ -58,6 +58,7 @@ from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from ..core.capture_health import clean_capture_extra
 from ..core.clock import now_ms
 from ..core.config import resolve_version
 from ..core.crypto import DEVICE_TOKEN_HEADER, device_token_hash, new_device_token
@@ -202,6 +203,7 @@ def _clean_capture(raw: Any) -> dict[str, Any] | None:
         "workers": workers,
         "sessions": sessions,
         "at_ms": at_ms,
+        **clean_capture_extra(raw),
     }
 
 

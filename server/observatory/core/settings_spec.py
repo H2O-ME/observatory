@@ -41,6 +41,22 @@ SPECS: dict[str, Spec] = {
     "max_width": Spec("int", 1600, 320, 3840, per_device=True, description="最长边像素"),
     "thumb_width": Spec("int", 320, 96, 640, per_device=True, description="缩略图宽度"),
     "capture_scope": Spec("choice", "session", choices=("session", "console"), per_device=True, description="采集目标会话"),
+    # 锁屏/登录界面采集与后端选择（0.3.56 起，Go 受控端消费；Python 受控端按白名单忽略未知键）。
+    # 默认开启锁屏画面采集（用户决策：锁屏/登录界面也能看画面并远程解锁）；关闭时仅停用锁屏采屏，
+    # 仍保留仅输入（control_input）远程解锁与 exec/文件能力。
+    "lockscreen_capture_enabled": Spec(
+        "bool",
+        True,
+        per_device=True,
+        description="锁屏/登录界面画面采集（关闭后锁屏时仍可仅输入远程解锁）",
+    ),
+    "capture_backend": Spec(
+        "choice",
+        "auto",
+        choices=("auto", "dxgi", "gdi"),
+        per_device=True,
+        description="桌面采集后端（auto=DXGI 优先自动回退 GDI；锁屏/登录界面固定走安全桌面采集）",
+    ),
     # ---- transport ---------------------------------------------------------
     "poll_interval_s": Spec("int", 5, 2, 120, per_device=True, description="轮询间隔（秒）"),
     "transport_reprobe_s": Spec("int", 120, 30, 3600, per_device=True, description="向上探测间隔（秒）"),

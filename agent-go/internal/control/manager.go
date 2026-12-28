@@ -44,6 +44,13 @@ type Options struct {
 	OnSessionChange func(active, video bool)
 	// Scope 返回 capture_scope（"session"/"console"）；nil 或空串默认 session。
 	Scope func() string
+	// Backend 返回 capture_backend（auto/dxgi/gdi）；nil 默认 auto。
+	Backend func() string
+	// LockscreenEnabled 返回 lockscreen_capture_enabled；nil 默认开启。
+	LockscreenEnabled func() bool
+	// OnCaptureMeta 控制 helper 上报真实采集元数据（桌面切换/锁屏状态/后端）时回调。
+	// 在 drainStderr goroutine 调用，必须非阻塞。
+	OnCaptureMeta func(meta capture.CaptureMeta)
 	// Launch 旧版启动器（单测注入兼容）。LaunchScope 非空时优先调用 LaunchScope。
 	Launch Launch
 	// LaunchScope 带 capture_scope 的启动器；未显式设置时默认走
@@ -132,6 +139,21 @@ type activeSession struct {
 	// （start 缺 quality/fps 时）。只被 readFrames goroutine 读写。
 	fps int
 	abr *abrState
+
+	errMu       sync.Mutex
+	lastErrLine string
+}
+
+func (s *activeSession) setLastErr(line string) {
+	s.errMu.Lock()
+	s.lastErrLine = line
+	s.errMu.Unlock()
+}
+
+func (s *activeSession) getLastErr() string {
+	s.errMu.Lock()
+	defer s.errMu.Unlock()
+	return s.lastErrLine
 }
 
 // Manager 单设备控制会话管理器；一台设备任一时刻最多一个 helper/一个会话令牌。
@@ -269,21 +291,24 @@ func (m *Manager) Run(ctx context.Context) {
 
 // helperOptions start 信封 → helper 启动参数（全部带上下限钳制）。
 type helperOptions struct {
-	FPS      int
-	Quality  int
-	MaxWidth int
-	Video    bool
-	LeaseMS  int64
-	Delta    bool
+	FPS        int
+	Quality    int
+	MaxWidth   int
+	Video      bool
+	LeaseMS    int64
+	Delta      bool
+	Backend    string
+	Lockscreen bool
 }
 
 func parseStart(body map[string]any, maxWidth func() int) helperOptions {
 	opts := helperOptions{
-		FPS:     clampInt(toInt(body["fps"]), 8, 1, 15),
-		Quality: clampInt(toInt(body["quality"]), 40, 20, 95),
-		Video:   true,
-		LeaseMS: int64(toFloat(body["lease_ms"])),
-		Delta:   toBool(body["delta"]),
+		FPS:        clampInt(toInt(body["fps"]), 8, 1, 15),
+		Quality:    clampInt(toInt(body["quality"]), 40, 20, 95),
+		Video:      true,
+		LeaseMS:    int64(toFloat(body["lease_ms"])),
+		Delta:      toBool(body["delta"]),
+		Lockscreen: true,
 	}
 	if raw, ok := body["video"]; ok {
 		opts.Video = toBool(raw)
@@ -309,8 +334,14 @@ func parseStart(body map[string]any, maxWidth func() int) helperOptions {
 }
 
 func (o helperOptions) args() []string {
+	backend := o.Backend
+	if backend == "" {
+		backend = "auto"
+	}
 	return []string{
 		"--control-helper",
+		"--capture-backend", backend,
+		"--capture-lockscreen=" + strconv.FormatBool(o.Lockscreen),
 		"--control-fps", strconv.Itoa(o.FPS),
 		"--control-quality", strconv.Itoa(o.Quality),
 		"--control-max-width", strconv.Itoa(o.MaxWidth),
@@ -362,6 +393,13 @@ func (m *Manager) start(ctx context.Context, token string, body map[string]any) 
 	}
 
 	opts := parseStart(body, m.opts.MaxWidth)
+	opts.Lockscreen = true
+	if m.opts.LockscreenEnabled != nil {
+		opts.Lockscreen = m.opts.LockscreenEnabled()
+	}
+	if m.opts.Backend != nil {
+		opts.Backend = m.opts.Backend()
+	}
 	proc, err := m.launchHelper(opts.args())
 	if err != nil {
 		log.Printf("启动控制 helper 失败: %v", err)
@@ -489,7 +527,34 @@ func (m *Manager) handleInternal(ev internalEvent) {
 	if sess == nil || sess.proc != ev.proc {
 		return // 旧会话的迟到通知
 	}
+	// helper 因采集错误退出（stderr 有 capture frame failed / capture fatal 记录）：
+	// 把具体原因经 control_failed 报给控制台，不再只丢一个笼统的 helper_exited；
+	// 其余退出（被 Kill、用户注销、正常 EOF、无采集错误记录）保持原有 control_ended(helper_exited)。
+	if ev.kind == "helper_exited" && sess.getLastErr() != "" {
+		reason := captureFailureSummary(sess.getLastErr(), sess.proc.Err())
+		m.fail(sess.token, reason)
+		m.stopCurrent(ev.kind, false)
+		return
+	}
 	m.stopCurrent(ev.kind, true)
+}
+
+// captureFailureSummary 把 stderr 的原始错误行压成观看端可读的短原因（≤50 字符）。
+func captureFailureSummary(errLine string, procErr error) string {
+	msg := strings.TrimSpace(errLine)
+	if msg == "" && procErr != nil {
+		msg = procErr.Error()
+	}
+	msg = strings.TrimPrefix(msg, "capture frame failed: ")
+	msg = strings.TrimPrefix(msg, "capture fatal: ")
+	if msg == "" {
+		return "实时控制采屏进程异常退出"
+	}
+	runes := []rune(msg)
+	if len(runes) > 50 {
+		runes = runes[:50]
+	}
+	return string(runes)
 }
 
 func (m *Manager) handleInput(body map[string]any) {
@@ -679,9 +744,23 @@ func (m *Manager) drainStderr(sess *activeSession) {
 	scanner := bufio.NewScanner(sess.proc.Stderr)
 	scanner.Buffer(make([]byte, 16*1024), 256*1024)
 	for scanner.Scan() {
-		if line := scanner.Text(); line != "" {
-			log.Printf("control[%s] %s", shortToken(sess.token), line)
+		line := strings.TrimSpace(scanner.Text())
+		if line == "" {
+			continue
 		}
+		if strings.HasPrefix(line, capture.CtrlMetaPrefix) {
+			var meta capture.CaptureMeta
+			if capture.ParseMetaLine(line, capture.CtrlMetaPrefix, &meta) {
+				if m.opts.OnCaptureMeta != nil {
+					m.opts.OnCaptureMeta(meta)
+				}
+			}
+			continue
+		}
+		if strings.HasPrefix(line, "capture frame failed:") || strings.HasPrefix(line, "capture fatal:") {
+			sess.setLastErr(line)
+		}
+		log.Printf("control[%s] %s", shortToken(sess.token), line)
 	}
 }
 

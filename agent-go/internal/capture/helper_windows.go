@@ -8,11 +8,7 @@ package capture
 
 import (
 	"fmt"
-	"image"
-	"image/jpeg"
 	"io"
-	"math"
-	"unsafe"
 
 	"golang.org/x/sys/windows"
 )
@@ -28,7 +24,10 @@ const (
 	biRGB        = 0
 	dibRGBColors = 0
 	srcCopy      = 0x00CC0020
-	colorOnColor = 3
+	// captureBlt = CAPTUREBLT (0x40000000)：分层窗口（锁屏 UI、LogonUI 提示等）必需。
+	captureBlt        = 0x40000000
+	srcCopyCaptureBlt = srcCopy | captureBlt
+	colorOnColor      = 3
 )
 
 var (
@@ -70,114 +69,23 @@ type bitmapInfo struct {
 	Colors uint32
 }
 
-// RunOnce 抓取主屏/虚拟屏并 JPEG 写到 out。在交互式用户会话内执行。
-func RunOnce(quality, maxWidth int, out io.Writer) error {
-	// 进程级 DPI 感知：不设置时高分屏只能采到 1x 缩放后的模糊桌面。
-	// -4 = DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2；旧系统退回 SetProcessDPIAware。
-	if r, _, _ := procSetProcessDpiAwarenessContext.Call(^uintptr(3)); r == 0 {
-		_, _, _ = procSetProcessDPIAware.Call()
-	}
+// RunOnce 在会话内抓一帧 JPEG 写到 out：Default 桌面优先 DXGI（失败回退 GDI），
+// 锁屏/登录界面等 Winlogon 安全桌面切到该输入桌面后用 GDI+CAPTUREBLT 采集。
+// 元数据通过 metaWriter 以 OnceMetaPrefix 行输出（通常为 stderr）。
+func RunOnce(quality, maxWidth int, backend string, lockscreenEnabled bool, out, metaWriter io.Writer) error {
+	EnableDPIAwareness()
+	u := NewUnifiedCapturer(backend, lockscreenEnabled)
+	defer u.Close()
 
-	srcW := int(getSystemMetrics(smCxVirtualScreen))
-	srcH := int(getSystemMetrics(smCyVirtualScreen))
-	srcX := int32(getSystemMetrics(smXVirtualScreen))
-	srcY := int32(getSystemMetrics(smYVirtualScreen))
-	if srcW <= 0 || srcH <= 0 {
-		srcW = int(getSystemMetrics(smCxScreen))
-		srcH = int(getSystemMetrics(smCyScreen))
-		srcX, srcY = 0, 0
+	data, meta, err := u.CaptureJPEG(quality, maxWidth, 1000)
+	if metaWriter != nil && (meta.Desktop != "" || err == nil) {
+		fmt.Fprintln(metaWriter, FormatMetaLine(OnceMetaPrefix, meta))
 	}
-	if srcW <= 0 || srcH <= 0 {
-		return fmt.Errorf("无法获取桌面分辨率（%dx%d）", srcW, srcH)
+	if err != nil {
+		return err
 	}
-
-	dstW, dstH := srcW, srcH
-	if maxWidth > 0 && srcW > maxWidth {
-		dstW = maxWidth
-		dstH = int(math.Round(float64(srcH) * float64(maxWidth) / float64(srcW)))
-		if dstH < 1 {
-			dstH = 1
-		}
-	}
-
-	srcDC, _, _ := procGetDC.Call(0)
-	if srcDC == 0 {
-		return fmt.Errorf("GetDC 失败")
-	}
-	defer procReleaseDC.Call(0, srcDC)
-
-	memDC, _, _ := procCreateCompatibleDC.Call(srcDC)
-	if memDC == 0 {
-		return fmt.Errorf("CreateCompatibleDC 失败")
-	}
-	defer procDeleteDC.Call(memDC)
-
-	info := bitmapInfo{Header: bitmapInfoHeader{
-		Size:        uint32(unsafe.Sizeof(bitmapInfoHeader{})),
-		Width:       int32(dstW),
-		Height:      -int32(dstH), // 负高度 = top-down DIB
-		Planes:      1,
-		BitCount:    32,
-		Compression: biRGB,
-	}}
-	var bits unsafe.Pointer
-	hbmp, _, _ := procCreateDIBSection.Call(
-		memDC,
-		uintptr(unsafe.Pointer(&info)),
-		dibRGBColors,
-		uintptr(unsafe.Pointer(&bits)),
-		0,
-		0,
-	)
-	if hbmp == 0 || bits == nil {
-		return fmt.Errorf("CreateDIBSection 失败")
-	}
-	defer procDeleteObject.Call(hbmp)
-
-	old, _, _ := procSelectObject.Call(memDC, hbmp)
-	if old != 0 {
-		defer procSelectObject.Call(memDC, old)
-	}
-
-	var ok uintptr
-	if dstW != srcW || dstH != srcH {
-		procSetStretchBltMode.Call(memDC, colorOnColor)
-		ok, _, _ = procStretchBlt.Call(
-			memDC, 0, 0, uintptr(dstW), uintptr(dstH),
-			srcDC,
-			uintptr(uint32(srcX)), uintptr(uint32(srcY)),
-			uintptr(srcW), uintptr(srcH),
-			srcCopy,
-		)
-	} else {
-		ok, _, _ = procBitBlt.Call(
-			memDC, 0, 0, uintptr(dstW), uintptr(dstH),
-			srcDC,
-			uintptr(uint32(srcX)), uintptr(uint32(srcY)),
-			srcCopy,
-		)
-	}
-	if ok == 0 {
-		return fmt.Errorf("BitBlt/StretchBlt 失败（桌面可能处于锁屏或安全桌面）")
-	}
-
-	if dstW > 16384 || dstH > 16384 || dstW*dstH > 64*1024*1024 {
-		return fmt.Errorf("桌面尺寸异常（%dx%d）", dstW, dstH)
-	}
-	raw := unsafe.Slice((*byte)(bits), dstW*dstH*4)
-	img := image.NewRGBA(image.Rect(0, 0, dstW, dstH))
-	for i := 0; i < dstW*dstH; i++ {
-		off := i * 4
-		// DIB 是 BGRA；image/jpeg 通过 RGBA() 取像素，alpha=0 会被当成
-		// 预乘透明变成全黑，因此必须显式写 255。
-		img.Pix[off+0] = raw[off+2]
-		img.Pix[off+1] = raw[off+1]
-		img.Pix[off+2] = raw[off+0]
-		img.Pix[off+3] = 255
-	}
-	quality = clampInt(quality, MinJPEGQuality, MaxJPEGQuality)
-	if err := jpeg.Encode(out, img, &jpeg.Options{Quality: quality}); err != nil {
-		return fmt.Errorf("JPEG 编码失败: %w", err)
+	if _, err := out.Write(data); err != nil {
+		return fmt.Errorf("写出 JPEG 失败: %w", err)
 	}
 	return nil
 }

@@ -171,6 +171,10 @@ func TestParseStartClamps(t *testing.T) {
 	if args[0] != "--control-helper" || args[len(args)-1] != "3600000" {
 		t.Fatalf("helper 参数不对: %v", args)
 	}
+	joined := strings.Join(args, " ")
+	if !strings.Contains(joined, "--capture-backend auto") || !strings.Contains(joined, "--capture-lockscreen=true") {
+		t.Fatalf("helper 缺省采集后端/锁屏参数不对: %s", joined)
+	}
 }
 
 // 过期会话的 stop 不能冲掉槽里另一个令牌的 start；同令牌的 stop 则作废它。

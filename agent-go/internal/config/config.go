@@ -44,20 +44,22 @@ var secretKeySubstrings = []string{"archive_token", "secret_key", "password", "g
 // go_features 归属明确下发 true 才启动周期采集，避免开机到 welcome 之间抢采。
 func DefaultSettings() map[string]any {
 	return map[string]any{
-		"heartbeat_interval_s":     20,
-		"poll_interval_s":          5,
-		"transport_reprobe_s":      120,
-		"exec_enabled":             false,
-		"auto_update":              true,
-		"file_write_enabled":       true,
-		"file_upload_max_mb":       512,
-		"capture_enabled":          false,
-		"capture_interval_s":       30,
-		"capture_on_change_only":   false,
-		"capture_change_threshold": 8,
-		"capture_scope":            "session",
-		"jpeg_quality":             72,
-		"max_width":                1600,
+		"heartbeat_interval_s":       20,
+		"poll_interval_s":            5,
+		"transport_reprobe_s":        120,
+		"exec_enabled":               false,
+		"auto_update":                true,
+		"file_write_enabled":         true,
+		"file_upload_max_mb":         512,
+		"capture_enabled":            false,
+		"capture_interval_s":         30,
+		"capture_on_change_only":     false,
+		"capture_change_threshold":   8,
+		"capture_scope":              "session",
+		"jpeg_quality":               72,
+		"max_width":                  1600,
+		"capture_backend":            "auto",
+		"lockscreen_capture_enabled": true,
 		// 实时控制参数：服务端按主机设备级覆盖下发（Go 伴生继承主机 effective），
 		// 必须出现在这里，applyServerConfig 的白名单才会接收；否则 control_max_width
 		// 永远落在本地 1024，设备级覆盖对 Go 控制流不生效。

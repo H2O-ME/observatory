@@ -46,6 +46,8 @@ func main() {
 	captureOnce := flag.Bool("capture-once", false, "（内部）抓一帧 JPEG 写到 stdout，由服务跨会话拉起")
 	captureQuality := flag.Int("capture-quality", 80, "（内部）截图 JPEG 质量")
 	captureMaxWidth := flag.Int("capture-max-width", 1600, "（内部）截图最长边像素")
+	captureBackend := flag.String("capture-backend", "auto", "（内部）采集后端：auto / dxgi / gdi")
+	captureLockscreen := flag.Bool("capture-lockscreen", true, "（内部）允许采集锁屏/登录界面（Winlogon 安全桌面）")
 	controlHelper := flag.Bool("control-helper", false, "（内部）实时控制 helper：stdin 输入事件 / stdout JPEG 帧")
 	controlFPS := flag.Int("control-fps", 8, "（内部）控制流帧率")
 	controlQuality := flag.Int("control-quality", 40, "（内部）控制帧 JPEG 质量")
@@ -71,12 +73,14 @@ func main() {
 
 	if *controlHelper {
 		err := control.RunHelper(control.HelperOptions{
-			FPS:      *controlFPS,
-			Quality:  *controlQuality,
-			MaxWidth: *controlMaxWidth,
-			Video:    *controlVideo,
-			LeaseMS:  *controlLeaseMS,
-			Delta:    *controlDelta,
+			FPS:               *controlFPS,
+			Quality:           *controlQuality,
+			MaxWidth:          *controlMaxWidth,
+			Video:             *controlVideo,
+			LeaseMS:           *controlLeaseMS,
+			Delta:             *controlDelta,
+			Backend:           *captureBackend,
+			DisableLockscreen: !*captureLockscreen,
 		}, os.Stdin, os.Stdout, os.Stderr)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "控制 helper 退出：%v\n", err)
@@ -85,7 +89,7 @@ func main() {
 		return
 	}
 	if *captureOnce {
-		if err := capture.RunOnce(*captureQuality, *captureMaxWidth, os.Stdout); err != nil {
+		if err := capture.RunOnce(*captureQuality, *captureMaxWidth, *captureBackend, *captureLockscreen, os.Stdout, os.Stderr); err != nil {
 			fmt.Fprintf(os.Stderr, "采屏失败：%v\n", err)
 			os.Exit(1)
 		}

@@ -19,6 +19,7 @@ import logging
 from collections.abc import Awaitable, Callable
 from typing import Any
 
+from ..core.capture_health import clean_capture_extra
 from ..core.clock import now_ms
 from ..core.log import log_event
 from ..core.models import Device
@@ -116,6 +117,7 @@ def _merge_sysinfo_report(device: Device, body: AgentReport) -> None:
                 "workers": workers,
                 "sessions": sessions,
                 "at_ms": now_ms(),
+                **clean_capture_extra(capture),
             },
         }
 

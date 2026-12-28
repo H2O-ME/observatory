@@ -54,6 +54,8 @@ const GROUPS: Array<{ id: string; title: string; hint: string; icon: IconType; k
       "max_width",
       "thumb_width",
       "capture_scope",
+      "lockscreen_capture_enabled",
+      "capture_backend",
     ],
   },
   {

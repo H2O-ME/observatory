@@ -497,7 +497,7 @@ export function LiveView({ device }: Props) {
 
   const uid = device.uid;
   const issue = controlUnavailableReason(device.presence);
-  const padIssue = inputControlUnavailableReason(device.presence);
+  const padIssue = inputControlUnavailableReason(device.presence, device.agent_version);
   // W1: 授权请求在途时设备可能失去实时能力。这种情况下世代号不会变（没有
   // 调用 stop），但 start 的闭包拿到的是发起时的旧 issue，所以用 ref 读"当前"
   // 可用性，授权返回后再判一次。在 effect 里同步，避免渲染期写 ref。

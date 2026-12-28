@@ -34,7 +34,7 @@ import (
 )
 
 // FALLBACK_VERSION 与 Python version.py 保持一致；正常取 exe 旁的 VERSION 文件。
-const FALLBACK_VERSION = "0.3.55"
+const FALLBACK_VERSION = "0.3.56"
 
 var versionRE = regexp.MustCompile(`^\d+\.\d+\.\d+$`)
 
@@ -99,6 +99,20 @@ type App struct {
 	fileWriteEnabled atomic.Bool
 	// captureScope atomic.Value(string)：采屏会话选择范围，避免 Grab 与配置推送互锁。
 	captureScope atomic.Value
+	// captureBackend atomic.Value(string)：capture_backend（auto/dxgi/gdi）。
+	captureBackend atomic.Value
+	// lockscreenCapture atomic.Bool：lockscreen_capture_enabled（默认 true）。
+	lockscreenCapture atomic.Bool
+	// localSession 是否 console 本地调试模式（采屏与状态探针在当前会话执行）。
+	localSession bool
+	// liveControlMeta 控制流 helper 最近一次上报的真实采集元数据。
+	liveControlMeta atomic.Pointer[capture.CaptureMeta]
+	// hbReqMu / lastHBReq / hbReqPending 心跳立即上报防抖（突发会话事件合并）。
+	hbReqMu      sync.Mutex
+	lastHBReq    time.Time
+	hbReqPending bool
+	sessSnapMu   sync.Mutex
+	sessSnapKey  string
 	// controlActive 视频控制会话进行中（心跳 state.control_active 上报）。
 	controlActive atomic.Bool
 	// configDirty 配置落盘失败标记：后台定时重试 Save，不重复触发 enroll。
@@ -158,6 +172,10 @@ func Build(console bool) (*App, error) {
 	a.fileWriteEnabled.Store(cfg.FileWriteEnabled())
 	scopeInit, _ := cfg.Settings["capture_scope"].(string)
 	a.captureScope.Store(scopeInit)
+	backendInit, _ := cfg.Settings["capture_backend"].(string)
+	a.captureBackend.Store(capture.NormalizeBackend(backendInit))
+	a.lockscreenCapture.Store(settingBoolDefault(cfg.Settings, "lockscreen_capture_enabled", true))
+	a.localSession = console
 
 	// 采屏 helper：console 模式在当前会话直接起子进程；服务模式跨会话拉进
 	// 交互式桌面（SYSTEM/Session 0 看不到用户桌面）。
@@ -169,8 +187,21 @@ func Build(console bool) (*App, error) {
 			v, _ := a.captureScope.Load().(string)
 			return v
 		},
+		BackendFn: func() string {
+			v, _ := a.captureBackend.Load().(string)
+			return capture.NormalizeBackend(v)
+		},
+		LockscreenFn: func() bool {
+			return a.lockscreenCapture.Load()
+		},
 	}
 	a.captureEngine = capture.NewEngine(grabber.Grab, capture.SettingsFromMap(cfg.Settings), nil)
+	a.captureEngine.SetGrabMetaProvider(func() capture.CaptureMeta {
+		if cm := a.liveControlMeta.Load(); cm != nil && a.controlActive.Load() {
+			return *cm
+		}
+		return grabber.LastMeta()
+	})
 	if frames, qerr := frameq.New(filepath.Join(paths.DataDir, "frames-pending"), frameq.DefaultMaxEntries); qerr != nil {
 		log.Printf("帧队列目录不可用（截图/时间线上传禁用）: %v", qerr)
 	} else {
@@ -205,12 +236,21 @@ func Build(console bool) (*App, error) {
 			// 视频控制流期间暂停周期采集：两次抓屏互相抢 CPU/带宽（与 Python
 			// set_control_active 同语义）。会话结束立即唤醒采集循环重新评估。
 			a.controlActive.Store(active && video)
+			if !active {
+				a.liveControlMeta.Store(nil)
+			}
 			if a.captureEngine == nil {
 				return
 			}
 			a.captureEngine.SetControlActive(active && video)
 			a.wakeCapture()
 		},
+		Backend: func() string {
+			v, _ := a.captureBackend.Load().(string)
+			return capture.NormalizeBackend(v)
+		},
+		LockscreenEnabled: func() bool { return a.lockscreenCapture.Load() },
+		OnCaptureMeta:     a.onControlCaptureMeta,
 	})
 
 	auth := link.NewAuthCoordinator(a.reEnroll)
@@ -676,6 +716,10 @@ func (a *App) applyServerConfigLocked(raw map[string]any) bool {
 		if sv, ok := a.Config.Settings["capture_scope"].(string); ok {
 			a.captureScope.Store(sv)
 		}
+		if bv, ok := a.Config.Settings["capture_backend"].(string); ok {
+			a.captureBackend.Store(capture.NormalizeBackend(bv))
+		}
+		a.lockscreenCapture.Store(settingBoolDefault(a.Config.Settings, "lockscreen_capture_enabled", true))
 		if wasControlEnabled && !a.Config.ControlEnabled() && a.controlMgr != nil {
 			// 管理员关闭实时控制：进行中的会话必须立刻结束（服务端同时撤销
 			// grant 并关闭观看端；这里是受控端自己的纵深防御）。
@@ -709,6 +753,9 @@ func (a *App) Run(ctx context.Context) error {
 	}
 	if a.controlMgr != nil {
 		go a.controlMgr.Run(runCtx)
+	}
+	if a.captureEngine != nil {
+		a.startSessionWatcher(runCtx)
 	}
 	go func() {
 		select {

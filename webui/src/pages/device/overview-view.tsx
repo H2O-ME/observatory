@@ -4,8 +4,10 @@ import { useNavigate } from "react-router-dom";
 import {
   Camera,
   CheckCircle2,
+  Lock,
   Power,
   RotateCcw,
+  ShieldCheck,
   Trash2,
   TriangleAlert,
   Unplug,
@@ -21,7 +23,7 @@ import { Input } from "@/components/ui/input";
 import { api, isApiError } from "@/lib/api";
 import type { Device } from "@/lib/types";
 import { formatBytes, formatDateTime, formatDuration, formatAge } from "@/lib/format";
-import { capabilitiesOf, selfUpdateBlockedReason, transportOf } from "@/lib/presence";
+import { capabilitiesOf, captureStatusBanner, selfUpdateBlockedReason, transportOf } from "@/lib/presence";
 import { useViewport } from "@/hooks/use-viewport";
 import { cn } from "@/lib/utils";
 
@@ -180,12 +182,16 @@ export function OverviewView({ device, onRefresh }: Props) {
   const capabilities = capabilitiesOf(device.presence);
   const transport = transportOf(device.presence);
   const capture = device.presence.capture;
-  const captureBlocked =
-    !capabilities.screenshot || capture?.state === "no_session" || capture?.state === "blocked";
-  // The hero already prints the presence reason; only show the capture reason
-  // here when it says something new.
-  const captureReason = (capture?.reason || "").trim();
-  const captureReasonIsNew = captureReason !== "" && captureReason !== device.presence.reason.trim();
+  const captureBanner = captureStatusBanner(capture, device.presence.reason);
+  const captureBannerIcon = captureBanner
+    ? captureBanner.icon === "lock"
+      ? Lock
+      : captureBanner.icon === "shield"
+        ? ShieldCheck
+        : captureBanner.icon === "warn"
+          ? TriangleAlert
+          : Camera
+    : Camera;
   const selfUpdateBlocked = selfUpdateBlockedReason(device.presence);
   // The command bus is reachable exactly while the device has a live carrier;
   // `files` is the capability that encodes that (A13: no live channel → files=false).
@@ -274,12 +280,9 @@ export function OverviewView({ device, onRefresh }: Props) {
         </Banner>
       ) : null}
 
-      {captureBlocked ? (
-        <Banner tone="warn" icon={Camera} title="无法采集屏幕">
-          {captureReasonIsNew ? <p>{captureReason}</p> : null}
-          <p className={cn("text-muted-foreground", metaText, captureReasonIsNew && "mt-1")}>
-            受控端服务运行在会话 0，需要保持桌面会话登录；登录后画面会自动恢复。
-          </p>
+      {captureBanner ? (
+        <Banner tone={captureBanner.tone} icon={captureBannerIcon} title={captureBanner.title}>
+          <p className={cn("text-muted-foreground", metaText)}>{captureBanner.detail}</p>
         </Banner>
       ) : null}
 

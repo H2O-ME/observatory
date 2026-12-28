@@ -60,6 +60,15 @@ export interface Capabilities {
   uninstall: boolean;
 }
 
+export type CaptureSessionState =
+  | "ACTIVE"
+  | "LOCKED"
+  | "LOGON_UI"
+  | "SECURE_DESKTOP"
+  | "DISCONNECTED"
+  | "NO_SESSION"
+  | "";
+
 export interface CaptureHealth {
   state: string;
   reason: string;
@@ -67,6 +76,14 @@ export interface CaptureHealth {
   workers: number[];
   /** Server clock: when the agent last reported this health block. */
   at_ms: number;
+  /** 0.3.56+：会话内真实桌面/锁屏状态（缺省表示旧版受控端未上报）。 */
+  session_state?: CaptureSessionState;
+  /** 会话内 OpenInputDesktop 拿到的真实输入桌面名（Default / Winlogon 等）。 */
+  desktop?: string;
+  /** 实际采集后端：dxgi / gdi。 */
+  backend?: string;
+  session_id?: number;
+  error_kind?: string;
 }
 
 export interface Presence {

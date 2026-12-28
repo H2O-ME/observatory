@@ -12,11 +12,13 @@ import (
 	"encoding/json"
 	"log"
 	"math"
+	"runtime"
 	"strconv"
 	"sync"
 	"unicode/utf16"
 	"unsafe"
 
+	"github.com/H2O-ME/observatory/agent-go/internal/session"
 	"golang.org/x/sys/windows"
 )
 
@@ -241,6 +243,13 @@ func newKeyInput(vk uint32, down bool, scan uint16, unicode bool) winInput {
 func sendInputs(inputs []winInput) bool {
 	if len(inputs) == 0 {
 		return false
+	}
+	// SendInput 注入目标是调用线程当前附加的输入桌面；锁定 OS 线程并跟随到
+	// 当前输入桌面（Default / Winlogon 锁屏 / 登录界面 / UAC 安全桌面）。
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	if err := session.AttachThreadToInputDesktop(); err != nil {
+		log.Printf("附加输入桌面失败（沿用当前线程桌面重试）: %v", err)
 	}
 	for start := 0; start < len(inputs); start += maxInputBatch {
 		end := start + maxInputBatch

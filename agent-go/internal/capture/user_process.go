@@ -152,100 +152,31 @@ func startSessionUserProcessScope(exePath string, args []string, scope string) (
 	if scope == "" {
 		scope = "session"
 	}
-	sessionID, err := pickCapturableSessionScope(scope)
+	// 优先 SYSTEM 令牌 + winsta0\winlogon（helper 内跟随输入桌面，覆盖锁屏/登录界面）；
+	// 失败自动回退 WTSQueryUserToken 用户令牌路径（见 launchInSession）。
+	proc, err := launchInSession(sessionLaunchOptions{
+		ExePath:             exePath,
+		Args:                args,
+		Scope:               scope,
+		StdinPipe:           true,
+		PreferSystemDesktop: true,
+	})
 	if err != nil {
 		return nil, err
 	}
-	userToken, err := queryUserToken(sessionID)
-	if err != nil {
-		return nil, fmt.Errorf("%w: 会话 %d 无法取得用户令牌: %v", ErrNoSession, sessionID, err)
-	}
-	defer windows.CloseHandle(windows.Handle(userToken))
 
-	var dup windows.Token
-	if err := windows.DuplicateTokenEx(
-		userToken,
-		0x02000000, // MAXIMUM_ALLOWED
-		nil,
-		windows.SecurityImpersonation,
-		windows.TokenPrimary,
-		&dup,
-	); err != nil {
-		return nil, fmt.Errorf("DuplicateTokenEx 失败: %w", err)
-	}
-	defer windows.CloseHandle(windows.Handle(dup))
-
-	var env *uint16
-	if err := windows.CreateEnvironmentBlock(&env, dup, false); err != nil {
-		return nil, fmt.Errorf("CreateEnvironmentBlock 失败: %w", err)
-	}
-	defer windows.DestroyEnvironmentBlock(env)
-
-	stdinParentWrite, stdinChildRead, err := makeChildReadPipe()
-	if err != nil {
-		return nil, fmt.Errorf("创建 stdin 管道失败: %w", err)
-	}
-	stdoutR, stdoutChildWrite, err := makeInheritablePipe()
-	if err != nil {
-		_ = windows.CloseHandle(stdinParentWrite)
-		_ = windows.CloseHandle(stdinChildRead)
-		return nil, fmt.Errorf("创建 stdout 管道失败: %w", err)
-	}
-	stderrR, stderrChildWrite, err := makeInheritablePipe()
-	if err != nil {
-		_ = windows.CloseHandle(stdinParentWrite)
-		_ = windows.CloseHandle(stdinChildRead)
-		_ = windows.CloseHandle(stdoutR)
-		_ = windows.CloseHandle(stdoutChildWrite)
-		return nil, fmt.Errorf("创建 stderr 管道失败: %w", err)
-	}
-	closeAll := func() {
-		for _, h := range []windows.Handle{
-			stdinParentWrite, stdinChildRead, stdoutR, stdoutChildWrite, stderrR, stderrChildWrite,
-		} {
-			if h != 0 {
-				_ = windows.CloseHandle(h)
-			}
-		}
-	}
-
-	startup := windows.StartupInfo{}
-	startup.Cb = uint32(unsafe.Sizeof(startup))
-	desktop, _ := windows.UTF16PtrFromString(`winsta0\default`)
-	startup.Desktop = desktop
-	startup.Flags = startfUseShowWindow | startfUseStdHandles
-	startup.ShowWindow = swHide
-	startup.StdInput = stdinChildRead
-	startup.StdOutput = stdoutChildWrite
-	startup.StdErr = stderrChildWrite
-
-	cmdLineStr := windows.ComposeCommandLine(append([]string{exePath}, args...))
-	cmdLine, err := windows.UTF16PtrFromString(cmdLineStr)
-	if err != nil {
-		closeAll()
-		return nil, fmt.Errorf("构造命令行失败: %w", err)
-	}
-	appName, _ := windows.UTF16PtrFromString(exePath)
-
-	var pi windows.ProcessInformation
-	creationFlags := uint32(windows.CREATE_UNICODE_ENVIRONMENT | windows.CREATE_NO_WINDOW)
-	if err := windows.CreateProcessAsUser(
-		dup, appName, cmdLine, nil, nil, true, creationFlags, env, nil, &startup, &pi,
-	); err != nil {
-		closeAll()
-		return nil, fmt.Errorf("CreateProcessAsUser 失败: %w", err)
-	}
-	// 父进程关闭子端句柄，只保留自己这一端。
-	_ = windows.CloseHandle(stdinChildRead)
-	_ = windows.CloseHandle(stdoutChildWrite)
-	_ = windows.CloseHandle(stderrChildWrite)
+	stdinW := proc.StdinW
+	stdoutR := proc.StdoutR
+	stderrR := proc.StderrR
+	hProcess := proc.Process
+	hThread := proc.Thread
 
 	p := &UserProcess{
-		Stdin:       os.NewFile(uintptr(stdinParentWrite), "control-stdin"),
+		Stdin:       os.NewFile(uintptr(stdinW), "control-stdin"),
 		Stdout:      os.NewFile(uintptr(stdoutR), "control-stdout"),
 		Stderr:      os.NewFile(uintptr(stderrR), "control-stderr"),
 		done:        make(chan struct{}),
-		stdinHandle: stdinParentWrite,
+		stdinHandle: stdinW,
 	}
 	var procMu sync.Mutex
 	procClosed := false
@@ -253,20 +184,20 @@ func startSessionUserProcessScope(exePath string, args []string, scope string) (
 		procMu.Lock()
 		defer procMu.Unlock()
 		if !procClosed {
-			_ = windows.TerminateProcess(pi.Process, 1)
+			_ = windows.TerminateProcess(hProcess, 1)
 		}
 	}
 	go func() {
 		defer close(p.done)
-		_, _ = windows.WaitForSingleObject(pi.Process, windows.INFINITE)
+		_, _ = windows.WaitForSingleObject(hProcess, windows.INFINITE)
 		var code uint32
-		if err := windows.GetExitCodeProcess(pi.Process, &code); err == nil && code != 0 {
+		if err := windows.GetExitCodeProcess(hProcess, &code); err == nil && code != 0 {
 			p.exitErr = fmt.Errorf("helper exit code %d", code)
 		}
 		procMu.Lock()
 		procClosed = true
-		_ = windows.CloseHandle(pi.Process)
-		_ = windows.CloseHandle(pi.Thread)
+		_ = windows.CloseHandle(hProcess)
+		_ = windows.CloseHandle(hThread)
 		procMu.Unlock()
 	}()
 	return p, nil

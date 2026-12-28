@@ -5,7 +5,7 @@ import { StatCard } from "@/components/stat-card";
 import { StatusBadge } from "@/components/status-badge";
 import { Button } from "@/components/ui/button";
 import { formatAge, formatBytes } from "@/lib/format";
-import { transportOf } from "@/lib/presence";
+import { captureCardHint, captureCardValue, transportOf } from "@/lib/presence";
 import type { Device, TransportKind } from "@/lib/types";
 import { useViewport } from "@/hooks/use-viewport";
 import { cn } from "@/lib/utils";
@@ -21,13 +21,6 @@ const TRANSPORT_LABEL: Record<TransportKind, string> = {
   none: "无通道",
 };
 
-const CAPTURE_LABEL: Record<string, string> = {
-  ok: "正常",
-  starting: "启动中",
-  no_session: "无会话",
-  blocked: "受阻",
-};
-
 const STATE_LABEL: Record<string, string> = {
   online: "在线",
   degraded: "受限",
@@ -37,7 +30,7 @@ const STATE_LABEL: Record<string, string> = {
 };
 
 function captureTone(state: string | null | undefined): "warn" | "neutral" {
-  if (state === "no_session" || state === "blocked") return "warn";
+  if (state === "no_session" || state === "blocked" || state === "locked") return "warn";
   return "neutral";
 }
 
@@ -201,8 +194,8 @@ export function DeviceHero({ device, isFetching, onRefresh }: Props) {
         <StatCard
           className="col-span-3"
           label="截屏"
-          value={capture ? CAPTURE_LABEL[capture.state] ?? (capture.state || "—") : "—"}
-          hint={capture?.reason || "采集健康"}
+          value={captureCardValue(capture)}
+          hint={captureCardHint(capture)}
           tone={captureTone(capture?.state)}
         />
         <StatCard

@@ -16,6 +16,7 @@ import (
 	"bufio"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"image"
 	"io"
@@ -49,6 +50,9 @@ type HelperOptions struct {
 	LeaseMS  int64
 	// Delta=true 时输出 OBSF 分块增量容器；false 保持旧版裸 JPEG。
 	Delta bool
+	// Backend 采集后端偏好（auto/dxgi/gdi）；DisableLockscreen=true 时锁屏不采画面。
+	Backend           string
+	DisableLockscreen bool
 }
 
 // readerExitWait 收尾时等输入读取协程退出的上限：它正常情况下瞬间退出，
@@ -377,16 +381,22 @@ func tileDiffers(previous, current *image.RGBA, left, top, right, bottom int) bo
 
 // captureLoop 按固定帧率采屏并写出到 stdout；stopCh 关闭即返回。
 // quality 是 ABR 的动态画质（每帧重读，0.3.44）。
+// maxHelperCaptureDownMs 控制流持续硬失败（非静止无新帧）超过该时长则退出 helper，
+// 由服务管理器向控制台报告明确失败原因，避免观看端无限黑屏干等。
+const maxHelperCaptureDownMs = 20 * time.Second
+
 func captureLoop(opts HelperOptions, stopCh <-chan struct{}, inputWake <-chan struct{}, stdout io.Writer, stderr io.Writer, forceFull *atomic.Bool, quality *atomic.Int32) error {
 	interval := time.Second / time.Duration(opts.FPS)
-	var capturer *capture.ScreenCapturer
+	unified := capture.NewUnifiedCapturer(opts.Backend, !opts.DisableLockscreen)
+	defer unified.Close()
 	var delta deltaEncoder
-	defer func() {
-		if capturer != nil {
-			capturer.Close()
-		}
-	}()
 	var header [4]byte
+
+	var lastSentMeta capture.CaptureMeta
+	metaSent := false
+	var firstFailAt time.Time
+	failCount := 0
+
 	for {
 		select {
 		case <-stopCh:
@@ -394,19 +404,66 @@ func captureLoop(opts HelperOptions, stopCh <-chan struct{}, inputWake <-chan st
 		default:
 		}
 		started := time.Now()
-		if capturer == nil {
-			c, err := capture.NewScreenCapturer(opts.MaxWidth)
-			if err != nil {
-				fmt.Fprintf(stderr, "capture init failed: %v\n", err)
-				if !sleepOrStop(stopCh, 500*time.Millisecond) {
+		// dxgiTimeout=50ms：输入唤醒延迟上限低；静止画面返回 ErrNoNewFrame 直接跳帧。
+		img, meta, changed, err := unified.CaptureRGBA(opts.MaxWidth, 50, true)
+		if err != nil {
+			if errors.Is(err, capture.ErrNoNewFrame) {
+				// 桌面静止无新帧：更新一次元数据即可，不算失败。
+				if !metaSent || meta.Desktop != lastSentMeta.Desktop || meta.Backend != lastSentMeta.Backend || meta.SessionState != lastSentMeta.SessionState {
+					fmt.Fprintln(stderr, capture.FormatMetaLine(capture.CtrlMetaPrefix, meta))
+					lastSentMeta, metaSent = meta, true
+				}
+				if !sleepOrStopOrWake(stopCh, inputWake, frameWait(interval, started)) {
 					return nil
 				}
 				continue
 			}
-			capturer = c
+			if firstFailAt.IsZero() {
+				firstFailAt = time.Now()
+			}
+			failCount++
+			if errors.Is(err, capture.ErrSecureDesktopDisabled) {
+				// 策略关闭锁屏画面：如实上报状态并保持连接，不当作崩溃。
+				if !metaSent || meta.Desktop != lastSentMeta.Desktop || meta.SessionState != lastSentMeta.SessionState {
+					fmt.Fprintln(stderr, capture.FormatMetaLine(capture.CtrlMetaPrefix, meta))
+					lastSentMeta, metaSent = meta, true
+				}
+				if failCount <= 3 || failCount%20 == 0 {
+					fmt.Fprintf(stderr, "capture paused by policy: %v\n", err)
+				}
+				firstFailAt = time.Time{} // 策略关闭不计入崩溃退出计时
+				if !sleepOrStop(stopCh, time.Second) {
+					return nil
+				}
+				continue
+			}
+			if failCount <= 3 || failCount%10 == 0 {
+				fmt.Fprintf(stderr, "capture frame failed: %v\n", err)
+			}
+			if time.Since(firstFailAt) >= maxHelperCaptureDownMs {
+				msg := fmt.Sprintf("桌面采集持续失败超过 20s（桌面 %s：%v）", meta.Desktop, err)
+				fmt.Fprintf(stderr, "capture fatal: %s\n", msg)
+				return errors.New(msg)
+			}
+			if !sleepOrStop(stopCh, 500*time.Millisecond) {
+				return nil
+			}
+			continue
 		}
+		firstFailAt = time.Time{}
+		failCount = 0
+		if changed || !metaSent || meta.Desktop != lastSentMeta.Desktop ||
+			meta.Backend != lastSentMeta.Backend || meta.SessionState != lastSentMeta.SessionState {
+			// 桌面（如 Default↔Winlogon）或后端切换：强制下一帧整帧，防止把旧桌面
+			// 当差分基准拼出花屏。
+			if forceFull != nil {
+				forceFull.Store(true)
+			}
+			fmt.Fprintln(stderr, capture.FormatMetaLine(capture.CtrlMetaPrefix, meta))
+			lastSentMeta, metaSent = meta, true
+		}
+
 		var frameData []byte
-		// 0.3.44：ABR 可在帧间改画质；差分基准是源像素，切档不断增量链。
 		frameQuality := opts.Quality
 		if quality != nil {
 			frameQuality = int(quality.Load())
@@ -415,18 +472,7 @@ func captureLoop(opts HelperOptions, stopCh <-chan struct{}, inputWake <-chan st
 			frameQuality = controlMinQuality
 		}
 		if opts.Delta {
-			imageData, err := capturer.CaptureImage()
-			if err != nil {
-				fmt.Fprintf(stderr, "capture frame failed: %v\n", err)
-				capturer.Close()
-				capturer = nil
-				if !sleepOrStop(stopCh, 500*time.Millisecond) {
-					return nil
-				}
-				continue
-			}
-			force := forceFull != nil && forceFull.Swap(false)
-			frameData, err = delta.encodeFrame(imageData, frameQuality, force, time.Now())
+			frameData, err = delta.encodeFrame(img, frameQuality, forceFull != nil && forceFull.Swap(false), time.Now())
 			if err != nil {
 				fmt.Fprintf(stderr, "encode delta frame failed: %v\n", err)
 				if !sleepOrStop(stopCh, 500*time.Millisecond) {
@@ -442,11 +488,9 @@ func captureLoop(opts HelperOptions, stopCh <-chan struct{}, inputWake <-chan st
 				continue
 			}
 		} else {
-			jpegData, _, _, err := capturer.CaptureJPEG(frameQuality)
-			if err != nil {
-				fmt.Fprintf(stderr, "capture frame failed: %v\n", err)
-				capturer.Close()
-				capturer = nil
+			jpegData, jerr := capture.EncodeJPEG(img, frameQuality)
+			if jerr != nil {
+				fmt.Fprintf(stderr, "encode JPEG failed: %v\n", jerr)
 				if !sleepOrStop(stopCh, 500*time.Millisecond) {
 					return nil
 				}

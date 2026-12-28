@@ -64,10 +64,20 @@ async def runtime_agent_config(
                 safe["capture_enabled"] = bool(host_effective.get("capture_enabled", True)) and owns
         else:
             safe["capture_enabled"] = bool(effective.get("capture_enabled", True))
+        _apply_capture_runtime_knobs(safe)
         return safe
     owns = not owns_periodic_capture(effective)
     safe["capture_enabled"] = bool(effective.get("capture_enabled", True)) and owns
+    _apply_capture_runtime_knobs(safe)
     return safe
+
+
+def _apply_capture_runtime_knobs(safe: dict[str, Any]) -> None:
+    """保证下发给受控端的采集后端与锁屏采集键取值在受支持范围内（Python 端忽略未知键）。"""
+
+    backend = str(safe.get("capture_backend") or "auto").strip().lower()
+    safe["capture_backend"] = backend if backend in ("auto", "dxgi", "gdi") else "auto"
+    safe["lockscreen_capture_enabled"] = bool(safe.get("lockscreen_capture_enabled", True))
 
 
 __all__ = [

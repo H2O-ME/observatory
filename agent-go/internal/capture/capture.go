@@ -158,6 +158,7 @@ type Frame struct {
 	Kind       string
 	Quality    int
 	SessionID  int
+	Backend    string
 }
 
 // Health 采集健康快照（heartbeat 的 state.capture 原样上报）。
@@ -168,10 +169,23 @@ type Health struct {
 	LastError           string
 	ConsecutiveFailures int
 	Frames              int
+	// 扩展字段（0.3.56 起）：会话/输入桌面/采集后端真实状态。
+	SessionState string
+	Desktop      string
+	Backend      string
+	SessionID    int
+	Sessions     int
+	Workers      []int
+	ErrorKind    string
+	AtMS         int64
 }
 
 // ToMap 转 heartbeat state.capture 字典。
 func (h Health) ToMap() map[string]any {
+	workers := make([]any, 0, len(h.Workers))
+	for _, w := range h.Workers {
+		workers = append(workers, w)
+	}
 	return map[string]any{
 		"state":                h.State,
 		"reason":               h.Reason,
@@ -179,8 +193,14 @@ func (h Health) ToMap() map[string]any {
 		"last_error":           h.LastError,
 		"consecutive_failures": h.ConsecutiveFailures,
 		"frames":               h.Frames,
-		"workers":              []any{},
-		"sessions":             0,
+		"workers":              workers,
+		"sessions":             h.Sessions,
+		"session_state":        h.SessionState,
+		"desktop":              h.Desktop,
+		"backend":              h.Backend,
+		"session_id":           h.SessionID,
+		"error_kind":           h.ErrorKind,
+		"at_ms":                h.AtMS,
 	}
 }
 
@@ -207,6 +227,17 @@ type Engine struct {
 	frames          int
 	noSession       bool
 	lastLoggedError string
+
+	// 会话/桌面/后端状态（由 SetGrabMetaProvider + UpdateSessionInfo 维护）。
+	grabMetaFn     func() CaptureMeta
+	sessionState   string
+	sessionDesktop string
+	sessionBackend string
+	sessionID      int
+	sessions       int
+	workers        []int
+	errorKind      string
+	lockedByPolicy bool
 }
 
 // NewEngine 构建引擎；clock 为 nil 时用系统时钟（单测注入固定时钟）。
@@ -391,33 +422,129 @@ func (e *Engine) CaptureNow(nowMS int64) (*Frame, error) {
 	return &frame, nil
 }
 
+// SetGrabMetaProvider 注入最近一次抓屏 helper 的真实元数据来源（后端/桌面/会话状态）。
+func (e *Engine) SetGrabMetaProvider(fn func() CaptureMeta) {
+	e.mu.Lock()
+	e.grabMetaFn = fn
+	e.mu.Unlock()
+}
+
+// UpdateSessionInfo 由会话监听/周期探测更新当前会话数、worker 列表和兜底会话状态。
+func (e *Engine) UpdateSessionInfo(sessionState, desktop string, sessionID, sessions int, workers []int) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.sessionState = sessionState
+	e.sessionDesktop = desktop
+	e.sessionID = sessionID
+	e.sessions = sessions
+	if workers == nil {
+		e.workers = nil
+	} else {
+		e.workers = append([]int(nil), workers...)
+	}
+}
+
+// UpdateControlMetaState 只更新会话/桌面状态字段，保留已有的会话数量统计。
+func (e *Engine) UpdateControlMetaState(sessionState, desktop string, sessionID int) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.sessionState = sessionState
+	if desktop != "" {
+		e.sessionDesktop = desktop
+	}
+	if sessionID != 0 {
+		e.sessionID = sessionID
+	}
+}
+
+// HandleSessionEvent 会话锁屏/解锁/登录/注销/连接事件入口：清指纹与静止计时，
+// 让下一轮 Poll 立即重抓；解锁/登录/连接同时清退避与失败计数，实现秒级恢复。
+func (e *Engine) HandleSessionEvent(evType string) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.signature = nil
+	e.streak = 0
+	e.lastCaptureMS = 0
+	e.lastCheckMS = 0
+	e.backoffFailures = 0
+	e.lastFailureMS = 0
+	switch evType {
+	case "unlock", "logon", "connect", "remote_connect":
+		e.failures = 0
+		e.noSession = false
+		e.lockedByPolicy = false
+		e.errorKind = ErrKindNone
+	}
+}
+
 // Health 当前健康快照。
 func (e *Engine) Health() Health {
 	e.mu.Lock()
-	defer e.mu.Unlock()
 	health := Health{
 		LastFrameMS:         e.lastFrameMS,
 		LastError:           e.lastError,
 		ConsecutiveFailures: e.failures,
 		Frames:              e.frames,
+		AtMS:                e.clock(),
+		SessionState:        e.sessionState,
+		Desktop:             e.sessionDesktop,
+		SessionID:           e.sessionID,
+		Sessions:            e.sessions,
+		Workers:             append([]int(nil), e.workers...),
+		ErrorKind:           e.errorKind,
 	}
+	grabMetaFn := e.grabMetaFn
+	e.mu.Unlock()
+
+	// helper 在会话内通过 OpenInputDesktop 拿到的桌面/后端是地面真值，优先采用。
+	if grabMetaFn != nil {
+		m := grabMetaFn()
+		if m.Desktop != "" {
+			health.Desktop = m.Desktop
+		}
+		if m.SessionState != "" {
+			health.SessionState = m.SessionState
+		}
+		if m.Backend != "" {
+			health.Backend = m.Backend
+		}
+		if m.SessionID != 0 {
+			health.SessionID = int(m.SessionID)
+		}
+	}
+
+	e.mu.Lock()
+	defer e.mu.Unlock()
 	switch {
 	case !e.settings.Enabled:
 		health.State = "disabled"
 		health.Reason = "采集已关闭"
 	case e.controlActive:
-		// 与 Python tasks/capture.py health() 对齐；服务端能力位判定只把
-		// blocked/no_session 视为阻断（_CAPTURE_BLOCKING_STATES），paused 不受影响。
+		// 实时控制流期间周期采屏暂停，但 helper 上报的桌面/锁屏状态仍然有效。
 		health.State = "paused"
-		health.Reason = "实时控制进行中，周期采集暂停"
+		if health.SessionState != "" {
+			health.Reason = "实时控制进行中（" + sessionStateLabel(health.SessionState) + "）"
+		} else {
+			health.Reason = "实时控制进行中，周期采集暂停"
+		}
 	case e.failures > 0:
-		if e.noSession {
+		switch {
+		case e.noSession:
 			health.State = "no_session"
 			health.Reason = e.lastError
 			if health.Reason == "" {
-				health.Reason = "没有已登录的交互式桌面，无法采集屏幕"
+				health.Reason = "当前没有可采集的交互式桌面会话（设备仍在线，可执行远程命令）"
 			}
-		} else {
+			if health.SessionState == "" {
+				health.SessionState = "NO_SESSION"
+			}
+		case e.lockedByPolicy:
+			health.State = "locked"
+			health.Reason = e.lastError
+			if health.Reason == "" {
+				health.Reason = "桌面已锁屏，且锁屏画面采集已在设备设置中关闭"
+			}
+		default:
 			health.State = "blocked"
 			health.Reason = e.lastError
 			if health.Reason == "" {
@@ -432,6 +559,21 @@ func (e *Engine) Health() Health {
 		health.Reason = ""
 	}
 	return health
+}
+
+func sessionStateLabel(s string) string {
+	switch s {
+	case "LOCKED":
+		return "桌面已锁屏，正在采集锁屏画面"
+	case "LOGON_UI":
+		return "系统登录界面画面"
+	case "SECURE_DESKTOP":
+		return "安全桌面提示"
+	case "ACTIVE":
+		return "用户桌面正常"
+	default:
+		return s
+	}
 }
 
 // NextDueInMS 距离下一次需要动作还有多少毫秒（含失败退避）。
@@ -479,13 +621,15 @@ func (e *Engine) markGrabOKLocked() {
 	e.backoffFailures = 0
 	e.lastError = ""
 	e.noSession = false
+	e.lockedByPolicy = false
+	e.errorKind = ErrKindNone
 }
 
 func (e *Engine) markFrameLocked(nowMS int64, jpegData []byte, width, height, score int, kind string, quality int) Frame {
 	e.markGrabOKLocked()
 	e.lastFrameMS = nowMS
 	e.frames++
-	return Frame{
+	frame := Frame{
 		ID:         newFrameID(),
 		JPEG:       jpegData,
 		Width:      width,
@@ -494,13 +638,39 @@ func (e *Engine) markFrameLocked(nowMS int64, jpegData []byte, width, height, sc
 		Score:      score,
 		Kind:       kind,
 		Quality:    quality,
+		SessionID:  e.sessionID,
 	}
+	if e.grabMetaFn != nil {
+		m := e.grabMetaFn()
+		if m.SessionID != 0 {
+			frame.SessionID = int(m.SessionID)
+			e.sessionID = int(m.SessionID)
+		}
+		if m.Backend != "" {
+			frame.Backend = m.Backend
+		}
+	}
+	return frame
 }
 
 func (e *Engine) markFailureLocked(nowMS int64, err error) {
 	e.failures++
 	e.lastError = err.Error()
 	e.noSession = errors.Is(err, ErrNoSession)
+	e.lockedByPolicy = errors.Is(err, ErrSecureDesktopDisabled)
+	if e.noSession {
+		e.errorKind = ErrKindNoSession
+	} else if e.lockedByPolicy {
+		e.errorKind = ErrKindDisabledByPolicy
+	} else {
+		desktop := e.sessionDesktop
+		if e.grabMetaFn != nil {
+			if m := e.grabMetaFn(); m.Desktop != "" {
+				desktop = m.Desktop
+			}
+		}
+		e.errorKind = ClassifyCaptureErrorKind(err, desktop)
+	}
 	e.backoffFailures++
 	e.lastFailureMS = nowMS
 }

@@ -73,6 +73,7 @@ type Link struct {
 	// 重启后由持久化 pending + Store.ReceiveCommand 去重兜底）。由 mu 保护。
 	recentCmdIDs map[string]time.Time
 	wake         wakeChan
+	hbWake       wakeChan
 
 	// 实时控制帧单槽：本机同一时刻只有一个控制会话，新帧覆盖尚未写出的旧帧
 	// （拥塞丢旧帧保新帧，队列永远不会无界堆积），由 WS 主循环写出。
@@ -133,8 +134,18 @@ func New(opts Options) *Link {
 		policy:     NewCarrierPolicy(nil, opts.ProbeBaseS, opts.ProbeMaxS),
 		heartbeatS: opts.HeartbeatS,
 		wake:       newWake(),
+		hbWake:     newWake(),
 		ctrlWake:   newWake(),
 	}
+}
+
+// RequestHeartbeat 非阻塞请求立即发送一次心跳（会话锁屏/解锁/登录/注销事件
+// 触发，避免等满整个心跳周期才在控制台看到桌面状态变化）。
+func (l *Link) RequestHeartbeat() {
+	if l == nil || l.isClosing() {
+		return
+	}
+	l.hbWake.signal()
 }
 
 // —— 状态面 ————————————————————————————————————————————————
@@ -791,34 +802,42 @@ func (l *Link) HeartbeatLoop(ctx context.Context) {
 		if hb <= 0 {
 			hb = 20
 		}
+		timer := time.NewTimer(time.Duration(hb) * time.Second)
 		select {
 		case <-ctx.Done():
+			timer.Stop()
 			return
-		case <-time.After(time.Duration(hb) * time.Second):
+		case <-l.hbWake:
+			timer.Stop()
+		case <-timer.C:
 		}
-		if l.isClosing() {
+		if ctx.Err() != nil || l.isClosing() {
 			return
 		}
-		l.mu.Lock()
-		lastAck := l.downCursor
-		l.mu.Unlock()
-		body := map[string]any{
-			"agent_version":  l.opts.AgentVersion,
-			"boot_id":        l.opts.BootID,
-			"last_ack_id":    lastAck,
-			"device_time_ms": l.clock.DeviceNowMS(),
-		}
-		if l.opts.AgentImpl != "" {
-			body["agent_impl"] = l.opts.AgentImpl
-		}
-		if l.opts.HostUID != "" {
-			body["host_uid"] = l.opts.HostUID
-		}
-		if l.opts.HeartbeatPayload != nil {
-			for key, value := range l.opts.HeartbeatPayload() {
-				body[key] = value
-			}
-		}
-		l.sendSafe("heartbeat", body)
+		l.sendHeartbeatNow()
 	}
+}
+
+func (l *Link) sendHeartbeatNow() {
+	l.mu.Lock()
+	lastAck := l.downCursor
+	l.mu.Unlock()
+	body := map[string]any{
+		"agent_version":  l.opts.AgentVersion,
+		"boot_id":        l.opts.BootID,
+		"last_ack_id":    lastAck,
+		"device_time_ms": l.clock.DeviceNowMS(),
+	}
+	if l.opts.AgentImpl != "" {
+		body["agent_impl"] = l.opts.AgentImpl
+	}
+	if l.opts.HostUID != "" {
+		body["host_uid"] = l.opts.HostUID
+	}
+	if l.opts.HeartbeatPayload != nil {
+		for key, value := range l.opts.HeartbeatPayload() {
+			body[key] = value
+		}
+	}
+	l.sendSafe("heartbeat", body)
 }

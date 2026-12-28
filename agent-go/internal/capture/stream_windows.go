@@ -7,6 +7,7 @@ import (
 	"image"
 	"image/jpeg"
 	"math"
+	"syscall"
 	"unsafe"
 )
 
@@ -121,30 +122,39 @@ func EncodeJPEG(img image.Image, quality int) ([]byte, error) {
 }
 
 // CaptureImage 抓一帧到 RGBA（控制流增量比较与 JPEG 编码共用）。
+// 调用方若需跨桌面采集，必须保证当前 OS 线程已 SetThreadDesktop 到目标桌面；
+// 桌面切换后旧 DC 绑定的是旧桌面，必须 Close 后重建（UnifiedCapturer 已处理）。
 func (c *ScreenCapturer) CaptureImage() (*image.RGBA, error) {
 	if c.closed || c.memDC == 0 {
 		return nil, fmt.Errorf("采屏器已关闭")
 	}
-	var ok uintptr
+	var (
+		ok     uintptr
+		lastEr error
+	)
 	if c.dstW != c.srcW || c.dstH != c.srcH {
 		procSetStretchBltMode.Call(c.memDC, colorOnColor)
-		ok, _, _ = procStretchBlt.Call(
+		ok, _, lastEr = procStretchBlt.Call(
 			c.memDC, 0, 0, uintptr(c.dstW), uintptr(c.dstH),
 			c.srcDC,
 			uintptr(uint32(c.srcX)), uintptr(uint32(c.srcY)),
 			uintptr(c.srcW), uintptr(c.srcH),
-			srcCopy,
+			srcCopyCaptureBlt,
 		)
 	} else {
-		ok, _, _ = procBitBlt.Call(
+		ok, _, lastEr = procBitBlt.Call(
 			c.memDC, 0, 0, uintptr(c.dstW), uintptr(c.dstH),
 			c.srcDC,
 			uintptr(uint32(c.srcX)), uintptr(uint32(c.srcY)),
-			srcCopy,
+			srcCopyCaptureBlt,
 		)
 	}
 	if ok == 0 {
-		return nil, fmt.Errorf("BitBlt/StretchBlt 失败（桌面可能处于锁屏或安全桌面）")
+		errno := uint32(0)
+		if ne, okErr := lastEr.(syscall.Errno); okErr {
+			errno = uint32(ne)
+		}
+		return nil, fmt.Errorf("%w（GetLastError=%d）", ErrBitBlt, errno)
 	}
 	raw := unsafe.Slice((*byte)(c.bits), c.dstW*c.dstH*4)
 	img := image.NewRGBA(image.Rect(0, 0, c.dstW, c.dstH))
