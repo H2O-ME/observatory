@@ -230,6 +230,7 @@ type Engine struct {
 
 	// 会话/桌面/后端状态（由 SetGrabMetaProvider + UpdateSessionInfo 维护）。
 	grabMetaFn     func() CaptureMeta
+	attemptMetaFn  func() CaptureMeta
 	sessionState   string
 	sessionDesktop string
 	sessionBackend string
@@ -238,6 +239,10 @@ type Engine struct {
 	workers        []int
 	errorKind      string
 	lockedByPolicy bool
+	// sessionEpoch 每次会话/桌面事件递增；frameEpoch 记录最近成功帧对应的代次。
+	// 两者不等说明当前帧/元数据属于旧桌面，Health 不得据此报 ok。
+	sessionEpoch uint64
+	frameEpoch   uint64
 }
 
 // NewEngine 构建引擎；clock 为 nil 时用系统时钟（单测注入固定时钟）。
@@ -429,6 +434,14 @@ func (e *Engine) SetGrabMetaProvider(fn func() CaptureMeta) {
 	e.mu.Unlock()
 }
 
+// SetGrabAttemptMetaProvider 注入最近一次抓屏尝试（含失败）的元数据来源，
+// 用于失败原因分类（例如 BitBlt 失败时判断是否处于 Winlogon 安全桌面）。
+func (e *Engine) SetGrabAttemptMetaProvider(fn func() CaptureMeta) {
+	e.mu.Lock()
+	e.attemptMetaFn = fn
+	e.mu.Unlock()
+}
+
 // UpdateSessionInfo 由会话监听/周期探测更新当前会话数、worker 列表和兜底会话状态。
 func (e *Engine) UpdateSessionInfo(sessionState, desktop string, sessionID, sessions int, workers []int) {
 	e.mu.Lock()
@@ -462,6 +475,7 @@ func (e *Engine) UpdateControlMetaState(sessionState, desktop string, sessionID 
 func (e *Engine) HandleSessionEvent(evType string) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	e.sessionEpoch++
 	e.signature = nil
 	e.streak = 0
 	e.lastCaptureMS = 0
@@ -494,11 +508,16 @@ func (e *Engine) Health() Health {
 		ErrorKind:           e.errorKind,
 	}
 	grabMetaFn := e.grabMetaFn
+	attemptMetaFn := e.attemptMetaFn
+	controlActive := e.controlActive
+	failures := e.failures
+	stale := e.frameEpoch != e.sessionEpoch
 	e.mu.Unlock()
 
 	// helper 在会话内通过 OpenInputDesktop 拿到的桌面/后端是地面真值，优先采用。
-	if grabMetaFn != nil {
-		m := grabMetaFn()
+	// 失败时用最近一次尝试的元数据（含失败），正常时用最近成功帧元数据；
+	// 会话切换后到新帧产出前（stale）不沿用旧元数据，避免锁屏/解锁瞬间闪回旧状态。
+	applyMeta := func(m CaptureMeta) {
 		if m.Desktop != "" {
 			health.Desktop = m.Desktop
 		}
@@ -511,6 +530,20 @@ func (e *Engine) Health() Health {
 		if m.SessionID != 0 {
 			health.SessionID = int(m.SessionID)
 		}
+	}
+	switch {
+	case controlActive:
+		if grabMetaFn != nil {
+			applyMeta(grabMetaFn())
+		}
+	case failures > 0:
+		if attemptMetaFn != nil {
+			applyMeta(attemptMetaFn())
+		} else if grabMetaFn != nil {
+			applyMeta(grabMetaFn())
+		}
+	case !stale && grabMetaFn != nil:
+		applyMeta(grabMetaFn())
 	}
 
 	e.mu.Lock()
@@ -554,6 +587,11 @@ func (e *Engine) Health() Health {
 	case e.lastFrameMS == 0:
 		health.State = "starting"
 		health.Reason = "尚未产出首帧"
+	case e.frameEpoch != e.sessionEpoch:
+		// 会话/桌面刚变化：旧帧属于旧桌面，等下一帧确认前保持 starting，
+		// 既不误报 ok，也不触发服务端把 control 能力位关掉。
+		health.State = "starting"
+		health.Reason = "桌面状态变化，等待新帧确认"
 	default:
 		health.State = "ok"
 		health.Reason = ""
@@ -628,6 +666,7 @@ func (e *Engine) markGrabOKLocked() {
 func (e *Engine) markFrameLocked(nowMS int64, jpegData []byte, width, height, score int, kind string, quality int) Frame {
 	e.markGrabOKLocked()
 	e.lastFrameMS = nowMS
+	e.frameEpoch = e.sessionEpoch
 	e.frames++
 	frame := Frame{
 		ID:         newFrameID(),
@@ -664,8 +703,12 @@ func (e *Engine) markFailureLocked(nowMS int64, err error) {
 		e.errorKind = ErrKindDisabledByPolicy
 	} else {
 		desktop := e.sessionDesktop
-		if e.grabMetaFn != nil {
-			if m := e.grabMetaFn(); m.Desktop != "" {
+		metaFn := e.attemptMetaFn
+		if metaFn == nil {
+			metaFn = e.grabMetaFn
+		}
+		if metaFn != nil {
+			if m := metaFn(); m.Desktop != "" {
 				desktop = m.Desktop
 			}
 		}

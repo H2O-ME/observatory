@@ -34,7 +34,7 @@ import (
 )
 
 // FALLBACK_VERSION 与 Python version.py 保持一致；正常取 exe 旁的 VERSION 文件。
-const FALLBACK_VERSION = "0.3.56"
+const FALLBACK_VERSION = "0.3.57"
 
 var versionRE = regexp.MustCompile(`^\d+\.\d+\.\d+$`)
 
@@ -202,6 +202,7 @@ func Build(console bool) (*App, error) {
 		}
 		return grabber.LastMeta()
 	})
+	a.captureEngine.SetGrabAttemptMetaProvider(grabber.LastAttemptMeta)
 	if frames, qerr := frameq.New(filepath.Join(paths.DataDir, "frames-pending"), frameq.DefaultMaxEntries); qerr != nil {
 		log.Printf("帧队列目录不可用（截图/时间线上传禁用）: %v", qerr)
 	} else {

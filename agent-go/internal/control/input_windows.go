@@ -429,14 +429,27 @@ func (s *InputState) HandleEvent(ev map[string]any) bool {
 		}
 		return true
 	case "text":
-		units := textToUTF16Units(toString(ev["text"]))
-		if len(units) == 0 {
+		text := toString(ev["text"])
+		if text == "" {
 			return false
 		}
-		events := make([]winInput, 0, len(units)*2)
-		for _, unit := range units {
-			events = append(events, newKeyInput(0, true, unit, true))
-			events = append(events, newKeyInput(0, false, unit, true))
+		var events []winInput
+		if toBool(ev["vk"]) || isSecureInputDesktop() {
+			// Winlogon/锁屏密码框不接受 Unicode 注入：显式 vk 或安全桌面自动转 VK。
+			events = textToKeyInputs(text, s.keys[vkShift])
+		} else {
+			units := textToUTF16Units(text)
+			if len(units) == 0 {
+				return false
+			}
+			events = make([]winInput, 0, len(units)*2)
+			for _, unit := range units {
+				events = append(events, newKeyInput(0, true, unit, true))
+				events = append(events, newKeyInput(0, false, unit, true))
+			}
+		}
+		if len(events) == 0 {
+			return false
 		}
 		for start := 0; start < len(events); start += maxInputBatch {
 			end := start + maxInputBatch

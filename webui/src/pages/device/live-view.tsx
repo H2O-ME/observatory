@@ -1,10 +1,11 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { CSSProperties } from "react";
-import { Expand, Keyboard, MousePointer2, Power, RefreshCw, Shrink, WifiOff } from "lucide-react";
+import { Expand, Keyboard, Lock, MousePointer2, Power, RefreshCw, Shrink, WifiOff } from "lucide-react";
 
 import { FrameStage } from "@/components/frame-view";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
 import { api, isApiError } from "@/lib/api";
 import { cn } from "@/lib/utils";
@@ -123,6 +124,55 @@ function vkCodeFor(event: React.KeyboardEvent): number {
   if (event.code.startsWith("Key") && event.code.length === 4) return event.code.charCodeAt(3);
   if (event.code.startsWith("Digit") && event.code.length === 6) return event.code.charCodeAt(5);
   return 0;
+}
+
+/**
+ * US 布局下 ASCII 可打印字符 → Windows VK + 是否需要 Shift。
+ * 锁屏/Winlogon 密码框不接受 KEYEVENTF_UNICODE 注入，物理键盘输入必须走真实 VK。
+ */
+function asciiKeyFor(ch: string): { code: number; shift: boolean } | null {
+  if (ch.length !== 1) return null;
+  const code = ch.charCodeAt(0);
+  if (code >= 0x61 && code <= 0x7a) return { code: code - 0x20, shift: false };
+  if (code >= 0x41 && code <= 0x5a) return { code, shift: true };
+  if (code >= 0x30 && code <= 0x39) return { code, shift: false };
+  const map: Record<string, [number, boolean]> = {
+    " ": [0x20, false],
+    "!": [0x31, true],
+    "@": [0x32, true],
+    "#": [0x33, true],
+    $: [0x34, true],
+    "%": [0x35, true],
+    "^": [0x36, true],
+    "&": [0x37, true],
+    "*": [0x38, true],
+    "(": [0x39, true],
+    ")": [0x30, true],
+    "-": [0xbd, false],
+    _: [0xbd, true],
+    "=": [0xbb, false],
+    "+": [0xbb, true],
+    "[": [0xdb, false],
+    "{": [0xdb, true],
+    "]": [0xdd, false],
+    "}": [0xdd, true],
+    "\\": [0xdc, false],
+    "|": [0xdc, true],
+    ";": [0xba, false],
+    ":": [0xba, true],
+    "'": [0xde, false],
+    '"': [0xde, true],
+    ",": [0xbc, false],
+    "<": [0xbc, true],
+    ".": [0xbe, false],
+    ">": [0xbe, true],
+    "/": [0xbf, false],
+    "?": [0xbf, true],
+    "`": [0xc0, false],
+    "~": [0xc0, true],
+  };
+  const entry = map[ch];
+  return entry ? { code: entry[0], shift: entry[1] } : null;
 }
 
 /** One telemetry cell of the live status strip. */
@@ -399,6 +449,8 @@ export function LiveView({ device }: Props) {
   const [fps, setFps] = useState(0);
   const [rttMs, setRttMs] = useState<number | null>(null);
   const [textValue, setTextValue] = useState("");
+  const [forceVk, setForceVk] = useState(false);
+  const [unlockPassword, setUnlockPassword] = useState("");
   const [isFullscreen, setIsFullscreen] = useState(false);
   // 手表 WebView 的 Fullscreen API 多半被禁用：调用不存在、被拒或解析成功却
   // 永远不触发 fullscreenchange。检测到任何一种情况就退回 CSS 固定层全屏
@@ -498,6 +550,13 @@ export function LiveView({ device }: Props) {
   const uid = device.uid;
   const issue = controlUnavailableReason(device.presence);
   const padIssue = inputControlUnavailableReason(device.presence, device.agent_version);
+  const capture = device.presence.capture;
+  const captureSessionState = capture?.session_state ?? "";
+  const secureDesktop =
+    captureSessionState === "LOCKED" ||
+    captureSessionState === "LOGON_UI" ||
+    captureSessionState === "SECURE_DESKTOP" ||
+    (!!capture?.desktop && capture.desktop.toLowerCase() !== "default");
   // W1: 授权请求在途时设备可能失去实时能力。这种情况下世代号不会变（没有
   // 调用 stop），但 start 的闭包拿到的是发起时的旧 issue，所以用 ref 读"当前"
   // 可用性，授权返回后再判一次。在 effect 里同步，避免渲染期写 ref。
@@ -1715,6 +1774,22 @@ export function LiveView({ device }: Props) {
     Meta: 0x5b,
   };
 
+  const sendKeyTap = (code: number) => {
+    send({ type: "input", ev: { kind: "key", code, down: true } });
+    send({ type: "input", ev: { kind: "key", code, down: false } });
+  };
+
+  /** 发送 ASCII 物理键；用户已按住 Shift 时直接复用，否则按字符需要临时合成。 */
+  const sendAsciiKey = (code: number, shift: boolean) => {
+    if (!shift || heldModifiersRef.current.has(0x10)) {
+      sendKeyTap(code);
+      return;
+    }
+    send({ type: "input", ev: { kind: "key", code: 0x10, down: true } });
+    sendKeyTap(code);
+    send({ type: "input", ev: { kind: "key", code: 0x10, down: false } });
+  };
+
   const onKeyDown = (event: React.KeyboardEvent) => {
     if (!sessionRef.current) return;
     // Ctrl+Alt+Backspace is the console's secure-attention sequence.
@@ -1724,10 +1799,16 @@ export function LiveView({ device }: Props) {
       send({ type: "input", ev: { kind: "key", code: 0x2e, down: false } });
       return;
     }
-    // Printable characters travel as text so the remote layout decides the key.
+    // ASCII printable characters travel as real VK keys (Winlogon password box
+    // rejects KEYEVENTF_UNICODE); non-ASCII falls back to Unicode text injection.
     if (event.key.length === 1 && !event.ctrlKey && !event.altKey && !event.metaKey) {
       event.preventDefault();
-      send({ type: "input", ev: { kind: "text", text: event.key } });
+      const ascii = asciiKeyFor(event.key);
+      if (ascii) {
+        sendAsciiKey(ascii.code, ascii.shift);
+      } else {
+        send({ type: "input", ev: { kind: "text", text: event.key, vk: true } });
+      }
       return;
     }
     const code = vkCodeFor(event);
@@ -1755,19 +1836,30 @@ export function LiveView({ device }: Props) {
     }
   };
 
-  /** 发送文本；换行还原成远端回车（Unicode 注入不带按键语义）。 */
+  /** 发送文本；换行还原成远端回车（Unicode 注入不带按键语义）。
+   *  安全桌面（锁屏/登录/UAC）或手动强制 VK 时，文本由受控端拆成 VK+Shift 序列。 */
   const sendText = (value: string) => {
     if (!value) return;
+    const vk = forceVk || secureDesktop;
     const segments = value.split(/\r?\n/);
     segments.forEach((segment, index) => {
       if (segment) {
-        send({ type: "input", ev: { kind: "text", text: segment } });
+        send({ type: "input", ev: vk ? { kind: "text", text: segment, vk: true } : { kind: "text", text: segment } });
       }
       if (index < segments.length - 1) {
         send({ type: "input", ev: { kind: "key", code: 0x0d, down: true } });
         send({ type: "input", ev: { kind: "key", code: 0x0d, down: false } });
       }
     });
+  };
+
+  /** 锁屏/登录界面密码：始终走 VK 序列并回车，发送后立即清空，不保存。 */
+  const sendUnlockPassword = () => {
+    if (!unlockPassword) return;
+    send({ type: "input", ev: { kind: "text", text: unlockPassword, vk: true } });
+    send({ type: "input", ev: { kind: "key", code: 0x0d, down: true } });
+    send({ type: "input", ev: { kind: "key", code: 0x0d, down: false } });
+    setUnlockPassword("");
   };
 
   const requestFullscreen = () => {
@@ -2131,6 +2223,45 @@ export function LiveView({ device }: Props) {
           }}
         >
           发送
+        </Button>
+      </div>
+
+      <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-border bg-card px-2.5 py-2 text-xs text-muted-foreground">
+        <label className="inline-flex cursor-pointer items-center gap-2">
+          <input
+            type="checkbox"
+            className="size-3.5 accent-foreground"
+            checked={forceVk}
+            onChange={(event) => setForceVk(event.target.checked)}
+          />
+          强制 VK 码输入（锁屏/安全桌面/画面不可见时）
+        </label>
+        {secureDesktop ? <span className="text-warning">检测到安全桌面，已自动使用 VK 码</span> : null}
+      </div>
+
+      <div className="grid grid-cols-[auto_minmax(0,1fr)_auto] items-center gap-2 rounded-md border border-border bg-card p-2.5">
+        <Lock className="size-4 shrink-0 text-muted-foreground" aria-hidden />
+        <Input
+          type="password"
+          autoComplete="off"
+          placeholder="远程解锁密码（仅本次发送，不保存；发送后清空）"
+          aria-label="远程解锁密码"
+          value={unlockPassword}
+          onChange={(event) => setUnlockPassword(event.target.value)}
+          onKeyDown={(event) => {
+            if (event.key === "Enter") {
+              event.preventDefault();
+              sendUnlockPassword();
+            }
+          }}
+        />
+        <Button
+          variant="outline"
+          className="min-h-9"
+          onClick={sendUnlockPassword}
+          disabled={!session || !unlockPassword}
+        >
+          输入密码
         </Button>
       </div>
 

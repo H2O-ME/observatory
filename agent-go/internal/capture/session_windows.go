@@ -47,19 +47,43 @@ type ProcessGrabber struct {
 	LockscreenFn func() bool
 	Timeout      time.Duration
 	// lastSession 最近一次跨会话采屏选中的 WTS 会话 id（随帧上传 session_id）。
-	lastSession atomic.Int64
-	lastMeta    atomic.Pointer[CaptureMeta]
+	lastSession     atomic.Int64
+	lastMeta        atomic.Pointer[CaptureMeta]
+	lastAttemptMeta atomic.Pointer[CaptureMeta]
 }
 
 // SessionID 返回最近一次抓屏选中的 WTS 会话 id（0 表示未知/本地模式）。
 func (g *ProcessGrabber) SessionID() int { return int(g.lastSession.Load()) }
 
-// LastMeta 最近一次抓屏 helper 上报的真实元数据（后端/输入桌面/会话状态）。
+// LastMeta 最近一次成功抓屏 helper 上报的真实元数据（后端/输入桌面/会话状态）。
 func (g *ProcessGrabber) LastMeta() CaptureMeta {
 	if p := g.lastMeta.Load(); p != nil {
 		return *p
 	}
 	return CaptureMeta{}
+}
+
+// LastAttemptMeta 最近一次抓屏尝试（含失败）的元数据，用于失败原因分类。
+func (g *ProcessGrabber) LastAttemptMeta() CaptureMeta {
+	if p := g.lastAttemptMeta.Load(); p != nil {
+		return *p
+	}
+	return CaptureMeta{}
+}
+
+// recordMeta 记录一次抓屏尝试的元数据：失败尝试只更新 lastAttemptMeta，
+// 不覆盖成功帧的 lastMeta，避免锁屏失败元数据污染健康快照或反之。
+func (g *ProcessGrabber) recordMeta(meta CaptureMeta, ok, success bool) {
+	if !ok {
+		return
+	}
+	g.lastAttemptMeta.Store(&meta)
+	if meta.SessionID != 0 {
+		g.lastSession.Store(int64(meta.SessionID))
+	}
+	if success {
+		g.lastMeta.Store(&meta)
+	}
 }
 
 func (g *ProcessGrabber) backendPref() string {
@@ -106,19 +130,17 @@ func (g *ProcessGrabber) Grab(quality, maxWidth int) ([]byte, int, int, error) {
 		}
 		data, stderr, err = runSessionHelperScopeID(g.ExePath, args, timeout, scope, &g.lastSession)
 	}
-	if meta, ok := parseOnceMeta(stderr); ok {
-		g.lastMeta.Store(&meta)
-		if meta.SessionID != 0 {
-			g.lastSession.Store(int64(meta.SessionID))
-		}
-	}
+	meta, hasMeta := parseOnceMeta(stderr)
 	if err != nil {
+		g.recordMeta(meta, hasMeta, false)
 		return nil, 0, 0, err
 	}
-	cfg, err := jpeg.DecodeConfig(bytes.NewReader(data))
-	if err != nil || cfg.Width <= 0 || cfg.Height <= 0 {
-		return nil, 0, 0, fmt.Errorf("采屏 helper 输出不是有效 JPEG: %v", err)
+	cfg, cfgErr := jpeg.DecodeConfig(bytes.NewReader(data))
+	if cfgErr != nil || cfg.Width <= 0 || cfg.Height <= 0 {
+		g.recordMeta(meta, hasMeta, false)
+		return nil, 0, 0, fmt.Errorf("采屏 helper 输出不是有效 JPEG: %v", cfgErr)
 	}
+	g.recordMeta(meta, hasMeta, true)
 	return data, cfg.Width, cfg.Height, nil
 }
 
