@@ -5,8 +5,8 @@ The bundle is intentionally onedir: an auto-update swaps a whole directory, whic
 is atomic on NTFS, whereas replacing a running onefile executable requires a reboot
 or a second stage binary.
 
-`VERSION` from the repository root is bundled so a frozen build reports the same
-number as the server and the installer.
+`agent/VERSION` (the Python agent's independent version line) is bundled so a
+frozen build reports its own package version.
 """
 
 from pathlib import Path
@@ -14,7 +14,7 @@ from pathlib import Path
 SPEC_DIR = Path(SPECPATH).resolve()
 AGENT_DIR = SPEC_DIR.parent
 REPO_ROOT = AGENT_DIR.parent
-VERSION_FILE = REPO_ROOT / "VERSION"
+VERSION_FILE = AGENT_DIR / "VERSION"
 
 hiddenimports = [
     # pywin32 pieces imported lazily by the service / pipe / session code.

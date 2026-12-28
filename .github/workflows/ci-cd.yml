@@ -1,28 +1,35 @@
 name: ci-cd
 
-# 极简交付链路（0.3.7 末重构，用户拍板）：
-#   push main → 质量门禁（pytest + ruff + webui typecheck）
-#   → ubuntu 构建「前后端一体」镜像推 ghcr.io（~90s，gha 缓存）
-#   → SSH 通知香港服务器 docker compose pull && up -d（秒级，零本地构建）
-#   受控端 exe 仅当 agent/**（或 VERSION）变更时才动用 Windows runner（2 倍费率），
-#   产物挂固定 Release tag latest-agent，由香港服务器自行下载登记。
-#   0.3.26 约定（用户定）：版本号只在**受控端有变更**时递增。纯 webui/服务端改动
-#   直接推 main 按 latest/sha 镜像部署，不发 tag、不 bump VERSION——没有新版本号
-#   就不会有"新包"下发，设备也不会为同一份 exe 白拉 26.5MB 并占掉更新冷却窗。
-#   tools/release.sh 会拦截不含 agent/** 的发布（确需发版加 --force）。
-#
-# 0.3.7 审计 O05：原来"质量门禁只在本地"，于是 deploy-hk 会在测试从未运行的情况下
-# 直接上线——A10（换库前快照缺 stdin、静默失败）正是这样被推上生产的。
-# 现在 gate 是 deploy-hk 的强依赖：测试不过就不部署。
+# 按组件独立的按需交付链路（server / Python 受控端 / Go 受控端三条版本线）：
+#   push main → changes（版本一致性 + 路径过滤 + Release 资产检查）
+#   ├─ 服务端变更（server/**、webui/**、根 VERSION、deploy/**）
+#   │    → gate-python（需 Python 相关变更）→ gate-webui（需 webui 变更）→ gate
+#   │    → build-server（ghcr 镜像）→ deploy-hk（pull-and-restart.sh，健康失败自动回滚）
+#   ├─ Python 受控端版本未发布（agent/VERSION 对应的 latest-agent 资产缺失或手动强制）
+#   │    → gate-python（Windows-only 测试前先门禁）→ build-agent（windows-latest）
+#   │    → register-agent（GitHub runner 下载校验后经 SSH 登记进控制台）
+#   └─ Go 受控端版本未发布（agent-go/VERSION 对应的 latest-go-agent 资产缺失或手动强制）
+#        → gate-go（windows-latest go test）→ build-agent-go（ubuntu 交叉编译）
+#        → register-agent-go（GitHub runner 下载校验后经 SSH 登记进控制台）
+# 受控端包登记不再放在香港服务器上执行（香港机房到 api.github.com 不稳定），
+# 也不再和 deploy-hk 绑定；只有对应组件的包需要更新时才跑对应构建与登记。
+# 纯文档 / 纯工具改动只跑 changes 里的版本一致性检查，不再全量构建与测试。
 
 on:
   push:
     branches: [main]
-    tags: ["v*.*.*"]
   workflow_dispatch:
     inputs:
+      force_server:
+        description: "强制构建并部署服务端镜像"
+        type: boolean
+        default: false
       force_agent:
-        description: "强制构建受控端 exe（本次提交没有 agent/** 变更时用）"
+        description: "强制构建 Python 受控端包（即使该版本已发布）"
+        type: boolean
+        default: false
+      force_agent_go:
+        description: "强制构建 Go 受控端包（即使该版本已发布）"
         type: boolean
         default: false
 
@@ -35,68 +42,126 @@ permissions:
 
 jobs:
   changes:
-    name: 变更过滤
+    name: 变更过滤与版本检查
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
+      server: ${{ steps.decide.outputs.server }}
+      webui: ${{ steps.decide.outputs.webui }}
+      python_quality: ${{ steps.decide.outputs.python_quality }}
+      agent_go_code: ${{ steps.decide.outputs.agent_go_code }}
       agent: ${{ steps.decide.outputs.agent }}
       agent_go: ${{ steps.decide.outputs.agent_go }}
-      webui: ${{ steps.filter.outputs.webui }}
     steps:
       - uses: actions/checkout@v4
       - uses: dorny/paths-filter@v3
         id: filter
         with:
           filters: |
-            agent:
-              - 'agent/**'
+            server:
+              - 'server/**'
+              - 'webui/**'
               - 'VERSION'
-            agent_go:
-              - 'agent-go/**'
-              - 'VERSION'
+              - 'deploy/**'
             webui:
               - 'webui/**'
-      # 修门禁的提交未必再动 agent/**，主分支也要补建尚未发布的 VERSION。
+            python_quality:
+              - 'server/**'
+              - 'agent/**'
+              - 'tests/**'
+              - 'tools/**'
+              - 'requirements-dev.txt'
+              - 'pytest.ini'
+              - 'ruff.toml'
+              - 'VERSION'
+            agent_go_code:
+              - 'agent-go/**'
+      # 受控端版本线独立：只有对应版本文件指向的 zip 尚未发布（或手动 force）时才构建。
+      # 这样服务端/WebUI 升版不会连带重建 Python/Go 包，Go 升版也不会连带 Python 检查与服务端部署。
       - id: decide
         env:
           GH_TOKEN: ${{ github.token }}
-          AGENT_CHANGED: ${{ steps.filter.outputs.agent }}
-          AGENT_GO_CHANGED: ${{ steps.filter.outputs.agent_go }}
+          SERVER_CHANGED: ${{ steps.filter.outputs.server }}
+          WEBUI_CHANGED: ${{ steps.filter.outputs.webui }}
+          PYTHON_QUALITY_CHANGED: ${{ steps.filter.outputs.python_quality }}
+          AGENT_GO_CODE_CHANGED: ${{ steps.filter.outputs.agent_go_code }}
+          FORCE_SERVER: ${{ inputs.force_server }}
           FORCE_AGENT: ${{ inputs.force_agent }}
+          FORCE_AGENT_GO: ${{ inputs.force_agent_go }}
         run: |
           set -euo pipefail
-          agent="$AGENT_CHANGED"
-          agent_go="$AGENT_GO_CHANGED"
+          server="$SERVER_CHANGED"
+          webui="$WEBUI_CHANGED"
+          python_quality="$PYTHON_QUALITY_CHANGED"
+          agent_go_code="$AGENT_GO_CODE_CHANGED"
+          if [ "$FORCE_SERVER" = "true" ]; then
+            server="true"
+            webui="true"
+            python_quality="true"
+            echo "手动触发：强制构建并部署服务端"
+          fi
+
+          agent="false"
+          agent_go="false"
           if [ "$FORCE_AGENT" = "true" ]; then
             agent="true"
-            echo "手动触发：强制构建受控端 exe"
+            echo "手动触发：强制构建 Python 受控端包"
           fi
-          if [ "$GITHUB_REF" = "refs/heads/main" ]; then
-            version="$(<VERSION)"
-            [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
-            if [ "$agent" != "true" ]; then
-              published="$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
-                --jq '.[] | select(.tag_name == "latest-agent" and (.draft | not)) | .assets[] | select(.state == "uploaded") | .name')"
-              if ! grep -Fxq -- "observatory-agent-$version.zip" <<< "$published"; then
-                agent="true"
-                printf '受控端 %s 尚未发布，补建产物\n' "$version"
-              fi
-            fi
-            if [ "$agent_go" != "true" ]; then
-              published_go="$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
-                --jq '.[] | select(.tag_name == "latest-go-agent" and (.draft | not)) | .assets[] | select(.state == "uploaded") | .name')"
-              if ! grep -Fxq -- "observatory-goagent-$version.zip" <<< "$published_go"; then
-                agent_go="true"
-                printf 'Go 受控端 %s 尚未发布，补建产物\n' "$version"
-              fi
-            fi
+          if [ "$FORCE_AGENT_GO" = "true" ]; then
+            agent_go="true"
+            echo "手动触发：强制构建 Go 受控端包"
           fi
-          echo "agent=$agent" >> "$GITHUB_OUTPUT"
-          echo "agent_go=$agent_go" >> "$GITHUB_OUTPUT"
-          echo "受控端需要构建: $agent / Go 受控端需要构建: $agent_go"
+
+          # main 上补建尚未发布的受控端版本；版本已发布则跳过，避免重复动用 Windows runner。
+          case "$GITHUB_REF" in
+            refs/heads/main)
+              if [ "$agent" != "true" ]; then
+                version="$(<agent/VERSION)"
+                [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+                published="$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
+                  --jq '.[] | select(.tag_name == "latest-agent" and (.draft | not)) | .assets[] | select(.state == "uploaded") | .name')"
+                if grep -Fxq -- "observatory-agent-$version.zip" <<< "$published"; then
+                  echo "Python 受控端 $version 已发布，无需构建"
+                else
+                  agent="true"
+                  printf 'Python 受控端 %s 尚未发布，构建产物\n' "$version"
+                fi
+              fi
+              if [ "$agent_go" != "true" ]; then
+                go_version="$(<agent-go/VERSION)"
+                [[ "$go_version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+                published_go="$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
+                  --jq '.[] | select(.tag_name == "latest-go-agent" and (.draft | not)) | .assets[] | select(.state == "uploaded") | .name')"
+                if grep -Fxq -- "observatory-goagent-$go_version.zip" <<< "$published_go"; then
+                  echo "Go 受控端 $go_version 已发布，无需构建"
+                else
+                  agent_go="true"
+                  printf 'Go 受控端 %s 尚未发布，构建产物\n' "$go_version"
+                fi
+              fi
+              ;;
+          esac
+
+          {
+            echo "server=$server"
+            echo "webui=$webui"
+            echo "python_quality=$python_quality"
+            echo "agent_go_code=$agent_go_code"
+            echo "agent=$agent"
+            echo "agent_go=$agent_go"
+          } >> "$GITHUB_OUTPUT"
+          printf '按需触发结果：server=%s webui=%s python_quality=%s agent_go_code=%s agent=%s agent_go=%s\n' \
+            "$server" "$webui" "$python_quality" "$agent_go_code" "$agent" "$agent_go"
+      # gate-python 的 pytest 已包含版本一致性测试；只有它不跑时才补一次轻量检查，
+      # 避免同一套测试在 CI 里重复执行。
+      - name: 版本一致性快速检查（仅当 Python 门禁不运行时）
+        if: steps.filter.outputs.python_quality != 'true' && steps.decide.outputs.agent != 'true'
+        run: python3 tools/set_version.py --check
 
   gate-python:
     name: Python 检查
+    needs: [changes]
+    if: needs.changes.outputs.python_quality == 'true' || needs.changes.outputs.agent == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -117,6 +182,8 @@ jobs:
 
   gate-webui:
     name: WebUI 类型检查
+    needs: [changes]
+    if: needs.changes.outputs.webui == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -136,9 +203,12 @@ jobs:
           pnpm typecheck
 
   gate:
-    name: 质量门禁（测试通过才允许部署）
-    needs: [gate-python, gate-webui]
-    if: always()
+    name: 服务端质量门禁（测试通过才允许部署）
+    needs: [changes, gate-python, gate-webui]
+    if: >-
+      always() &&
+      needs.changes.result == 'success' &&
+      needs.changes.outputs.server == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 2
     steps:
@@ -147,14 +217,20 @@ jobs:
           PYTHON_RESULT: ${{ needs.gate-python.result }}
           WEBUI_RESULT: ${{ needs.gate-webui.result }}
         run: |
+          set -euo pipefail
           printf 'Python: %s\nWebUI: %s\n' "$PYTHON_RESULT" "$WEBUI_RESULT"
-          test "$PYTHON_RESULT" = success && test "$WEBUI_RESULT" = success
+          for result in "$PYTHON_RESULT" "$WEBUI_RESULT"; do
+            case "$result" in
+              success|skipped) ;;
+              *) echo "质量门禁失败：$result" >&2; exit 1 ;;
+            esac
+          done
 
   gate-go:
     name: Go 受控端单测（Windows 环境）
-    # agent-go 依赖 windows 包，必须在 Windows runner 上跑；仅 agent-go/agent 变更时触发。
+    # agent-go 依赖 windows 包，必须在 Windows runner 上跑；仅 Go 变更或 Go 包按需构建时触发。
     needs: [changes]
-    if: needs.changes.outputs.agent_go == 'true' || needs.changes.outputs.agent == 'true'
+    if: needs.changes.outputs.agent_go_code == 'true' || needs.changes.outputs.agent_go == 'true'
     runs-on: windows-latest
     timeout-minutes: 15
     steps:
@@ -168,11 +244,10 @@ jobs:
         run: go test ./...
 
   build-agent:
-    name: 受控端 exe（仅 agent 变更时）
-    # 门禁是硬依赖：gate 失败时未经测试的 exe 绝不能替换 latest-agent Release
-    #（0.3.7 审计 O05 同型问题——"测试不过就不部署"必须覆盖所有产物出口）。
-    needs: [changes, gate]
-    if: needs.changes.outputs.agent == 'true' && needs.gate.result == 'success'
+    name: Python 受控端 exe（仅 agent 版本需要发布时）
+    # 门禁是硬依赖：gate-python 失败时未经测试的 exe 绝不能替换 latest-agent Release。
+    needs: [changes, gate-python]
+    if: needs.changes.outputs.agent == 'true' && needs.gate-python.result == 'success'
     runs-on: windows-latest
     timeout-minutes: 30
     permissions:
@@ -195,9 +270,6 @@ jobs:
         with:
           go-version-file: agent-go/go.mod
           cache-dependency-path: agent-go/go.sum
-      - name: Go 受控端单测
-        working-directory: agent-go
-        run: go test ./...
       - name: 构建 Go 受控端 exe（windows_only 集成测试需要）
         shell: bash
         run: |
@@ -206,19 +278,18 @@ jobs:
           cd agent-go
           GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" \
             -o dist/observatory-agent.exe ./cmd/agent
-          printf '%s' "$(<../VERSION)" > dist/VERSION
-      - name: Windows 专用测试（win/service、pipe、session——此前从未在 CI 跑过）
+          printf '%s' "$(<VERSION)" > dist/VERSION
+      - name: Windows 专用测试（win/service、pipe、session 与 Go 受控端集成）
         run: python -m pytest tests/ -q -m "windows_only"
-      - name: 构建 exe
+      - name: 构建 Python 受控端 exe（读取 agent/VERSION）
         shell: pwsh
         run: pwsh -File agent/build/build.ps1
       - name: 生成 SHA256SUMS
-        shell: pwsh
+        shell: bash
         run: |
-          Get-ChildItem agent/dist/*.zip | ForEach-Object {
-            $hash = (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower()
-            "$hash  $($_.Name)"
-          } | Set-Content agent/dist/SHA256SUMS
+          set -euo pipefail
+          cd agent/dist
+          sha256sum observatory-agent-*.zip > SHA256SUMS
       - name: 发布到固定 Release（latest-agent）
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -231,7 +302,7 @@ jobs:
           fi
           gh release upload latest-agent agent/dist/*.zip agent/dist/SHA256SUMS \
             --repo "$GITHUB_REPOSITORY" --clobber
-          # 清理旧版本 zip，避免 /latest-agent 同时挂多个 zip 让部署脚本取错包。
+          # 清理旧版本 zip，避免 /latest-agent 同时挂多个 zip 让登记逻辑取错包。
           current_zip="$(basename "$(ls agent/dist/*.zip | head -1)")"
           while read -r old_asset; do
             [[ -n "$old_asset" && "$old_asset" != "$current_zip" ]] || continue
@@ -239,12 +310,11 @@ jobs:
           done < <(gh release view latest-agent --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name' | grep -E '\.zip$' || true)
 
   build-agent-go:
-    name: Go 受控端并存包（仅 agent-go 变更时）
-    # 独立 Release latest-go-agent：绝不与 latest-agent 混放——服务器上线脚本
-    # 会把 latest-agent 的第一个 zip 当作 Python 受控端包登记，混放会登记错包。
+    name: Go 受控端并存包（仅 Go 版本需要发布时）
+    # 独立 Release latest-go-agent：绝不与 latest-agent 混放——两条包通道独立登记。
     # 严格灰度：Go 包只供控制台「Go 受控端」面板手动部署，不参与自动更新 offer。
-    needs: [changes, gate, gate-go]
-    if: needs.changes.outputs.agent_go == 'true' && needs.gate.result == 'success' && needs.gate-go.result == 'success'
+    needs: [changes, gate-go]
+    if: needs.changes.outputs.agent_go == 'true' && needs.gate-go.result == 'success'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -255,12 +325,12 @@ jobs:
         with:
           go-version-file: agent-go/go.mod
           cache-dependency-path: agent-go/go.sum
-      - name: 构建 Go 受控端包（纯 Go 交叉编译 Windows amd64）
+      - name: 构建 Go 受控端包（纯 Go 交叉编译 Windows amd64，读取 agent-go/VERSION）
         shell: bash
         run: |
           set -euo pipefail
           cd agent-go
-          version="$(<../VERSION)"
+          version="$(<VERSION)"
           mkdir -p dist
           GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" \
             -o dist/observatory-agent.exe ./cmd/agent
@@ -272,7 +342,7 @@ jobs:
           import zipfile
 
           dist = pathlib.Path("dist")
-          version = (pathlib.Path("..") / "VERSION").read_text().strip()
+          version = pathlib.Path("VERSION").read_text().strip()
           name = f"observatory-goagent-{version}.zip"
           target = dist / name
           with zipfile.ZipFile(target, "w", zipfile.ZIP_DEFLATED) as archive:
@@ -304,7 +374,8 @@ jobs:
 
   build-server:
     name: 服务端镜像 → ghcr
-    needs: gate
+    needs: [changes, gate]
+    if: needs.changes.outputs.server == 'true' && needs.gate.result == 'success'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:
@@ -318,6 +389,9 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
+      - name: 读取服务端版本
+        id: version
+        run: echo "version=$(<VERSION)" >> "$GITHUB_OUTPUT"
       - name: 构建并推送
         uses: docker/build-push-action@v5
         with:
@@ -325,25 +399,23 @@ jobs:
           file: server/Dockerfile
           push: true
           build-args: BUILD_VERSION=${{ github.sha }}
-          # latest+sha 每次 main/tag 都打；tag 推送额外打 vX.Y.Z 别名
+          # latest + commit sha 每次服务端构建都打；v<服务端版本> 作为版本别名
           tags: |
             ghcr.io/h2o-me/observatory:latest
             ghcr.io/h2o-me/observatory:${{ github.sha }}
-            ghcr.io/h2o-me/observatory:${{ github.ref_name }}
+            ghcr.io/h2o-me/observatory:v${{ steps.version.outputs.version }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
   deploy-hk:
-    name: 香港服务器拉取上线
-    needs: [changes, gate, build-server, build-agent, build-agent-go, gate-go]
+    name: 香港服务器拉取上线（仅服务端变更时）
+    needs: [changes, gate, build-server]
     if: >-
       always() &&
       needs.changes.result == 'success' &&
+      needs.changes.outputs.server == 'true' &&
       needs.gate.result == 'success' &&
-      needs.build-server.result == 'success' &&
-      (needs.build-agent.result == 'success' || needs.build-agent.result == 'skipped') &&
-      (needs.build-agent-go.result == 'success' || needs.build-agent-go.result == 'skipped') &&
-      (needs.gate-go.result == 'success' || needs.gate-go.result == 'skipped')
+      needs.build-server.result == 'success'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -358,7 +430,7 @@ jobs:
           printf '%s\n' "$OBS_DEPLOY_KEY" > "$HOME/obs_deploy_key"
       - name: 同步服务器部署脚本
         # 生产 /opt/observatory 是旧 checkout，不会自动跟随仓库 deploy/；先同步
-        # 本仓库的 pull-and-restart.sh（SHA 校验/健康通过后再登记受控端包）。
+        # 本仓库的 pull-and-restart.sh（SHA 校验/健康通过/失败回滚）。
         env:
           OBS_DEPLOY_HOST: ${{ secrets.OBS_DEPLOY_HOST }}
           OBS_DEPLOY_PORT: ${{ secrets.OBS_DEPLOY_PORT }}
@@ -386,7 +458,6 @@ jobs:
           OBS_DEPLOY_HOST: ${{ secrets.OBS_DEPLOY_HOST }}
           OBS_DEPLOY_PORT: ${{ secrets.OBS_DEPLOY_PORT }}
           OBS_DEPLOY_USER: ${{ secrets.OBS_DEPLOY_USER }}
-          AGENT_CHANGED: ${{ needs.changes.outputs.agent }}
         run: |
           set -euo pipefail
           IMG="ghcr.io/h2o-me/observatory:${{ github.sha }}"
@@ -410,7 +481,7 @@ jobs:
           if [[ "$ghcr_ok" == "1" ]]; then
             for attempt in 1 2 3; do
               if ssh "${ssh_base[@]}" "$TARGET" \
-                "bash /opt/observatory/deploy/pull-and-restart.sh ${{ github.sha }} $AGENT_CHANGED"; then
+                "bash /opt/observatory/deploy/pull-and-restart.sh ${{ github.sha }}"; then
                 exit 0
               fi
               echo "部署脚本失败（第 $attempt/3 次）" >&2
@@ -430,40 +501,155 @@ jobs:
             fi
             if [[ "$ok" == "1" ]]; then
               ssh "${ssh_base[@]}" "$TARGET" \
-                "OBS_SKIP_PULL=1 bash /opt/observatory/deploy/pull-and-restart.sh ${{ github.sha }} $AGENT_CHANGED" && exit 0
+                "OBS_SKIP_PULL=1 bash /opt/observatory/deploy/pull-and-restart.sh ${{ github.sha }}" && exit 0
             fi
             echo "直传部署失败（第 $attempt/3 次）" >&2
             sleep 10
           done
           exit 1
-      - name: 自动登记 Action 构建的最新 Go 受控端包
+
+  register-agent:
+    name: 登记 Python 受控端包（独立）
+    # 只有本次真正构建出 Python 包才登记；若服务端同时部署，则等部署健康通过后再登记，
+    # 避免容器重建与 package-add 并发。服务端未变更时 deploy-hk 为 skipped，本 job 独立执行。
+    needs: [changes, build-agent, deploy-hk]
+    if: >-
+      always() &&
+      needs.changes.result == 'success' &&
+      needs.build-agent.result == 'success' &&
+      (needs.deploy-hk.result == 'success' || needs.deploy-hk.result == 'skipped')
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    concurrency:
+      group: agent-package-register
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+      - name: 写入部署密钥
+        env:
+          OBS_DEPLOY_KEY: ${{ secrets.OBS_DEPLOY_KEY }}
+        run: |
+          set -euo pipefail
+          [ -n "$OBS_DEPLOY_KEY" ] || { echo "缺少 secret OBS_DEPLOY_KEY" >&2; exit 1; }
+          install -m 600 /dev/null "$HOME/obs_deploy_key"
+          printf '%s\n' "$OBS_DEPLOY_KEY" > "$HOME/obs_deploy_key"
+      - name: 下载并校验 Python 受控端包
         env:
           GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          version="$(<agent/VERSION)"
+          name="observatory-agent-$version.zip"
+          mkdir -p agent-release
+          gh release download latest-agent --repo "$GITHUB_REPOSITORY" \
+            --pattern "$name" --pattern SHA256SUMS --dir agent-release
+          (cd agent-release && tr -d '\r' < SHA256SUMS > SHA256SUMS.lf && sha256sum -c SHA256SUMS.lf)
+          echo "AGENT_PACKAGE_NAME=$name" >> "$GITHUB_ENV"
+      - name: 推送到服务器并登记进控制台
+        env:
           OBS_DEPLOY_HOST: ${{ secrets.OBS_DEPLOY_HOST }}
           OBS_DEPLOY_PORT: ${{ secrets.OBS_DEPLOY_PORT }}
           OBS_DEPLOY_USER: ${{ secrets.OBS_DEPLOY_USER }}
         run: |
           set -euo pipefail
-          version="$(<VERSION)"
-          name="observatory-goagent-$version.zip"
-          mkdir -p go-release
-          if ! gh release download latest-go-agent --repo "$GITHUB_REPOSITORY" \
-            --pattern "$name" --pattern SHA256SUMS --dir go-release 2>/dev/null; then
-            echo "latest-go-agent 尚无 $version 的 Go 包，跳过登记"
-            exit 0
-          fi
-          (cd go-release && sha256sum -c SHA256SUMS)
+          name="$AGENT_PACKAGE_NAME"
           scp_base=(-i "$HOME/obs_deploy_key" -P "$OBS_DEPLOY_PORT" \
             -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=15)
           ssh_base=(-i "$HOME/obs_deploy_key" -p "$OBS_DEPLOY_PORT" \
             -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new \
             -o ConnectTimeout=15 -o ServerAliveInterval=15)
+          TARGET="$OBS_DEPLOY_USER@$OBS_DEPLOY_HOST"
           for attempt in 1 2 3; do
-            if ssh "${ssh_base[@]}" "$OBS_DEPLOY_USER@$OBS_DEPLOY_HOST" "mkdir -p /opt/observatory/agent/dist" \
+            freeze="$(ssh "${ssh_base[@]}" "$TARGET" \
+              "if [ -f /opt/observatory/.update-freeze ]; then echo ice; else echo clear; fi")" || {
+              echo "检查更新冻结开关失败（第 $attempt/3 次）" >&2
+              sleep 10
+              continue
+            }
+            if [[ "$freeze" == "ice" ]]; then
+              echo "WARN: 存在 /opt/observatory/.update-freeze，跳过 Python 包登记"
+              exit 0
+            fi
+            if ssh "${ssh_base[@]}" "$TARGET" "mkdir -p /opt/observatory/agent/dist" \
+              && scp "${scp_base[@]}" "agent-release/$name" \
+                "$TARGET:/opt/observatory/agent/dist/$name" \
+              && ssh "${ssh_base[@]}" "$TARGET" \
+                "set -e; docker cp /opt/observatory/agent/dist/$name observatory-api:/data/tmp/$name; docker exec observatory-api rm -f /data/packages/$name >/dev/null 2>&1 || true; docker exec -w /srv observatory-api python -m observatory.cli package-add /data/tmp/$name; docker exec observatory-api rm -f /data/tmp/$name >/dev/null 2>&1 || true"; then
+              echo "Python 受控端包登记成功：$name"
+              exit 0
+            fi
+            echo "Python 包登记失败（第 $attempt/3 次）" >&2
+            sleep 10
+          done
+          exit 1
+
+  register-agent-go:
+    name: 登记 Go 受控端包（独立）
+    # 与 Python 包通道独立；只登记本次构建的 Go 包。服务端同时部署时等部署完成。
+    needs: [changes, build-agent-go, deploy-hk]
+    if: >-
+      always() &&
+      needs.changes.result == 'success' &&
+      needs.build-agent-go.result == 'success' &&
+      (needs.deploy-hk.result == 'success' || needs.deploy-hk.result == 'skipped')
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    concurrency:
+      group: agent-package-register
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+      - name: 写入部署密钥
+        env:
+          OBS_DEPLOY_KEY: ${{ secrets.OBS_DEPLOY_KEY }}
+        run: |
+          set -euo pipefail
+          [ -n "$OBS_DEPLOY_KEY" ] || { echo "缺少 secret OBS_DEPLOY_KEY" >&2; exit 1; }
+          install -m 600 /dev/null "$HOME/obs_deploy_key"
+          printf '%s\n' "$OBS_DEPLOY_KEY" > "$HOME/obs_deploy_key"
+      - name: 下载并校验 Go 受控端包
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          version="$(<agent-go/VERSION)"
+          name="observatory-goagent-$version.zip"
+          mkdir -p go-release
+          gh release download latest-go-agent --repo "$GITHUB_REPOSITORY" \
+            --pattern "$name" --pattern SHA256SUMS --dir go-release
+          (cd go-release && tr -d '\r' < SHA256SUMS > SHA256SUMS.lf && sha256sum -c SHA256SUMS.lf)
+          echo "AGENT_PACKAGE_NAME=$name" >> "$GITHUB_ENV"
+      - name: 推送到服务器并登记进控制台
+        env:
+          OBS_DEPLOY_HOST: ${{ secrets.OBS_DEPLOY_HOST }}
+          OBS_DEPLOY_PORT: ${{ secrets.OBS_DEPLOY_PORT }}
+          OBS_DEPLOY_USER: ${{ secrets.OBS_DEPLOY_USER }}
+        run: |
+          set -euo pipefail
+          name="$AGENT_PACKAGE_NAME"
+          scp_base=(-i "$HOME/obs_deploy_key" -P "$OBS_DEPLOY_PORT" \
+            -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=15)
+          ssh_base=(-i "$HOME/obs_deploy_key" -p "$OBS_DEPLOY_PORT" \
+            -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new \
+            -o ConnectTimeout=15 -o ServerAliveInterval=15)
+          TARGET="$OBS_DEPLOY_USER@$OBS_DEPLOY_HOST"
+          for attempt in 1 2 3; do
+            freeze="$(ssh "${ssh_base[@]}" "$TARGET" \
+              "if [ -f /opt/observatory/.update-freeze ]; then echo ice; else echo clear; fi")" || {
+              echo "检查更新冻结开关失败（第 $attempt/3 次）" >&2
+              sleep 10
+              continue
+            }
+            if [[ "$freeze" == "ice" ]]; then
+              echo "WARN: 存在 /opt/observatory/.update-freeze，跳过 Go 包登记"
+              exit 0
+            fi
+            if ssh "${ssh_base[@]}" "$TARGET" "mkdir -p /opt/observatory/agent/dist" \
               && scp "${scp_base[@]}" "go-release/$name" \
-              "$OBS_DEPLOY_USER@$OBS_DEPLOY_HOST:/opt/observatory/agent/dist/$name" \
-              && ssh "${ssh_base[@]}" "$OBS_DEPLOY_USER@$OBS_DEPLOY_HOST" \
-                "set -e; docker cp /opt/observatory/agent/dist/$name observatory-api:/data/tmp/$name; docker exec observatory-api rm -f /data/packages/$name >/dev/null 2>&1 || true; docker exec -w /srv observatory-api python -m observatory.cli package-add /data/tmp/$name; docker exec observatory-api rm -f /data/tmp/$name"; then
+                "$TARGET:/opt/observatory/agent/dist/$name" \
+              && ssh "${ssh_base[@]}" "$TARGET" \
+                "set -e; docker cp /opt/observatory/agent/dist/$name observatory-api:/data/tmp/$name; docker exec observatory-api rm -f /data/packages/$name >/dev/null 2>&1 || true; docker exec -w /srv observatory-api python -m observatory.cli package-add /data/tmp/$name; docker exec observatory-api rm -f /data/tmp/$name >/dev/null 2>&1 || true"; then
+              echo "Go 受控端包登记成功：$name"
               exit 0
             fi
             echo "Go 包登记失败（第 $attempt/3 次）" >&2

@@ -1,9 +1,10 @@
-"""Version helpers for the agent.
+"""Version helpers for the Python agent.
 
-Shares the exact algorithm and ``FALLBACK_VERSION`` value with the server so the
-console, the install script and the Windows service can never disagree. Kept as
-a separate module (rather than importing the server package) because the agent is
-frozen into its own onedir bundle.
+The Python agent has its own version line stored in ``agent/VERSION`` and
+``FALLBACK_VERSION`` below is kept in sync with that file. The server, WebUI
+and Go agent have independent version lines; ``resolve_version`` still reads
+the ``VERSION`` file bundled next to the frozen exe or inside ``agent/`` so a
+frozen bundle reports its own package version.
 """
 
 from __future__ import annotations
@@ -14,7 +15,7 @@ from pathlib import Path
 
 __all__ = ["FALLBACK_VERSION", "VERSION_RE", "parse_version", "resolve_version", "version_tuple", "is_newer"]
 
-FALLBACK_VERSION = "0.3.59"
+FALLBACK_VERSION = "0.3.54"
 
 VERSION_RE = re.compile(r"^\d+\.\d+\.\d+$")
 

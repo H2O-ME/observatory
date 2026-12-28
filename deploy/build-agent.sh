@@ -2,8 +2,8 @@
 # 在服务器上产出受控端 exe 包，并登记到控制台（自动更新就从这里取包）。
 #
 # 【推荐路径】不要用本脚本。受控端由 .github/workflows/ci-cd.yml 在 GitHub 的
-# Windows runner 上原生构建（仅 agent/** 或 VERSION 变更时），产物挂固定
-# Release `latest-agent`；上线时 deploy/pull-and-restart.sh 自行下载登记。
+# Windows runner 上原生构建（仅 agent/VERSION 尚未发布时），产物挂固定
+# Release `latest-agent`；由 CI 的 register-agent job 下载校验后经 SSH 登记。
 #
 # 背景：PyInstaller 不做交叉编译，Linux 上的 Python 只能产出 Linux 二进制，
 # 所以"在部署服务器上构建 Windows 包"必须靠 Wine 跑 Windows 版 Python。实测
@@ -15,7 +15,7 @@
 #   sudo bash deploy/build-agent.sh --from-release v0.2.8  # 取 CI 已发布的 Release 资产
 #
 # 注意：`--from-release` 在私有仓库下需要凭据（gh 已登录，或提供令牌）；
-# 正常链路里服务器侧由 deploy/pull-and-restart.sh 用 .gh_read_token 自行下载登记。
+# 正常链路里由 CI 的 register-agent job 下载校验后经 SSH 登记，不在服务器本机访问 GitHub。
 #
 # 无论哪种方式，产物都会：校验版本号 -> 放进数据卷 -> 调用 CLI 登记。
 # 登记之后，旧版本受控端会在下一次心跳自动更新，不需要重新安装。
@@ -40,7 +40,7 @@ warn() { printf '\033[33m[agent-build]\033[0m %s\n' "$*" >&2; }
 die()  { printf '\033[31m[agent-build] %s\033[0m\n' "$*" >&2; exit 1; }
 
 cd "$APP_DIR"
-VERSION="$(tr -d '[:space:]' < VERSION)"
+VERSION="$(tr -d '[:space:]' < agent/VERSION)"
 OUT_DIR="$APP_DIR/agent/dist"
 mkdir -p "$OUT_DIR"
 
@@ -147,5 +147,5 @@ case "$MODE" in
   *) build_with_wine ;;
 esac
 
-log "完成。当前服务器版本：$VERSION"
+log "完成。当前 Python 受控端版本：$VERSION"
 log "查看效果：控制台 -> 更新"

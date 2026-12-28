@@ -6,8 +6,8 @@
 # Produces agent/dist/observatory-agent-<version>.zip, ready to upload through the
 # console (设置 -> 受控端版本) or to copy to the server's packages directory.
 #
-# The version is read from the repository-root VERSION file, which is the single
-# source of truth shared with the server and the installer.
+# The version is read from agent/VERSION, the independent version line for the
+# Python agent package (server, WebUI and Go agent have their own version files).
 
 [CmdletBinding()]
 param(
@@ -24,7 +24,7 @@ $ErrorActionPreference = 'Stop'
 $BuildDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $AgentDir = Split-Path -Parent $BuildDir
 $RepoRoot = Split-Path -Parent $AgentDir
-$VersionFile = Join-Path $RepoRoot 'VERSION'
+$VersionFile = Join-Path $AgentDir 'VERSION'
 
 if (-not (Test-Path $VersionFile)) { throw "VERSION file not found at $VersionFile" }
 $Version = (Get-Content $VersionFile -Raw).Trim()

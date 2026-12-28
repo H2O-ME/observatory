@@ -28,7 +28,7 @@ from tests.helpers import TEST_ADMIN_PASSWORD, prepare_env
 
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 GO_EXE = REPO_ROOT / "agent-go" / "dist" / "observatory-agent.exe"
-GO_VERSION = (REPO_ROOT / "VERSION").read_text().strip()
+GO_VERSION = (REPO_ROOT / "agent-go" / "VERSION").read_text().strip()
 
 pytestmark = pytest.mark.windows_only
 

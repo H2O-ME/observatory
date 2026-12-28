@@ -3,7 +3,7 @@
 </p>
 
 <p align="center">
-  <a href="VERSION"><img src="https://img.shields.io/badge/version-0.3.59-111111?style=flat-square" alt="version"></a>
+  <a href="VERSION"><img src="https://img.shields.io/badge/version-0.3.58-111111?style=flat-square" alt="version"></a>
   <img src="https://img.shields.io/badge/Python-3.12-3776AB?style=flat-square&amp;logo=python&amp;logoColor=white" alt="Python 3.12">
   <img src="https://img.shields.io/badge/React-18-61DAFB?style=flat-square&amp;logo=react&amp;logoColor=06181f" alt="React 18">
   <img src="https://img.shields.io/badge/Docker-GHCR-2496ED?style=flat-square&amp;logo=docker&amp;logoColor=white" alt="Docker / GHCR">
@@ -26,7 +26,7 @@ Observatory 是一套自托管的设备观测与远程管理系统。控制服�
 
 ## 先看真实状态
 
-- 当前版本：**0.3.59**，根目录 [`VERSION`](VERSION) 是唯一来源。
+- 当前版本：**0.3.58**（服务端/WebUI，根 [`VERSION`](VERSION)）；Python 受控端 **0.3.54**（[`agent/VERSION`](agent/VERSION)）；Go 受控端 **0.3.59**（[`agent-go/VERSION`](agent-go/VERSION)）。三条版本线独立更新。
 - 只读健康检查（部署后自检用，域名换成你自己的控制台域名）：
 
 ```bash
@@ -130,7 +130,7 @@ pnpm dev
 cd webui && pnpm typecheck && pnpm build && pnpm check:legacy
 ```
 
-受控端的解析、帧协议、传输阶梯与更新回滚可在任意平台测试；真实采集、输入、文件与卸载清理只在 Windows 上执行。CI 不跑测试，质量门禁在本地；CI 负责构建镜像、构建变更的受控端包并上线。
+受控端的解析、帧协议、传输阶梯与更新回滚可在任意平台测试；真实采集、输入、文件与卸载清理只在 Windows 上执行。CI 按组件变更按需运行对应门禁与构建：Python 门禁包含版本一致性检查，纯 Go 变更不再重复跑 Python/WebUI 测试，受控端版本已发布时也不会重复构建包。
 
 ### 生产上线
 
@@ -149,7 +149,7 @@ tools/release.sh
 
 - 镜像在 GitHub Actions 中构建并推 GHCR；服务器只 `docker compose pull && up -d`，零服务器构建。首次引导脚本 `setup.sh` 也只拉取 `v<VERSION>` 镜像（可用 `OBS_IMAGE_REPO` 覆盖仓库）。
 - `tools/release.sh` 要求工作树干净且位于 `main`；从 `SHENMI_GITHUB_TOKEN` 或 `.localdata/github-token` 读取推送令牌，不写入仓库。
-- 受控端 exe 仅在 `agent/**` 或 `VERSION` 变更时由 Windows runner 构建，挂到固定 Release `latest-agent`。
+- 受控端包按版本文件按需构建：`agent/VERSION` 或 `agent-go/VERSION` 指向的版本尚未发布时，才分别由对应 runner 构建并挂到 `latest-agent` / `latest-go-agent`；版本已发布时不会重复跑 Windows 构建。服务端/WebUI 的 push 只按需跑 Python/WebUI 门禁并构建镜像。
 - 失败自动回滚到旧镜像；数据库预部署快照留在数据卷。详见 [docs/发布与更新链路.md](docs/发布与更新链路.md)。
 
 ## 安全默认值
@@ -174,7 +174,9 @@ tools/release.sh
 <summary>目录</summary>
 
 ```text
-VERSION                       唯一版本来源
+VERSION                       服务端/WebUI 版本来源
+agent/VERSION                 Python 受控端版本来源
+agent-go/VERSION              Go 受控端版本来源
 server/observatory/           控制服务器（Python 3.12）
 server/observatory/templates/ 安装脚本模板（install.ps1 / install.cmd）
 agent/observatory_agent/      受控端（Windows，PyInstaller onedir）

@@ -11,8 +11,8 @@ if ($env:GO_EXE) { $go = $env:GO_EXE }
 & $go build -trimpath -ldflags "-s -w" -o dist/observatory-agent.exe ./cmd/agent
 if ($LASTEXITCODE -ne 0) { exit 1 }
 
-$version = (Get-Content ../VERSION -Raw).Trim()
-if (-not $version) { throw "根目录 VERSION 为空" }
+$version = (Get-Content (Join-Path $PSScriptRoot "VERSION") -Raw).Trim()
+if (-not $version) { throw "agent-go/VERSION 为空" }
 Set-Content -Path dist/VERSION -Value $version -NoNewline -Encoding ascii
 Set-Content -Path dist/GOAGENT -Value "observatory-goagent`n" -NoNewline -Encoding ascii
 

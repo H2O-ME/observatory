@@ -29,24 +29,28 @@ def _read(path: Path) -> str:
 
 
 def _fallback_of(path: Path) -> str:
-    match = re.search(r'^FALLBACK_VERSION\s*=\s*"([^"]+)"', _read(path), re.MULTILINE)
+    match = re.search(r'^(?:const )?FALLBACK_VERSION\s*=\s*"([^"]+)"', _read(path), re.MULTILINE)
     assert match, f"{path} 缺少 FALLBACK_VERSION"
     return match.group(1)
 
 
-def test_version_file_is_semver() -> None:
-    version = _read(REPO_ROOT / "VERSION").strip()
-    assert SEMVER.match(version), version
-    assert version.startswith("0.3."), f"重构已切 0.3.0，VERSION={version}"
+def test_version_files_are_independent_semver() -> None:
+    for relative in ("VERSION", "agent/VERSION", "agent-go/VERSION"):
+        version = _read(REPO_ROOT / relative).strip()
+        assert SEMVER.match(version), f"{relative}={version}"
+        assert version.startswith("0.3."), f"重构已切 0.3.0，{relative}={version}"
 
 
-def test_fallback_copies_match_version() -> None:
-    version = _read(REPO_ROOT / "VERSION").strip()
-    assert _fallback_of(REPO_ROOT / "server/observatory/core/config.py") == version
-    assert _fallback_of(REPO_ROOT / "agent/observatory_agent/version.py") == version
+def test_fallback_copies_match_their_own_version_file() -> None:
+    server = _read(REPO_ROOT / "VERSION").strip()
+    python = _read(REPO_ROOT / "agent/VERSION").strip()
+    go = _read(REPO_ROOT / "agent-go/VERSION").strip()
+    assert _fallback_of(REPO_ROOT / "server/observatory/core/config.py") == server
+    assert _fallback_of(REPO_ROOT / "agent/observatory_agent/version.py") == python
+    assert _fallback_of(REPO_ROOT / "agent-go/internal/app/app.go") == go
 
 
-def test_webui_package_version_matches() -> None:
+def test_webui_package_version_matches_server_version() -> None:
     version = _read(REPO_ROOT / "VERSION").strip()
     package = json.loads(_read(REPO_ROOT / "webui/package.json"))
     assert package["version"] == version

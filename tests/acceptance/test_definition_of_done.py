@@ -1059,17 +1059,28 @@ def test_a19_docs_and_version_consistency() -> None:
 
 
 def test_a20_ci_pipeline_matches_ghcr_delivery() -> None:
-    """A20（0.3.7 末修订）：质量门禁在本地；CI 构建镜像推 GHCR，agent 走 Windows runner，部署走 pull-and-restart。"""
+    """A20（0.3.7 末修订 / 独立版本线）：按组件按需门禁与构建，镜像走 GHCR，部署走 pull-and-restart。"""
 
     workflow = (REPO_ROOT / ".github/workflows/ci-cd.yml").read_text(encoding="utf-8")
-    # 镜像即产物：构建并推 GHCR（latest + :sha，tag 时加 vX.Y.Z 别名）
+    # 镜像即产物：构建并推 GHCR（latest + :sha + v<服务端版本>）
     assert "docker/build-push-action" in workflow, "CI 必须构建镜像"
     assert "ghcr.io" in workflow, "镜像必须推 GHCR"
-    # 受控端 exe 只在 agent/** 或 VERSION 变更时动用 Windows runner
-    assert "windows-latest" in workflow and "build.ps1" in workflow, "受控端必须原生构建"
+    # 三条独立版本线，受控端按各自版本文件按需构建
     assert "agent/**" in workflow, "agent 构建必须按路径过滤"
-    # 部署：SSH 触发服务器拉取切换，失败自动回滚
+    assert "agent-go/**" in workflow, "Go 构建必须按路径过滤"
+    assert "agent/VERSION" in workflow and "agent-go/VERSION" in workflow
+    assert "windows-latest" in workflow and "build.ps1" in workflow, "Python 受控端必须原生构建"
+    assert "build-agent-go" in workflow and "gate-go" in workflow
+    # 包登记独立于 deploy-hk，避免香港机访问 GitHub API 失败阻塞部署
+    assert "register-agent:" in workflow and "register-agent-go:" in workflow
+    # 部署：SSH 触发服务器拉取切换，失败自动回滚；部署脚本不再登记受控端包
     assert "pull-and-restart.sh" in workflow, "部署必须走服务器 pull-and-restart"
+    restart = (REPO_ROOT / "deploy/pull-and-restart.sh").read_text(encoding="utf-8")
+    assert "register_agent_package" not in restart
+    assert "AGENT_CHANGED" not in restart
+    # 不重复跑测试：Go 测试只在 gate-go，build-agent 不重复 go test
+    build_agent_block = workflow.split("build-agent:", 1)[1].split("build-agent-go:", 1)[0]
+    assert "go test ./..." not in build_agent_block
 
 
 def test_a21_dead_code_is_gone_or_justified() -> None:

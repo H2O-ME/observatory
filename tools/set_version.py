@@ -1,16 +1,23 @@
-"""Bump the single authoritative version and sync every derived copy.
+"""Manage the independent component versions (server / Python agent / Go agent).
+
+The repository has three independent version lines:
+
+* ``VERSION``                -> server + bundled WebUI + docs/README release version
+* ``agent/VERSION``          -> Python agent package line (observatory-agent-*.zip)
+* ``agent-go/VERSION``       -> Go agent package line (observatory-goagent-*.zip)
 
 Usage::
 
-    python tools/set_version.py 0.2.1     # set an explicit version
-    python tools/set_version.py --bump    # increment the patch component
-    python tools/set_version.py --check   # fail if any copy drifted
+    python tools/set_version.py --component server 0.3.58
+    python tools/set_version.py --component python --bump
+    python tools/set_version.py --component go --bump
+    python tools/set_version.py --check              # check all components
+    python tools/set_version.py --component go --check
 
-The repository root ``VERSION`` file wins. The three ``FALLBACK_VERSION``
-constants (server + agent + Go agent) are rewritten to match so an offline build
-still reports the right number, the WebUI package.json version is kept in step,
-and the version statements in ``README.md`` / ``docs/*.md`` / README artwork are
-checked and synced (A19).
+``--check`` verifies every version file, its in-code ``FALLBACK_VERSION``
+constant(s), the WebUI package version and (for the server component) the
+README/docs/README artwork version statements. Changing one component never
+touches another component's version.
 """
 
 from __future__ import annotations
@@ -19,25 +26,13 @@ import argparse
 import json
 import re
 import sys
+from dataclasses import dataclass, field
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-VERSION_FILE = ROOT / "VERSION"
 
-TARGETS = [
-    ROOT / "server" / "observatory" / "core" / "config.py",
-    ROOT / "agent" / "observatory_agent" / "version.py",
-]
-PATTERN = re.compile(r'^FALLBACK_VERSION\s*=\s*"[^"]*"$', re.MULTILINE)
-#: Go 受控端的版本常量是 ``const FALLBACK_VERSION = "..."`` 形态。
-GO_TARGETS = [
-    ROOT / "agent-go" / "internal" / "app" / "app.go",
-]
+PY_PATTERN = re.compile(r'^FALLBACK_VERSION\s*=\s*"[^"]*"$', re.MULTILINE)
 GO_PATTERN = re.compile(r'^const FALLBACK_VERSION\s*=\s*"[^"]*"$', re.MULTILINE)
-
-PACKAGE_JSONS = [
-    ROOT / "webui" / "package.json",
-]
 
 SEMVER = re.compile(r"^\d+\.\d+\.\d+$")
 
@@ -68,6 +63,66 @@ DOC_PLACEHOLDER = re.compile(r"\{\{\s*VERSION\s*\}\}")
 #: 历史快照文档永久保留审计时的版本号（0.2.10 通读报告、0.3.0 契约规格），
 #: 不随 VERSION 漂移——它们是“当时约定”的证据，不是当前版本声明。
 HISTORICAL_DOCS = frozenset({"项目通读报告.md", "0.3.0-重构规格.md"})
+
+
+@dataclass(frozen=True)
+class Target:
+    path: Path
+    pattern: re.Pattern[str]
+    replacement: str
+
+
+@dataclass(frozen=True)
+class Component:
+    name: str
+    label: str
+    version_file: Path
+    targets: tuple[Target, ...] = ()
+    package_jsons: tuple[Path, ...] = ()
+    docs: bool = False
+    extra: dict[str, str] = field(default_factory=dict)
+
+
+SERVER = Component(
+    name="server",
+    label="服务端/WebUI",
+    version_file=ROOT / "VERSION",
+    targets=(
+        Target(
+            ROOT / "server" / "observatory" / "core" / "config.py",
+            PY_PATTERN,
+            'FALLBACK_VERSION = "{version}"',
+        ),
+    ),
+    package_jsons=(ROOT / "webui" / "package.json",),
+    docs=True,
+)
+PYTHON = Component(
+    name="python",
+    label="Python 受控端",
+    version_file=ROOT / "agent" / "VERSION",
+    targets=(
+        Target(
+            ROOT / "agent" / "observatory_agent" / "version.py",
+            PY_PATTERN,
+            'FALLBACK_VERSION = "{version}"',
+        ),
+    ),
+)
+GO = Component(
+    name="go",
+    label="Go 受控端",
+    version_file=ROOT / "agent-go" / "VERSION",
+    targets=(
+        Target(
+            ROOT / "agent-go" / "internal" / "app" / "app.go",
+            GO_PATTERN,
+            'const FALLBACK_VERSION = "{version}"',
+        ),
+    ),
+)
+COMPONENTS: dict[str, Component] = {c.name: c for c in (SERVER, PYTHON, GO)}
+
 
 def _doc_targets() -> list[Path]:
     targets = [README_PATH, *sorted(DOCS_DIR.glob("*.md")), *README_ASSETS]
@@ -120,21 +175,23 @@ def _sync_docs(version: str) -> list[str]:
     return changed
 
 
-def read_root_version() -> str:
-    text = VERSION_FILE.read_text(encoding="utf-8-sig").strip()
+def read_version(component: Component) -> str:
+    text = component.version_file.read_text(encoding="utf-8-sig").strip()
     if not SEMVER.match(text):
-        raise SystemExit(f"VERSION does not hold a semantic version: {text!r}")
+        raise SystemExit(f"{component.version_file.relative_to(ROOT)} does not hold a semantic version: {text!r}")
     return text
 
 
-def write_root_version(version: str) -> None:
+def write_version(component: Component, version: str) -> bool:
     if not SEMVER.match(version):
         raise SystemExit(f"not a semantic version: {version!r}")
     # newline="\n" is essential: Path.write_text opens in text mode, so on Windows
     # the default translation would turn "\n" into "\r\n" and commit
     # "0.2.8\r\n". Shell scripts then read "0.2.8\r" via $(cat VERSION), which
     # silently breaks every string comparison (see .gitattributes).
-    VERSION_FILE.write_text(version + "\n", encoding="utf-8", newline="\n")
+    original = component.version_file.read_text(encoding="utf-8-sig").strip() if component.version_file.exists() else ""
+    component.version_file.write_text(version + "\n", encoding="utf-8", newline="\n")
+    return original != version
 
 
 def bump_patch(version: str) -> str:
@@ -142,33 +199,21 @@ def bump_patch(version: str) -> str:
     return f"{major}.{minor}.{patch + 1}"
 
 
-def sync(version: str) -> list[str]:
+def sync(component: Component, version: str) -> list[str]:
     changed: list[str] = []
-    for target in TARGETS:
-        if not target.exists():
+    for target in component.targets:
+        if not target.path.exists():
             continue
-        original = target.read_text(encoding="utf-8")
-        replacement = f'FALLBACK_VERSION = "{version}"'
-        updated, count = PATTERN.subn(replacement, original)
+        original = target.path.read_text(encoding="utf-8")
+        replacement = target.replacement.format(version=version)
+        updated, count = target.pattern.subn(replacement, original)
         if count != 1:
-            raise SystemExit(f"{target}: expected exactly one FALLBACK_VERSION assignment, found {count}")
+            raise SystemExit(f"{target.path}: expected exactly one FALLBACK_VERSION assignment, found {count}")
         if updated != original:
-            target.write_text(updated, encoding="utf-8", newline="\n")
-            changed.append(str(target.relative_to(ROOT)))
+            target.path.write_text(updated, encoding="utf-8", newline="\n")
+            changed.append(str(target.path.relative_to(ROOT)))
 
-    for target in GO_TARGETS:
-        if not target.exists():
-            continue
-        original = target.read_text(encoding="utf-8")
-        replacement = f'const FALLBACK_VERSION = "{version}"'
-        updated, count = GO_PATTERN.subn(replacement, original)
-        if count != 1:
-            raise SystemExit(f"{target}: expected exactly one const FALLBACK_VERSION assignment, found {count}")
-        if updated != original:
-            target.write_text(updated, encoding="utf-8", newline="\n")
-            changed.append(str(target.relative_to(ROOT)))
-
-    for pkg_path in PACKAGE_JSONS:
+    for pkg_path in component.package_jsons:
         if not pkg_path.exists():
             continue
         data = json.loads(pkg_path.read_text(encoding="utf-8"))
@@ -177,60 +222,87 @@ def sync(version: str) -> list[str]:
             pkg_path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8", newline="\n")
             changed.append(str(pkg_path.relative_to(ROOT)))
 
-    changed.extend(_sync_docs(version))
+    if component.docs:
+        changed.extend(_sync_docs(version))
     return changed
 
 
-def check() -> int:
-    version = read_root_version()
+def check_component(component: Component) -> list[str]:
+    version = read_version(component)
     problems: list[str] = []
-    for target in TARGETS:
-        if not target.exists():
+    for target in component.targets:
+        if not target.path.exists():
             continue
-        text = target.read_text(encoding="utf-8")
-        match = re.search(r'^FALLBACK_VERSION\s*=\s*"([^"]*)"$', text, re.MULTILINE)
+        text = target.path.read_text(encoding="utf-8")
+        match = re.search(r'^(?:const )?FALLBACK_VERSION\s*=\s*"([^"]*)"$', text, re.MULTILINE)
         if not match:
-            problems.append(f"{target.relative_to(ROOT)}: missing FALLBACK_VERSION")
+            problems.append(f"{target.path.relative_to(ROOT)}: missing FALLBACK_VERSION")
         elif match.group(1) != version:
-            problems.append(f"{target.relative_to(ROOT)}: {match.group(1)} != {version}")
-    for target in GO_TARGETS:
-        if not target.exists():
-            continue
-        text = target.read_text(encoding="utf-8")
-        match = re.search(r'^const FALLBACK_VERSION\s*=\s*"([^"]*)"$', text, re.MULTILINE)
-        if not match:
-            problems.append(f"{target.relative_to(ROOT)}: missing const FALLBACK_VERSION")
-        elif match.group(1) != version:
-            problems.append(f"{target.relative_to(ROOT)}: {match.group(1)} != {version}")
-    for pkg_path in PACKAGE_JSONS:
+            problems.append(
+                f"{target.path.relative_to(ROOT)}: {match.group(1)} != {version} ({component.name})"
+            )
+    for pkg_path in component.package_jsons:
         if not pkg_path.exists():
             continue
         data = json.loads(pkg_path.read_text(encoding="utf-8"))
         if data.get("version") != version:
-            problems.append(f"{pkg_path.relative_to(ROOT)}: {data.get('version')} != {version}")
-    problems.extend(_check_docs(version))
+            problems.append(f"{pkg_path.relative_to(ROOT)}: {data.get('version')} != {version} ({component.name})")
+    if component.docs:
+        problems.extend(_check_docs(version))
+    return problems
+
+
+def check(component_names: list[str]) -> int:
+    problems: list[str] = []
+    versions: dict[str, str] = {}
+    for name in component_names:
+        component = COMPONENTS[name]
+        versions[name] = read_version(component)
+        problems.extend(check_component(component))
     for problem in problems:
         print(f"DRIFT {problem}")
     if problems:
-        print(f"\n{len(problems)} place(s) out of sync with VERSION={version}.")
+        summary = ", ".join(f"{name}={versions[name]}" for name in component_names)
+        print(f"\n{len(problems)} place(s) out of sync ({summary}).")
         return 1
-    print(f"VERSION={version} consistent everywhere.")
-    print("checked: VERSION, FALLBACK_VERSION x3, webui/package.json, README.md, docs/*.md, README artwork")
+    for name in component_names:
+        component = COMPONENTS[name]
+        print(f"{component.label}: {component.version_file.relative_to(ROOT)}={versions[name]}")
+    print(
+        "consistent: "
+        + ", ".join(f"{name}={versions[name]}" for name in component_names)
+    )
+    print(
+        "checked: VERSION, agent/VERSION, agent-go/VERSION, FALLBACK_VERSION x3, "
+        "webui/package.json, README.md, docs/*.md, README artwork"
+    )
     return 0
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Manage the product version")
+    parser = argparse.ArgumentParser(description="Manage the independent component versions")
     parser.add_argument("version", nargs="?", help="explicit version, e.g. 0.2.1")
+    parser.add_argument(
+        "--component",
+        choices=["server", "python", "go", "all"],
+        default=None,
+        help="component version line (default: server for set, all for --check)",
+    )
     parser.add_argument("--bump", action="store_true", help="increment the patch component")
     parser.add_argument("--check", action="store_true", help="only verify that copies agree")
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args(argv)
 
     if args.check:
-        return check()
+        names = list(COMPONENTS) if args.component in (None, "all") else [args.component]
+        return check(names)
 
-    current = read_root_version()
+    component_name = args.component or "server"
+    if component_name == "all":
+        raise SystemExit("setting all components together is disabled; update server/python/go separately")
+    component = COMPONENTS[component_name]
+
+    current = read_version(component)
     if args.bump:
         target_version = bump_patch(current)
     elif args.version:
@@ -238,21 +310,24 @@ def main(argv: list[str] | None = None) -> int:
         if not SEMVER.match(target_version):
             raise SystemExit(f"not a semantic version: {target_version!r}")
     else:
-        print(f"current version: {current}")
+        print(f"{component.name} ({component.version_file.relative_to(ROOT)}): {current}")
         return 0
 
     if args.dry_run:
-        print(f"would set {current} -> {target_version}")
+        print(f"would set {component.name} {current} -> {target_version}")
         return 0
 
-    write_root_version(target_version)
-    changed = sync(target_version)
-    print(f"VERSION {current} -> {target_version}")
+    write_version(component, target_version)
+    changed = sync(component, target_version)
+    print(f"{component.name} ({component.version_file.relative_to(ROOT)}) {current} -> {target_version}")
     for path in changed:
         print(f"  updated {path}")
     print("\nNext steps:")
     print("  python tools/set_version.py --check")
-    print("  git add -A && git commit -m 'release: " + target_version + "' && git tag v" + target_version)
+    print(
+        f"  git add {component.version_file.relative_to(ROOT)} ... && "
+        f"git commit -m 'chore({component.name}): bump to {target_version}'"
+    )
     return 0
 
 
