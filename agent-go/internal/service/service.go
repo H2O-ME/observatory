@@ -135,6 +135,11 @@ func configureRecovery(s *mgr.Service) error {
 	if err := s.SetRecoveryActions(actions, recoveryResetPeriodS); err != nil {
 		return fmt.Errorf("设置失败恢复动作: %w", err)
 	}
+	// 非崩溃失败（如 taskkill /F 强杀、os.Exit(1)）同样触发 SCM 自动重启；
+	// 手动 sc stop 返回 SERVICE_STOPPED(0) 不会被自动拉起，符合 SCM 原生语义。
+	if err := s.SetRecoveryActionsOnNonCrashFailures(true); err != nil {
+		return fmt.Errorf("设置非崩溃失败恢复标志: %w", err)
+	}
 	return nil
 }
 

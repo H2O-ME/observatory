@@ -35,7 +35,7 @@ import (
 )
 
 // FALLBACK_VERSION 与 Python version.py 保持一致；正常取 exe 旁的 VERSION 文件。
-const FALLBACK_VERSION = "0.3.61"
+const FALLBACK_VERSION = "0.3.62"
 
 var versionRE = regexp.MustCompile(`^\d+\.\d+\.\d+$`)
 
@@ -378,11 +378,7 @@ func Build(console bool) (*App, error) {
 				}
 				return lifecycle.RestartOutcome{}, fmt.Errorf("%s", reason)
 			}
-			registered, recovery := service.CommitRestart(
-				filepath.Join(paths.DataDir, "staging"),
-				time.Now(),
-				service.RestartDelayS,
-			)
+			registered, recovery := service.CommitRestart()
 			if !registered && !recovery {
 				a.releaseMaintenance("restart")
 			}

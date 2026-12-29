@@ -152,7 +152,7 @@ func TestRestartAgentCommitsThenExitsNonZero(t *testing.T) {
 	d := newDispatcher(Options{
 		FlushWait: 20 * time.Millisecond,
 		CommitRestart: func() (RestartOutcome, error) {
-			return RestartOutcome{Registered: true, Recovery: true}, nil
+			return RestartOutcome{Registered: false, Recovery: true}, nil
 		},
 		Exit: func(code int) { exitCh <- code },
 	})
@@ -164,8 +164,8 @@ func TestRestartAgentCommitsThenExitsNonZero(t *testing.T) {
 		t.Fatalf("restart 回执字段不符: %#v", res.Result)
 	}
 	mechs, _ := res.Result["mechanisms"].([]string)
-	if len(mechs) != 2 || mechs[0] != "scheduled-task" || mechs[1] != "scm-recovery" {
-		t.Fatalf("机制列表不符: %#v", mechs)
+	if len(mechs) != 1 || mechs[0] != "scm-recovery" {
+		t.Fatalf("机制列表应仅含 scm-recovery: %#v", mechs)
 	}
 	select {
 	case code := <-exitCh:

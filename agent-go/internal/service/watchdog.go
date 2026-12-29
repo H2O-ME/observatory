@@ -3,6 +3,8 @@ package service
 import (
 	"time"
 
+	"golang.org/x/sys/windows"
+
 	"github.com/H2O-ME/observatory/agent-go/internal/winproc"
 )
 
@@ -13,11 +15,22 @@ import (
 // 启动时仅清理一次历史残留任务，保证受控端零额外持久化计划任务。
 const LegacyWatchdogTaskName = Name + "Watchdog"
 
-// RemoveLegacyWatchdog best-effort 删除旧版看门狗计划任务；绝不创建任何计划任务。
+// LegacyRestartTaskName 是旧版 restart_agent 曾注册的一次性重启任务名。
+const LegacyRestartTaskName = Name + "-Restart"
+
+// RemoveLegacyWatchdog best-effort 删除旧版计划任务并兜底非崩溃恢复标志；绝不创建任何计划任务。
 func RemoveLegacyWatchdog() {
-	_, _, _ = winproc.RunExe(
-		system32Exe("schtasks.exe"),
-		[]string{"/Delete", "/TN", LegacyWatchdogTaskName, "/F"},
-		10*time.Second,
-	)
+	for _, name := range []string{LegacyWatchdogTaskName, LegacyRestartTaskName} {
+		_, _, _ = winproc.RunExe(
+			system32Exe("schtasks.exe"),
+			[]string{"/Delete", "/TN", name, "/F"},
+			10*time.Second,
+		)
+	}
+	// 仅请求 QUERY_CONFIG | CHANGE_CONFIG 权限，避免非管理员上下文因 ALL_ACCESS 失败。
+	if s, cleanup, err := openService(windows.SERVICE_CHANGE_CONFIG | windows.SERVICE_QUERY_CONFIG); err == nil {
+		_ = s.SetRecoveryActionsOnNonCrashFailures(true)
+		s.Close()
+		cleanup()
+	}
 }

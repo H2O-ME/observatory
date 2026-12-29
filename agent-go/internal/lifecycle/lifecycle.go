@@ -7,8 +7,8 @@
 //     Observatory\logs\worker-<n>.log 查找存在文件（对齐 Python
 //     runtime.py:1465-1487）；其他角色或非法角色按 BAD_REQUEST 拒绝。
 //   - reload_config：返回当前生效设置快照 {"config": {...}}（Python 同语义）。
-//   - restart_agent：先登记重启机制（SCM failure recovery + 一次性计划任务），
-//     至少一个成功才回 ok；等回执落盘发出后以非 0 退出码退出，交给 SCM 重启。
+//   - restart_agent：先确保 SCM failure recovery（含非崩溃恢复标志）生效，
+//     成功后回执并以非 0 退出码退出，交给 SCM 重启（不使用计划任务）。
 //   - reboot / poweroff：同步执行 shutdown.exe /r|/s /t 5，按真实退出码回执；
 //     失败额外上报 power_failed 事件（破坏性动作必须可观测）。
 package lifecycle
