@@ -101,6 +101,29 @@ def _merge_sysinfo_report(device: Device, body: AgentReport) -> None:
     if isinstance(sysinfo, dict) and sysinfo:
         device.sysinfo = {**(device.sysinfo or {}), **sysinfo}
     state = body.get("state")
+    route = state.get("route") if isinstance(state, dict) else None
+    if isinstance(route, dict) and (route.get("main_edge") or route.get("upload_edge")):
+        prev_route = (device.sysinfo or {}).get("route")
+        prev_route = prev_route if isinstance(prev_route, dict) else {}
+        upload_edge = str(route.get("upload_edge") or "")[:16]
+        upload_mode = str(route.get("upload_mode") or "")[:24]
+        if not upload_edge and "upload_edge" in prev_route and not route.get("upload_edge"):
+            # 保持最近一次真实成功上传的证据，除非本次明确上报了新的上传证据
+            upload_edge = str(prev_route.get("upload_edge") or "")[:16]
+        device.sysinfo = {
+            **(device.sysinfo or {}),
+            "route": {
+                "main_edge": str(route.get("main_edge") or "")[:16],
+                "main_transport": str(route.get("main_transport") or "")[:16],
+                "main_doh": bool(route.get("main_doh")),
+                "main_ech": bool(route.get("main_ech")),
+                "upload_edge": upload_edge,
+                "upload_mode": upload_mode,
+                "upload_doh": bool(route.get("upload_doh")) if route.get("upload_edge") else bool(prev_route.get("upload_doh")),
+                "upload_ech": bool(route.get("upload_ech")) if route.get("upload_edge") else bool(prev_route.get("upload_ech")),
+                "updated_ms": now_ms(),
+            },
+        }
     capture = state.get("capture") if isinstance(state, dict) else None
     if isinstance(capture, dict):
         try:

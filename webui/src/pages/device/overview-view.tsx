@@ -25,9 +25,11 @@ import { api, isApiError } from "@/lib/api";
 import type { Device } from "@/lib/types";
 import { formatBytes, formatDateTime, formatDuration, formatAge } from "@/lib/format";
 import { capabilitiesOf, captureStatusBanner, selfUpdateBlockedReason, transportOf } from "@/lib/presence";
+import { routeBadgesOf } from "@/lib/route";
+import { RouteBadgeRow } from "@/components/route-badges";
 import { cn } from "@/lib/utils";
 
-function InfoRow({ label, value }: { label: string; value: string }) {
+function InfoRow({ label, value }: { label: string; value: React.ReactNode }) {
   return (
     <div className="grid min-w-0 grid-cols-[5rem_minmax(0,1fr)] items-baseline gap-2 text-sm sm:grid-cols-[6rem_minmax(0,1fr)]">
       <dt className="break-words text-muted-foreground">{label}</dt>
@@ -257,6 +259,7 @@ export function OverviewView({ device, onRefresh }: Props) {
     ["运行时长", formatDuration(num(device.sysinfo, "uptime_s"))],
     ["当前用户", text(device.sysinfo, "username") || "—"],
   ];
+  const routeBadges = routeBadgesOf(device);
   const identity = [
     ["主机名", device.hostname || "—"],
     ["设备标识", device.uid],
@@ -292,8 +295,26 @@ export function OverviewView({ device, onRefresh }: Props) {
           <h2 className="mb-3">设备信息</h2>
           <dl className="grid min-w-0 gap-3">
             {identity.map(([label, value]) => (
-              <InfoRow key={label} label={label} value={value} />
+              <InfoRow key={String(label)} label={String(label)} value={value} />
             ))}
+            {routeBadges.mainEdge ? (
+              <InfoRow
+                label="线路"
+                value={
+                  <RouteBadgeRow
+                    edge={routeBadges.mainEdge}
+                    doh={routeBadges.mainDoh}
+                    extra={routeBadges.mainTransport === "ws" ? "实时" : routeBadges.mainTransport === "poll" ? "轮询" : undefined}
+                  />
+                }
+              />
+            ) : null}
+            {routeBadges.uploadEdge ? (
+              <InfoRow
+                label="截图上传"
+                value={<RouteBadgeRow edge={routeBadges.uploadEdge} doh={routeBadges.uploadDoh} ech={routeBadges.uploadEch} />}
+              />
+            ) : null}
             {device.go ? <InfoRow label="Go 端" value={`v${device.go.agent_version || "?"} · ${device.go.state}`} /> : null}
           </dl>
         </section>

@@ -69,7 +69,23 @@ func DefaultSettings() map[string]any {
 		"control_fps":       8,
 		"control_quality":   40,
 		"control_max_width": 1024,
+		// 非低延迟线路分流（截图/时间线上传优先 CF DoH+ECH，失败回 ESA；
+		// 主链路/实时控制 WS 与监控推流始终走 ESA control.tianhw.top）。
+		// 优选域名与 DoH 地址由服务端 settings_spec 经 welcome/config 远程下发。
+		"route_upload_cf_enabled":    true,
+		"route_cf_preferred_domains": "cn.cf.findping.net,cn-all-v4.cf.findping.net",
+		"route_doh_urls":             "https://dns.alidns.com/resolve",
+		"route_ech_mode":             "auto",
+		"route_edge_map":             "control.tianhw.top=ESA,observatory.123423.xyz=Cloudflare",
 	}
+}
+
+// StrSetting 容错读取字符串设置（非 string 类型回落默认）。
+func (c *Config) StrSetting(key, def string) string {
+	if v, ok := c.Settings[key].(string); ok {
+		return v
+	}
+	return def
 }
 
 // Config config.json 的内存形态（schema 对齐 Python AgentConfig）。

@@ -4,6 +4,8 @@ import { FrameView } from "@/components/frame-view";
 import { StatusBadge } from "@/components/status-badge";
 import { formatAge } from "@/lib/format";
 import { isPollMode } from "@/lib/presence";
+import { routeBadgesOf } from "@/lib/route";
+import { CompactRouteBadges } from "@/components/route-badges";
 import type { Device } from "@/lib/types";
 import { cn } from "@/lib/utils";
 
@@ -57,6 +59,7 @@ export function DeviceCard({ device, variant = "full" }: Props) {
     typeof memory === "number" && Number.isFinite(memory) && memory >= 90 && `内存 ${memory.toFixed(0)}%`,
   ].filter(Boolean).join(" · ") : "";
   const detail = [isPollMode(device.presence) && "仅轮询", pressure || version].filter(Boolean).join(" · ");
+  const route = routeBadgesOf(device);
 
   return (
     <Link
@@ -77,7 +80,9 @@ export function DeviceCard({ device, variant = "full" }: Props) {
       </div>
       <div className="tnum mt-0.5 flex min-w-0 items-center justify-between gap-2 text-xs text-muted-foreground">
         <span className="shrink-0">{formatAge(device.presence.age_ms)}</span>
-        <span className={cn("truncate", pressure && "text-warning")} title={go?.title || version}>{detail}</span>
+        <span className={cn("truncate", pressure && "text-warning")} title={go?.title || version}>
+          <CompactRouteBadges badges={route} />{detail}
+        </span>
       </div>
     </Link>
   );

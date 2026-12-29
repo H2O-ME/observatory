@@ -73,12 +73,24 @@ async def runtime_agent_config(
 
 
 def _apply_capture_runtime_knobs(safe: dict[str, Any]) -> None:
-    """保证下发给受控端的采集后端与锁屏采集键取值在受支持范围内（Python 端忽略未知键）。"""
+    """保证下发给受控端的采集/线路键取值在受支持范围内（Python 端忽略未知键）。"""
 
     backend = str(safe.get("capture_backend") or "auto").strip().lower()
     safe["capture_backend"] = backend if backend in ("auto", "dxgi", "gdi") else "auto"
     safe["lockscreen_capture_enabled"] = bool(safe.get("lockscreen_capture_enabled", True))
     safe["auto_unlock_enabled"] = bool(safe.get("auto_unlock_enabled", True))
+    # 线路分流键仅在值已存在于下发配置中时规范化，不注入额外键（默认由 settings_spec 提供）。
+    if "route_upload_cf_enabled" in safe:
+        safe["route_upload_cf_enabled"] = bool(safe["route_upload_cf_enabled"])
+    if "route_cf_preferred_domains" in safe:
+        safe["route_cf_preferred_domains"] = str(safe["route_cf_preferred_domains"] or "").strip()
+    if "route_doh_urls" in safe:
+        safe["route_doh_urls"] = str(safe["route_doh_urls"] or "").strip()
+    if "route_ech_mode" in safe:
+        ech_mode = str(safe["route_ech_mode"] or "auto").strip().lower()
+        safe["route_ech_mode"] = ech_mode if ech_mode in ("auto", "off", "require") else "auto"
+    if "route_edge_map" in safe:
+        safe["route_edge_map"] = str(safe["route_edge_map"] or "").strip()
 
 
 __all__ = [

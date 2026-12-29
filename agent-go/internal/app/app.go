@@ -27,6 +27,7 @@ import (
 	"github.com/H2O-ME/observatory/agent-go/internal/lifecycle"
 	"github.com/H2O-ME/observatory/agent-go/internal/link"
 	"github.com/H2O-ME/observatory/agent-go/internal/logging"
+	"github.com/H2O-ME/observatory/agent-go/internal/netroute"
 	"github.com/H2O-ME/observatory/agent-go/internal/relaysidecar"
 	"github.com/H2O-ME/observatory/agent-go/internal/service"
 	"github.com/H2O-ME/observatory/agent-go/internal/state"
@@ -35,7 +36,7 @@ import (
 )
 
 // FALLBACK_VERSION 与 Python version.py 保持一致；正常取 exe 旁的 VERSION 文件。
-const FALLBACK_VERSION = "0.3.64"
+const FALLBACK_VERSION = "0.3.65"
 
 var versionRE = regexp.MustCompile(`^\d+\.\d+\.\d+$`)
 
@@ -82,6 +83,7 @@ type App struct {
 
 	captureEngine *capture.Engine
 	frames        *frameq.Queue
+	uploader      *netroute.Manager
 	captureWake   chan struct{}
 	controlMgr    *control.Manager
 	updateMgr     *update.Manager
@@ -166,6 +168,20 @@ func Build(console bool) (*App, error) {
 	client := link.NewClient(cfg.BaseUrls, cfg.Token, version)
 	clock := &link.Clock{}
 
+	uploader := netroute.NewManager(netroute.Config{
+		Enabled:          cfg.TruthySetting("route_upload_cf_enabled", true),
+		CFBaseURL:        netroute.DefaultCFBaseURL,
+		PreferredDomains: netroute.ParseList(cfg.StrSetting("route_cf_preferred_domains", netroute.DefaultPreferredDomain)),
+		DoHURLs:          netroute.ParseList(cfg.StrSetting("route_doh_urls", netroute.DefaultDoHURL)),
+		ECHMode:          netroute.NormalizeECHMode(cfg.StrSetting("route_ech_mode", netroute.ECHModeAuto)),
+	}, link.TLSConfigFromEnv())
+	client.SetFrameUploader(uploader)
+	client.SetDohResolver(netroute.NewManager(netroute.Config{
+		Enabled: true,
+		DoHURLs: netroute.ParseList(cfg.StrSetting("route_doh_urls", netroute.DefaultDoHURL)),
+	}, link.TLSConfigFromEnv()))
+	client.SetEdgeMap(parseEdgeMap(cfg.StrSetting("route_edge_map", "")))
+
 	a := &App{
 		Logger:      logger,
 		Config:      cfg,
@@ -173,6 +189,7 @@ func Build(console bool) (*App, error) {
 		Version:     version,
 		BootID:      bootID,
 		client:      client,
+		uploader:    uploader,
 		captureWake: make(chan struct{}, 1),
 		shutdownCh:  make(chan struct{}),
 	}
@@ -690,6 +707,20 @@ func (a *App) configFlushLoop(ctx context.Context) {
 	}
 }
 
+// parseEdgeMap 解析服务端下发的 host=ESA,host2=Cloudflare 映射（不做域名猜测，未知 host 无徽标）。
+func parseEdgeMap(raw string) map[string]string {
+	out := map[string]string{}
+	for _, part := range strings.FieldsFunc(raw, func(r rune) bool {
+		return r == ',' || r == ';' || r == '\n' || r == ' ' || r == '\t'
+	}) {
+		kv := strings.SplitN(part, "=", 2)
+		if len(kv) == 2 && strings.TrimSpace(kv[0]) != "" {
+			out[strings.ToLower(strings.TrimSpace(kv[0]))] = strings.TrimSpace(kv[1])
+		}
+	}
+	return out
+}
+
 // applyServerConfig 服务端 welcome/config 推送的生效设置：只接受已知设置键，
 // 变更时刷新门控并原子落盘（服务端设置是唯一事实来源，覆盖本地默认）。
 func (a *App) applyServerConfig(raw map[string]any) {
@@ -746,6 +777,22 @@ func (a *App) applyServerConfigLocked(raw map[string]any) bool {
 		if a.captureEngine != nil {
 			a.captureEngine.UpdateSettings(capture.SettingsFromMap(a.Config.Settings))
 			a.wakeCapture()
+		}
+		if a.uploader != nil {
+			a.uploader.UpdateConfig(netroute.Config{
+				Enabled:          a.Config.TruthySetting("route_upload_cf_enabled", true),
+				CFBaseURL:        netroute.DefaultCFBaseURL,
+				PreferredDomains: netroute.ParseList(a.Config.StrSetting("route_cf_preferred_domains", netroute.DefaultPreferredDomain)),
+				DoHURLs:          netroute.ParseList(a.Config.StrSetting("route_doh_urls", netroute.DefaultDoHURL)),
+				ECHMode:          netroute.NormalizeECHMode(a.Config.StrSetting("route_ech_mode", netroute.ECHModeAuto)),
+			})
+			// 主链路（ESA）同样由受控端本机走下发 DoH 解析。
+			dohOnly := netroute.NewManager(netroute.Config{
+				Enabled: true,
+				DoHURLs: netroute.ParseList(a.Config.StrSetting("route_doh_urls", netroute.DefaultDoHURL)),
+			}, link.TLSConfigFromEnv())
+			a.client.SetDohResolver(dohOnly)
+			a.client.SetEdgeMap(parseEdgeMap(a.Config.StrSetting("route_edge_map", "")))
 		}
 	}
 	return changed

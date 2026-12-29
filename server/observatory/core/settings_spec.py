@@ -8,6 +8,7 @@ agent-safe whitelist, never through a raw load (A4).
 from __future__ import annotations
 
 import logging
+import re
 from dataclasses import dataclass
 from typing import Any, Literal
 
@@ -68,6 +69,38 @@ SPECS: dict[str, Spec] = {
     # ---- transport ---------------------------------------------------------
     "poll_interval_s": Spec("int", 5, 2, 120, per_device=True, description="轮询间隔（秒）"),
     "transport_reprobe_s": Spec("int", 120, 30, 3600, per_device=True, description="向上探测间隔（秒）"),
+    # ---- 非低延迟线路分流（0.3.65 Go 消费；截图/时间线上传优先 CF DoH+ECH，实时控制/主链路仍走 ESA） ----
+    "route_upload_cf_enabled": Spec(
+        "bool",
+        True,
+        per_device=True,
+        description="截图/时间线上传优先走 Cloudflare（DoH+ECH 优选线路），连不上回退 ESA",
+    ),
+    "route_cf_preferred_domains": Spec(
+        "str",
+        "cn.cf.findping.net,cn-all-v4.cf.findping.net",
+        per_device=True,
+        description="CF 优选 IP 来源域名（逗号分隔，远程下发给受控端解析 A 记录）",
+    ),
+    "route_doh_urls": Spec(
+        "str",
+        "https://dns.alidns.com/resolve",
+        per_device=True,
+        description="DoH 查询地址（逗号分隔，按序容错，须 https://）",
+    ),
+    "route_ech_mode": Spec(
+        "choice",
+        "auto",
+        choices=("auto", "off", "require"),
+        per_device=True,
+        description="CF 线路 ECH 模式（auto=默认开 ECH，失败回普通 TLS 再回 ESA；require=强制 ECH，失败直接回 ESA）",
+    ),
+    "route_edge_map": Spec(
+        "str",
+        "",
+        per_device=True,
+        description="域名到边缘服务商徽标的映射（host=ESA 或 host=Cloudflare，逗号分隔；加新域名在此追加）",
+    ),
     # ---- live control ------------------------------------------------------
     "control_enabled": Spec("bool", True, per_device=True, description="允许实时控制"),
     "control_fps": Spec("int", 8, 1, 15, per_device=True, description="实时画面帧率"),
@@ -230,7 +263,39 @@ def normalize(key: str, value: Any) -> Any:
     if spec.kind == "optional_str":
         return str(value).strip()
 
-    return str(value).strip()
+    text = str(value).strip()
+    if key == "route_cf_preferred_domains":
+        parts = _split_csv(text)
+        for part in parts:
+            if not _DOMAIN_RE.match(part):
+                raise SettingsError(f"{key} 含非法域名: {part}")
+        return ",".join(parts)
+    if key == "route_doh_urls":
+        parts = _split_csv(text)
+        for part in parts:
+            if not part.lower().startswith("https://") or len(part) > 200 or " " in part:
+                raise SettingsError(f"{key} 只接受 https:// 地址: {part}")
+        return ",".join(parts)
+    if key == "route_edge_map":
+        entries = []
+        for part in _split_csv(text):
+            if "=" not in part:
+                raise SettingsError(f"{key} 每项须为 host=服务商: {part}")
+            host, edge = (s.strip() for s in part.split("=", 1))
+            if not _DOMAIN_RE.match(host) or edge not in ("ESA", "Cloudflare"):
+                raise SettingsError(f"{key} 非法映射: {part}（服务商仅支持 ESA/Cloudflare）")
+            entries.append(f"{host}={edge}")
+        return ",".join(entries)
+    return text
+
+
+_DOMAIN_RE = re.compile(r"^(?=.{1,253}$)[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?)+$")
+
+
+def _split_csv(text: str) -> list[str]:
+    for sep in ("\n", ";", " ", "\t"):
+        text = text.replace(sep, ",")
+    return [part.strip() for part in text.split(",") if part.strip()]
 
 
 def public_view(values: dict[str, Any]) -> dict[str, Any]:

@@ -47,6 +47,22 @@ func (a *App) heartbeatPayload() map[string]any {
 		"updating":       a.updating.Load(),
 		"control_active": a.controlActive.Load(),
 	}
+	// 线路徽标只上报真实证据：
+	//   - 主链路：当前活动 socket 真实连接的域名经服务端下发 edge_map 查出服务商，DoH 为对端 IP 命中 DoH 结果集；
+	//   - 上传：最近一次真实成功（2xx）上传所用的连接证据（从未成功上传过则不上报上传徽标）。
+	mf := a.client.MainRouteFactsOf(a.Link.Carrier())
+	routePayload := map[string]any{
+		"main_edge":      mf.Edge,
+		"main_transport": a.Link.Carrier(),
+		"main_doh":       mf.Doh,
+		"main_ech":       mf.ECH,
+	}
+	if upEdge, upDoh, upECH, valid := a.client.LastUploadFacts(); valid {
+		routePayload["upload_edge"] = upEdge
+		routePayload["upload_doh"] = upDoh
+		routePayload["upload_ech"] = upECH
+	}
+	statePayload["route"] = routePayload
 	if a.captureEngine != nil {
 		statePayload["capture"] = a.captureEngine.Health().ToMap()
 	}
