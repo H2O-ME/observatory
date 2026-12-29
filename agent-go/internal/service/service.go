@@ -41,7 +41,9 @@ var RecoveryDelays = func() []time.Duration {
 	return d
 }()
 
-const recoveryResetPeriodS = 86400
+// SCM ResetPeriod 取 600s：24h 会让 Windows 累计一整天失败次数，把恢复延迟永久卡在最后一档 60s；
+// 10 分钟无故障即清零回 5s 快恢复档。
+const recoveryResetPeriodS = 600
 
 // start 重试参数（service.py:88-91）。
 const (

@@ -216,13 +216,13 @@ func handleRestartAgent(opts Options) *command.Result {
 		mechanisms = append(mechanisms, "scm-recovery")
 	}
 	if outcome.Registered {
-		mechanisms = append(mechanisms, "scheduled-task")
+		mechanisms = append(mechanisms, "scm-start")
 	}
 	sort.Strings(mechanisms)
 	if len(mechanisms) == 0 {
 		return &command.Result{
 			OK:        false,
-			Error:     "无法注册任何重启机制（计划任务与 SCM recovery 都失败），未重启",
+			Error:     "无法注册任何重启机制（sc start 拉起器与 SCM recovery 都失败），未重启",
 			ErrorCode: command.ERROR_INTERNAL,
 		}
 	}
@@ -234,8 +234,13 @@ func handleRestartAgent(opts Options) *command.Result {
 	if exit == nil {
 		exit = os.Exit
 	}
-	// 等回执落盘出链路后退出；非 0 退出码让 SCM 按失败动作重启服务。
-	time.AfterFunc(delay, func() { exit(1) })
+	// 等回执落盘出链路后退出：已安排 sc start 时以正常码 0 退出（不累加 SCM 失败退避），
+	// 仅当只有 SCM failure recovery 可用时才用退出码 1 让 SCM 拉起。
+	exitCode := 1
+	if outcome.Registered {
+		exitCode = 0
+	}
+	time.AfterFunc(delay, func() { exit(exitCode) })
 	return &command.Result{
 		OK: true,
 		Result: map[string]any{

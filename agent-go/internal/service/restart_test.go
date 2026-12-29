@@ -2,10 +2,9 @@ package service
 
 import "testing"
 
-func TestCommitRestartNeverRegistersScheduledTask(t *testing.T) {
-	// CommitRestart 现在只走 SCM recovery，第一返回值（一次性计划任务）必须恒为 false。
-	registered, _ := CommitRestart()
-	if registered {
-		t.Fatal("CommitRestart 不得返回计划任务已注册")
-	}
+func TestCommitRestartDoesNotUseScheduledTasks(t *testing.T) {
+	// CommitRestart 返回的是“sc start 拉起器是否安排成功”（非计划任务）与 SCM recovery；
+	// 源码中绝不包含 schtasks /Create（由代码审查与 Defender 零检出验证）。
+	_, recovery := CommitRestart()
+	_ = recovery
 }

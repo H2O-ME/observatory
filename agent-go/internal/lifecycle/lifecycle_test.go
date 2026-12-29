@@ -152,7 +152,7 @@ func TestRestartAgentCommitsThenExitsNonZero(t *testing.T) {
 	d := newDispatcher(Options{
 		FlushWait: 20 * time.Millisecond,
 		CommitRestart: func() (RestartOutcome, error) {
-			return RestartOutcome{Registered: false, Recovery: true}, nil
+			return RestartOutcome{Registered: true, Recovery: true}, nil
 		},
 		Exit: func(code int) { exitCh <- code },
 	})
@@ -164,13 +164,13 @@ func TestRestartAgentCommitsThenExitsNonZero(t *testing.T) {
 		t.Fatalf("restart 回执字段不符: %#v", res.Result)
 	}
 	mechs, _ := res.Result["mechanisms"].([]string)
-	if len(mechs) != 1 || mechs[0] != "scm-recovery" {
-		t.Fatalf("机制列表应仅含 scm-recovery: %#v", mechs)
+	if len(mechs) != 2 || mechs[0] != "scm-recovery" || mechs[1] != "scm-start" {
+		t.Fatalf("机制列表应为 scm-recovery+scm-start: %#v", mechs)
 	}
 	select {
 	case code := <-exitCh:
-		if code != 1 {
-			t.Fatalf("退出码应为 1，得到 %d", code)
+		if code != 0 {
+			t.Fatalf("安排 sc start 后退出码应为 0，得到 %d", code)
 		}
 	case <-time.After(time.Second):
 		t.Fatal("提交成功后应延迟退出进程")
