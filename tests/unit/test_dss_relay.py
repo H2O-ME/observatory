@@ -72,7 +72,6 @@ def test_remote_hub_raw_audio_and_end_cleans_converters() -> None:
 
 def test_remote_hub_raw_mp4_worker_and_stop(monkeypatch) -> None:
     import sys
-    import types
 
     started: list[object] = []
 
