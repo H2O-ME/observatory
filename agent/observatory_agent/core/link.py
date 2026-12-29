@@ -421,6 +421,9 @@ class Link:
         self._closed = False
         self._carrier: str | None = None
         self._ws: Any = None
+        # 线路徽标真实证据：只来自真实响应头/当前 socket，不按域名或配置猜测。
+        self._ws_route: dict[str, Any] | None = None
+        self._upload_route: dict[str, Any] | None = None
         #: 控制帧积压合并（0.3.16）：上行带宽小于帧率时，逐帧 ``await ws.send``
         #: 会把 keepalive pong 堵在 TCP 队列里 >20s，服务端按 ping 超时踢掉整条
         #: WS（真机 1011 keepalive ping timeout → 控制流断 + 降级轮询）。改为
@@ -1231,6 +1234,7 @@ class Link:
         ws = await self._open_ws()
         policy.reset_after_connect()
         self._ws = ws
+        self._ws_route = self._extract_ws_route(ws)
         self._set_carrier("ws", "websocket 已连接")
         try:
             await self._send_hello()
@@ -1242,6 +1246,7 @@ class Link:
                 await self._ws_receive_once(ws)
         finally:
             self._ws = None
+            self._ws_route = None
             self._reset_control_senders()
             await self._close_ws(ws)
             if self._carrier == "ws":
@@ -1722,7 +1727,43 @@ class Link:
             timeout=FRAME_TIMEOUT_S,
         )
         self._raise_for_status(response, msg_ids=(entry.msg_id,), what="frames")
+        if 200 <= response.status_code < 300:
+            edge = _edge_from_headers(response.headers)
+            self._upload_route = {
+                "upload_edge": edge,
+                "upload_doh": False,
+                "upload_ech": False,
+            } if edge else None
         self._outbox.frame_done(entry.msg_id)
+
+    def _route_state(self) -> dict[str, Any]:
+        carrier = self._carrier or "none"
+        if carrier == "ws" and self._ws_route:
+            edge = str(self._ws_route.get("edge") or "")
+            main = {"main_edge": edge, "main_transport": "ws", "main_doh": False, "main_ech": False}
+        elif carrier:
+            main = {"main_edge": "", "main_transport": str(carrier), "main_doh": False, "main_ech": False}
+        else:
+            main = {"main_edge": "", "main_transport": "", "main_doh": False, "main_ech": False}
+        out: dict[str, Any] = dict(main)
+        if self._upload_route:
+            out.update(self._upload_route)
+        return out
+
+    @staticmethod
+    def _extract_ws_route(ws: Any) -> dict[str, Any]:
+        headers: Any = getattr(getattr(ws, "response", None), "headers", None)
+        if headers is None:
+            return {"edge": ""}
+        edge = _edge_from_headers(headers)
+        ech = False
+        ssl_obj = None
+        transport = getattr(ws, "transport", None)
+        if transport is not None and hasattr(transport, "get_extra_info"):
+            ssl_obj = transport.get_extra_info("ssl_object")
+        if ssl_obj is not None and hasattr(ssl_obj, "cipher"):
+            pass  # Python 标准库不暴露 ECH 协商状态，绝不猜 True
+        return {"edge": edge, "ech": ech}
 
     # --------------------------------------------------------- 心跳 ---
     async def _heartbeat_loop(self) -> None:
@@ -1755,6 +1796,10 @@ class Link:
                         extra = {}
                     if isinstance(extra, Mapping):
                         body.update(extra)
+                state_field = body.get("state")
+                merged_state = dict(state_field) if isinstance(state_field, Mapping) else {}
+                merged_state["route"] = self._route_state()
+                body["state"] = merged_state
                 try:
                     await self.send("heartbeat", body)
                 except OutboxFull as exc:
@@ -2109,6 +2154,22 @@ def _parse_content_range(header: str) -> tuple[int | None, int | None]:
         return None, None
     total = match.group(2)
     return int(match.group(1)), None if total == "*" else int(total)
+
+
+def _edge_from_headers(headers: Any) -> str:
+    """仅从真实握手/HTTP 响应头识别边缘服务商；识别不出返回空串，绝不按域名后缀猜。"""
+
+    try:
+        server = str(headers.get("Server", "") or "").strip().lower()
+        via_proxy = str(headers.get("proxy-status", "") or "").strip().lower()
+        cf_ray = headers.get("CF-RAY", None)
+    except Exception:  # noqa: BLE001
+        return ""
+    if cf_ray or server == "cloudflare" or server.startswith("cloudflare"):
+        return "Cloudflare"
+    if server == "esa" or "esa" in via_proxy:
+        return "ESA"
+    return ""
 
 
 def _retry_after_s(response: httpx.Response) -> float:

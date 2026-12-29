@@ -591,7 +591,6 @@ export function FilesView({ device }: { device: Device }) {
 
             {/* Primary actions */}
             <div className="flex min-w-0 flex-wrap items-center gap-1.5">
-              <FeatureRouteBadge device={device} feature="files" />
               {canWrite ? (
                 <>
                   <Button
@@ -635,6 +634,9 @@ export function FilesView({ device }: { device: Device }) {
                   </span>
                 ) : null}
               </Button>
+              <span className="ml-1 inline-flex items-center text-xs text-muted-foreground">
+                链路<FeatureRouteBadge device={device} feature="files" className="ml-1" />
+              </span>
             </div>
           </div>
 

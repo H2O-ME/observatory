@@ -183,6 +183,7 @@ export function DeviceSettingsView({ device }: { device: Device }) {
         <div className="min-w-0">
           <h2 className="text-base font-semibold">
             设备设置
+            <span className="ml-2 text-xs font-normal text-muted-foreground">链路</span>
             <FeatureRouteBadge device={device} feature="settings" className="font-normal" />
           </h2>
           <p className="mt-1 text-sm leading-relaxed text-muted-foreground">

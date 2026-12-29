@@ -13,7 +13,7 @@ export interface RouteBadges {
 }
 
 /** 功能页视角：该功能在受控端实际走哪条链路。 */
-export type FeatureRouteKind = "files" | "timeline" | "live" | "commands" | "overview" | "settings";
+export type FeatureRouteKind = "files" | "timeline" | "live" | "control_input" | "commands" | "overview" | "settings";
 
 export interface FeatureRouteView {
   /** 边缘徽标：ESA / Cloudflare / ""（识别不出则空，不显示） */
@@ -73,49 +73,53 @@ function goOwnsFeature(device: Device, feature: string): boolean {
 
 /**
  * 按功能取真实链路证据（该功能真正执行端的真实连接事实）：
- * - files / commands / live：由归属执行端的主链路请求-回执 / 主 WS 承载 → 取该执行端 main_* 事实；
- * - timeline：时间线画面来自采集归属端的帧上传通道 → 取该采集端最近一次真实 2xx 上传 upload_* 事实；
- * - overview：主链路视角。
- * 执行端未上报真实证据（如 Python 宿主未采集 route 字段）时 edge=""，前端不显示任何徽标。
+ * - 优先采用服务端下发的 device.feature_owners（与 resolve_feature_target 同口径）：
+ *   files/live/commands 取归属端 main_*（主链路请求-回执或主 WS）；
+ *   timeline 优先取采集归属端最近一次真实 2xx 上传 upload_*，尚未产生上传时回落该采集端主链路连接事实并在 title 说明。
  */
 export function featureRouteOf(device: Device, feature: FeatureRouteKind): FeatureRouteView {
   const isGoDevice = device.agent_impl === "go";
   const goRoute = parseRoute(rec(device.go?.sysinfo));
   const hostRoute = parseRoute(device.sysinfo);
 
-  const fromMain = (b: RouteBadges): FeatureRouteView =>
+  const fromMain = (b: RouteBadges, label: string): FeatureRouteView =>
     b.mainEdge
       ? {
           edge: b.mainEdge,
           doh: b.mainDoh,
           ech: b.mainEch,
-          title: `当前连接：${b.mainEdge}${b.mainDoh ? " · DoH" : ""}${b.mainEch ? " · ECH" : ""}`,
+          title: `${label}连接：${b.mainEdge}${b.mainDoh ? " · DoH" : ""}${b.mainEch ? " · ECH" : ""}`,
         }
       : EMPTY_VIEW;
 
-  const fromUpload = (b: RouteBadges): FeatureRouteView =>
-    b.uploadEdge
-      ? {
-          edge: b.uploadEdge,
-          doh: b.uploadDoh,
-          ech: b.uploadEch,
-          title: `帧上传连接：${b.uploadEdge}${b.uploadDoh ? " · DoH" : ""}${b.uploadEch ? " · ECH" : ""}`,
-        }
-      : EMPTY_VIEW;
+  const owners = (device as unknown as { feature_owners?: Record<string, string> }).feature_owners || {};
 
   if (feature === "timeline") {
-    // timeline 归属：go_features 含 timeline 或 Python 宿主离线时由 Go 采集上传，否则 Python 采集上传。
-    const goCapture = isGoDevice || goOwnsFeature(device, "timeline");
-    return fromUpload(goCapture ? goRoute : hostRoute);
+    const useGo = isGoDevice || (owners.timeline ? owners.timeline === "go" : goOwnsFeature(device, "timeline"));
+    const r = useGo ? goRoute : hostRoute;
+    const side = useGo ? "Go 采集端" : "Python 采集端";
+    if (r.uploadEdge) {
+      return {
+        edge: r.uploadEdge,
+        doh: r.uploadDoh,
+        ech: r.uploadEch,
+        title: `时间线帧上传（${side}）最近一次真实上传：${r.uploadEdge}${r.uploadDoh ? " · DoH" : ""}${r.uploadEch ? " · ECH" : ""}`,
+      };
+    }
+    // 尚未产生真实上传时展示采集端当前真实主连接，并在 title 说明上传未发生，绝不把主链路说成已上传。
+    return fromMain(r, `${side}当前主链路（暂无新帧上传）`);
   }
 
-  if (feature === "files" || feature === "live" || feature === "commands") {
-    const ownerFeature = feature === "live" ? "control" : feature === "commands" ? "exec" : "files";
-    const goExec = isGoDevice || goOwnsFeature(device, ownerFeature);
-    return fromMain(goExec ? goRoute : hostRoute);
+  if (feature === "files" || feature === "live" || feature === "control_input" || feature === "commands") {
+    const key =
+      feature === "live" ? "control"
+      : feature === "control_input" ? "control_input"
+      : feature === "commands" ? "exec"
+      : "files";
+    const useGo = isGoDevice || (owners[key] ? owners[key] === "go" : goOwnsFeature(device, key));
+    return fromMain(useGo ? goRoute : hostRoute, feature === "live" ? "实时控制主链路" : "当前主链路");
   }
 
-  // overview / settings：主链路视角（有 Go 在线连接事实则优先取 Go，否则宿主）。
   const main = isGoDevice ? goRoute : goRoute.mainEdge ? goRoute : hostRoute;
-  return fromMain(main);
+  return fromMain(main, "当前主链路");
 }

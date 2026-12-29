@@ -152,6 +152,8 @@ export interface Device {
   host_uid: string;
   /** Go 伴生受控端摘要（仅主机卡片非空；Go-only 设备为 null/缺席）。 */
   go?: GoCompanion | null;
+  /** 服务端给出的各功能当前真实执行端（与 resolve_feature_target 同口径）：值为 "go" 或 "host"。 */
+  feature_owners?: Record<string, string>;
   /** Protocol version the agent speaks (0.3.0 adds `v3`). */
   protocol: number;
   /** Agent boot identifier; changes on every service restart (A2). */

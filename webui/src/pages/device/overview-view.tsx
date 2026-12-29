@@ -290,7 +290,7 @@ export function OverviewView({ device, onRefresh }: Props) {
 
       <Panel bodyClassName="grid min-w-0 grid-cols-1 items-start gap-4 lg:grid-cols-2">
         <section className="min-w-0">
-          <h2 className="mb-3">设备信息<FeatureRouteBadge device={device} feature="overview" className="font-normal" /></h2>
+          <h2 className="mb-3">设备信息<span className="ml-2 text-xs font-normal text-muted-foreground">链路</span><FeatureRouteBadge device={device} feature="overview" /></h2>
           <dl className="grid min-w-0 gap-3">
             {identity.map(([label, value]) => (
               <InfoRow key={String(label)} label={String(label)} value={value} />

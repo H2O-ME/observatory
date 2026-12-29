@@ -508,6 +508,43 @@ def _with_go_owner(companion: dict[str, Any] | None, effective: dict[str, Any]) 
     return {**companion, "owned": sorted(go_features(effective.get("go_features", "")))}
 
 
+def _feature_owners_for(
+    device: Device,
+    effective: dict[str, Any],
+    host_snapshot: dict[str, Any],
+    companion: dict[str, Any] | None,
+) -> dict[str, str]:
+    """与 resolve_feature_target 同口径给出每个功能当前真正执行端：``go`` / ``host``。
+
+    前端各功能页据此精确读取该执行端自己的 sysinfo.route 真实证据，不再靠前端猜能力位。
+    """
+
+    if presence.is_go_agent(device):
+        return {f: "go" for f in ("files", "timeline", "control", "exec")}
+    comp_snap = {
+        "state": str((companion or {}).get("state") or ""),
+        "capabilities": (companion or {}).get("capabilities") or {},
+    }
+    comp_ver = str((companion or {}).get("agent_version") or "")
+    py_gone = not _host_row_active(host_snapshot)
+    out: dict[str, str] = {}
+    for feature, cap in (
+        ("files", "files"),
+        ("timeline", "timeline"),
+        ("screenshot", "screenshot"),
+        ("control", "control"),
+        ("control_input", "control_input"),
+        ("exec", None),
+    ):
+        explicit_go = _feature_enabled(effective, feature)
+        can_auto = py_gone and feature_can_failover(feature)
+        owner = "host"
+        if (explicit_go or can_auto) and companion and _go_supports(feature, effective, comp_snap, comp_ver, capability=cap):
+            owner = "go"
+        out[feature] = owner
+    return out
+
+
 async def resolve_feature_target(
     session: AsyncSession,
     device: Device,
@@ -612,6 +649,7 @@ async def device_payload(session: AsyncSession, device: Device, *, latest_frame_
         effective_settings=effective,
         latest_frame_id=latest_frame_id,
         go_companion=go_summary,
+        feature_owners=_feature_owners_for(device, effective, snapshot, companion),
         sysinfo_override=merged_sys,
         agent_version_override=version_override,
         last_seen_override=int(snapshot.get("last_seen_ms") or 0) if snapshot.get("python_offline") else 0,

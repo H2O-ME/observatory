@@ -361,8 +361,7 @@ export function TimelineView({ device }: { device: DeviceLike }) {
               );
             })}
           </div>
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <FeatureRouteBadge device={device as Device} feature="timeline" />
+          <div className="flex flex-wrap items-center justify-end gap-2">
             <Button size="sm" variant="ghost" className="h-11 lg:h-9" onClick={() => void feedQuery.refetch()} disabled={feedQuery.isFetching || !timeWindow}>
               <RefreshCw className={cn(feedQuery.isFetching && "animate-spin")} aria-hidden />
               刷新
@@ -379,6 +378,9 @@ export function TimelineView({ device }: { device: DeviceLike }) {
                 打开最新原图
               </a>
             ) : null}
+            <span className="inline-flex items-center text-xs text-muted-foreground">
+              链路<FeatureRouteBadge device={device as Device} feature="timeline" className="ml-1" />
+            </span>
           </div>
         </div>
         <details open={Boolean(custom)} className="min-w-0 border-t border-border-soft pt-2">

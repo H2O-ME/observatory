@@ -162,6 +162,7 @@ def device_out(
     effective_settings: dict[str, Any],
     latest_frame_id: int | None = None,
     go_companion: dict[str, Any] | None = None,
+    feature_owners: dict[str, str] | None = None,
     sysinfo_override: dict[str, Any] | None = None,
     agent_version_override: str = "",
     last_seen_override: int = 0,
@@ -191,6 +192,7 @@ def device_out(
         "host_uid": str(getattr(device, "host_uid", "") or ""),
         # 同机 Go 伴生受控端摘要（主机卡片显示 go 标签用）；仅主机记录非空。
         "go": go_companion,
+        "feature_owners": feature_owners or {},
         # Presence is the single live judgement (C4): after N2 the DB column can
         # still say 2 until the next migration touch, while the active v3 session
         # already speaks protocol 3. Report what is actually connected.

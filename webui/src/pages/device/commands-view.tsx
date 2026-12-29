@@ -132,6 +132,7 @@ export function CommandsView({ device }: { device: Device }) {
         <div className="min-w-0">
           <h2 className="text-base font-semibold">
             命令记录
+            <span className="ml-2 text-xs font-normal text-muted-foreground">链路</span>
             <FeatureRouteBadge device={device} feature="commands" className="font-normal" />
           </h2>
           <p className="tnum mt-1 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted-foreground">
