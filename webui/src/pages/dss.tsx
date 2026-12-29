@@ -1,12 +1,14 @@
-import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { ChevronLeft, Cctv, Maximize, Minimize, Minus, Play, Plus, RefreshCw, RotateCcw, X } from "lucide-react";
+import { Suspense, lazy, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { Link } from "react-router-dom";
+import { ChevronLeft, Maximize, Minimize, Minus, Plus, RefreshCw, X } from "lucide-react";
 
-import { EmptyBlock, ErrorBlock, LoadingBlock } from "@/components/async-state";
+import { ErrorBlock, LoadingBlock } from "@/components/async-state";
 import { DssAudioControl } from "@/components/dss-audio-control";
 import { DssCampus2D } from "@/components/dss-campus-2d";
-import { DssQuickRecordButton } from "@/components/dss-record-panel";
+import { DssChannelGrid, DssChannelToolbar, DssQuickRecordButton } from "@/components/dss-record-panel";
 import { PageHeader } from "@/components/page-header";
-import { Button } from "@/components/ui/button";
+import { Panel } from "@/components/panel";
+import { Button, buttonVariants } from "@/components/ui/button";
 import { supportsDssMse, useDssVideo, type DssMode as Mode, type DssQuality as Quality } from "@/hooks/use-dss-playback";
 import { useViewport } from "@/hooks/use-viewport";
 import { FLOOR_LABELS, SEGMENTS, buildFloorGroups, locateCamera, shortCamName, naturalCompare } from "@/lib/dss-campus";
@@ -79,6 +81,7 @@ export function DssPage() {
   const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [activeId, setActiveId] = useState<string | null>(null);
+  const [lastViewedId, setLastViewedId] = useState<string | null>(null);
   const [quality, setQuality] = useState<Quality>(() => (isWatch ? "low" : "mid"));
   const [preferredMode, setMode] = useState<Mode>(() => supportsDssMse() ? "hd-low" : "mjpeg");
   const mode = isWatch ? "mjpeg" : preferredMode;
@@ -178,22 +181,24 @@ export function DssPage() {
 
   const { groups: floorGroups, unmapped } = useMemo(() => buildFloorGroups(cameras), [cameras]);
   const floorGroup = (seg: number, floor: number) => floorGroups.get(`${SEGMENTS[seg].prefix}${FLOOR_LABELS[floor - 1]}`);
-  const activeFloorGroup = selectedSeg !== null && selectedFloor !== null ? floorGroup(selectedSeg, selectedFloor) : undefined;
-  const browseScrollRef = useRef(0);
-  const returnedRef = useRef(false);
+  const browseRef = useRef<HTMLDivElement>(null);
+  const returnTo = useRef<{ top: number; main: HTMLElement | null } | null>(null);
   const openCamera = useCallback((id: string) => {
-    browseScrollRef.current = window.scrollY;
+    const main = isWatch ? null : browseRef.current?.closest("main") ?? null;
+    returnTo.current = { main, top: main?.scrollTop ?? window.scrollY };
     setActiveId(id);
-  }, []);
+  }, [isWatch]);
 
-  useEffect(() => {
-    if (activeId) {
-      returnedRef.current = true;
-    } else if (returnedRef.current) {
-      returnedRef.current = false;
-      window.scrollTo(0, browseScrollRef.current);
-    }
-  }, [activeId]);
+  // AppShell scrolls <main> on desktop/phone and the document on the watch.
+  const viewing = Boolean(activeCam);
+  useLayoutEffect(() => {
+    const saved = returnTo.current;
+    if (!saved) return;
+    const top = viewing ? 0 : saved.top;
+    if (!isWatch && saved.main) saved.main.scrollTop = top;
+    else window.scrollTo(0, top);
+    if (!viewing) returnTo.current = null;
+  }, [viewing, isWatch]);
 
   if (activeCam) {
     const loc = locateCamera(activeCam);
@@ -206,7 +211,10 @@ export function DssPage() {
         onQualityChange={setQuality}
         mode={mode}
         onModeChange={setMode}
-        onClose={() => setActiveId(null)}
+        onClose={() => {
+          setLastViewedId(activeCam.id);
+          setActiveId(null);
+        }}
         isWatch={isWatch}
         siblings={locFloorCams}
         onSelectSibling={setActiveId}
@@ -215,61 +223,51 @@ export function DssPage() {
   }
 
   return (
-    <div>
+    <div
+      ref={browseRef}
+      className={cn(
+        "flex min-w-0 flex-col gap-4",
+        viewMode === "campus3d" ? "lg:h-full" : "lg:min-h-full",
+      )}
+    >
       <PageHeader
-        eyebrow="LIVE VIDEO"
         title="视频监控"
-        description="选择楼段与楼层，点机位打开实时画面。"
+        inlineAction
+        toolbar={cameras.length ? (
+          <DssChannelToolbar isWatch={isWatch} view={viewMode} onViewChange={switchViewMode} />
+        ) : undefined}
         actions={
-          <div className="flex flex-wrap items-center gap-2">
-            <div className="flex rounded-lg border border-border bg-card p-1">
-              {(
-                (isWatch
-                  ? [["campus2d", "楼层平面"], ["groups", "分组卡片"]]
-                  : [["campus2d", "楼层平面"], ["campus3d", "3D 导览"], ["groups", "分组卡片"]]) as Array<[CampusViewMode, string]>
-              ).map(([key, label]) => (
-                <button
-                  key={key}
-                  type="button"
-                  aria-pressed={viewMode === key}
-                  onClick={() => switchViewMode(key)}
-                  className={cn(
-                    "rounded-md px-2.5 py-1 text-xs font-medium transition-colors",
-                    viewMode === key ? "bg-primary text-primary-foreground" : "text-muted-foreground hover:bg-muted",
-                  )}
-                >
-                  {label}
-                </button>
-              ))}
-            </div>
-            <a href="/recordings" className="inline-flex h-8 items-center rounded-md border border-border px-2.5 text-xs font-medium hover:bg-accent">
-              去录制中心
-            </a>
-            <Button variant="outline" size="sm" onClick={() => void load()} disabled={loading || refreshing}>
-              <RefreshCw className={cn("size-4", (loading || refreshing) && "animate-spin")} />
-              刷新列表
+          <>
+            <Link to="/recordings" className={cn(buttonVariants({ variant: "ghost" }), "no-underline")}>
+              {isWatch ? "录制" : "录制中心"}
+            </Link>
+            <Button variant="outline" onClick={() => void load()} disabled={loading || refreshing} aria-label="刷新通道列表">
+              刷新
             </Button>
-          </div>
+          </>
         }
-        meta={
-          status
-            ? status.accounts_total
-              ? `DSS 多账户聚合：${status.accounts_ready ?? 0}/${status.accounts_total} 个楼层账号登录态保活中`
-              : status.session_cached
-                ? "DSS 登录态已缓存保活"
-                : "DSS 首次访问自动登录"
-            : undefined
-        }
+        description={status?.accounts_total && status.accounts_ready != null && status.accounts_ready < status.accounts_total
+          ? `楼层账号就绪 ${status.accounts_ready}/${status.accounts_total}，部分通道可能暂不可用。`
+          : undefined}
       />
 
-      <div className="mt-4 space-y-5">
-        {loading ? <LoadingBlock label="正在读取监控通道…" /> : null}
-        {error ? <ErrorBlock message={cameras.length ? `保留上次加载的通道。${error}` : error} onRetry={() => void load()} /> : null}
-        {!loading && !error && cameras.length === 0 ? <EmptyBlock title="暂未读取到监控通道，请点右上角「刷新列表」重试" /> : null}
+      {loading || (refreshing && !cameras.length) ? <LoadingBlock label="正在读取监控通道…" /> : null}
+      {error ? <ErrorBlock message={cameras.length ? `保留上次加载的通道。${error}` : error} retryable onRetry={() => void load()} /> : null}
 
-        {!loading && cameras.length > 0 ? (
-          <div className="space-y-4">
-            {!isWatch && viewMode === "campus3d" ? (
+      {cameras.length > 0 ? (
+        <>
+          {viewMode === "groups" ? (
+            <Panel className="shrink-0" bodyClassName="grid grid-cols-1 gap-x-6 gap-y-4 xl:grid-cols-2">
+              {groupEntries.map(([branch, list]) => (
+                <section key={branch} className="flex min-w-0 flex-col gap-2">
+                  <h2 className="min-w-0 text-sm font-semibold [overflow-wrap:anywhere]">{branch}</h2>
+                  <DssChannelGrid cameras={list} onChoose={openCamera} lastViewedId={lastViewedId} />
+                </section>
+              ))}
+            </Panel>
+          ) : (
+            <>
+              {!isWatch && viewMode === "campus3d" ? (
                 <Suspense fallback={<LoadingBlock label="正在加载 3D 模型…" />}>
                   <DssCampus3D
                     floorGroups={floorGroups}
@@ -279,96 +277,27 @@ export function DssPage() {
                     onOpenCamera={openCamera}
                   />
                 </Suspense>
-            ) : null}
-            {viewMode === "campus2d" ? (
-              <DssCampus2D
-                floorGroups={floorGroups}
-                selectedSeg={selectedSeg}
-                selectedFloor={selectedFloor}
-                onSelectFloor={handleSelectFloor}
-                onOpenCamera={openCamera}
-              />
-            ) : null}
-
-            {activeFloorGroup && !isWatch && viewMode === "campus3d" ? (
-              <section className="space-y-2.5 rounded-lg border border-border bg-card p-3 sm:p-4">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <h2 className="text-sm font-semibold">
-                    {activeFloorGroup.label} · {activeFloorGroup.cameras.length} 路监控
-                  </h2>
-                  <Button
-                    size="sm"
-                    variant="ghost"
-                    onClick={() => {
-                      setSelectedSeg(null);
-                      setSelectedFloor(null);
-                    }}
-                  >
-                    取消选中
-                  </Button>
-                </div>
-                <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-3 lg:grid-cols-5">
-                  {activeFloorGroup.cameras.map((cam) => (
-                    <button
-                      key={cam.id}
-                      type="button"
-                      onClick={() => openCamera(cam.id)}
-                      className="group flex flex-col items-start rounded-lg border border-border bg-background p-3 text-left transition-colors hover:border-foreground/40 active:bg-muted"
-                    >
-                      <div className="flex w-full items-center justify-between text-muted-foreground">
-                        <Cctv className="size-4" />
-                        <Play className="size-3.5" />
-                      </div>
-                      <span className="mt-2 text-sm font-semibold text-foreground">{shortName(cam)}</span>
-                      <span className="font-mono text-[10px] text-muted-foreground">{cam.id.split("$")[0]}</span>
-                    </button>
-                  ))}
-                </div>
-              </section>
-            ) : null}
-
-            {viewMode !== "groups" && unmapped.length > 0 ? (
-              <section className="space-y-2 rounded-lg border border-border bg-card p-3 sm:p-4">
-                <h2 className="text-sm font-semibold">其他未定位通道（{unmapped.length}）</h2>
-                <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
-                  {unmapped.map((cam) => (
-                    <Button key={cam.id} size="sm" variant="outline" onClick={() => openCamera(cam.id)}>
-                      {shortName(cam)}
-                    </Button>
-                  ))}
-                </div>
-              </section>
-            ) : null}
-          </div>
-        ) : null}
-
-        {!loading && cameras.length > 0 && viewMode === "groups" ? (
-          <div className="space-y-5">
-            {groupEntries.map(([branch, list]) => (
-              <section key={branch} className="min-w-0 space-y-2.5">
-                <div className="flex flex-wrap items-baseline justify-between gap-2">
-                  <h2 className="text-sm font-semibold text-foreground">{branch}</h2>
-                  <span className="text-xs text-muted-foreground">{list.length} 路监控</span>
-                </div>
-                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
-                  {list.map((cam) => (
-                    <button
-                      key={cam.id}
-                      type="button"
-                      onClick={() => openCamera(cam.id)}
-                      className="group flex min-w-0 items-center gap-3 rounded-lg border border-border bg-card p-3 text-left transition-colors hover:bg-accent"
-                    >
-                      <Cctv className="size-4 shrink-0 text-muted-foreground" />
-                      <span className="min-w-0 flex-1 truncate text-sm font-medium">{shortName(cam)}</span>
-                      <Play className="size-3.5 shrink-0 text-muted-foreground" />
-                    </button>
-                  ))}
-                </div>
-              </section>
-            ))}
-          </div>
-        ) : null}
-      </div>
+              ) : (
+                <DssCampus2D
+                  floorGroups={floorGroups}
+                  selectedSeg={selectedSeg}
+                  selectedFloor={selectedFloor}
+                  onSelectFloor={handleSelectFloor}
+                  onOpenCamera={openCamera}
+                  compact={viewport !== "desktop"}
+                  lastViewedId={lastViewedId ?? undefined}
+                />
+              )}
+              {unmapped.length > 0 ? (
+                <details className="min-w-0">
+                  <summary className="cursor-pointer py-2 text-sm font-medium">其他未定位通道（{unmapped.length}）</summary>
+                  <DssChannelGrid cameras={unmapped} onChoose={openCamera} lastViewedId={lastViewedId} showGroup />
+                </details>
+              ) : null}
+            </>
+          )}
+        </>
+      ) : null}
     </div>
   );
 }
@@ -406,6 +335,45 @@ function StreamViewer({
   const playerRef = useRef<HTMLDivElement | null>(null);
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const imgRef = useRef<HTMLImageElement | null>(null);
+  const selectedSibling = useRef<HTMLButtonElement>(null);
+  const desktop = useViewport() === "desktop";
+  const [railWidth, setRailWidth] = useState(0);
+  const rail = desktop && railWidth > 0;
+  const [expandedTools, setExpandedTools] = useState(false);
+
+  // Only spend width on a side rail when it would otherwise be letterboxed.
+  // Observe the outer box, not the frame that the layout itself is resizing.
+  useLayoutEffect(() => {
+    const player = playerRef.current;
+    if (!desktop || !player || typeof ResizeObserver === "undefined") return;
+    const measure = () => {
+      const media = videoRef.current;
+      const image = imgRef.current;
+      const ratio = media?.videoHeight ? media.videoWidth / media.videoHeight
+        : image?.naturalHeight ? image.naturalWidth / image.naturalHeight : 16 / 9;
+      const spare = player.clientWidth - player.clientHeight * ratio;
+      setRailWidth(player.clientHeight >= 500 && spare > 144 ? Math.min(360, Math.max(260, Math.round(spare))) : 0);
+    };
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(player);
+    return () => observer.disconnect();
+  }, [desktop, size, fs, fallbackFs]);
+
+  useLayoutEffect(() => {
+    const item = selectedSibling.current;
+    const strip = item?.parentElement;
+    if (!item || !strip) return;
+    // Keep the selected channel visible without scrolling the page or the player.
+    const bounds = strip.getBoundingClientRect();
+    const { left, right, top, bottom } = item.getBoundingClientRect();
+    if (left < bounds.left || right > bounds.right) {
+      strip.scrollLeft += (left + right - bounds.left - bounds.right) / 2;
+    }
+    if (top < bounds.top || bottom > bounds.bottom) {
+      strip.scrollTop += (top + bottom - bounds.top - bounds.bottom) / 2;
+    }
+  }, [cam.id, siblings, fs, fallbackFs, isWatch, desktop, rail]);
 
   const viewRef = useRef({ scale: 1, tx: 0, ty: 0 });
   const pinchRef = useRef<{ dist: number; scale: number } | null>(null);
@@ -595,173 +563,124 @@ function StreamViewer({
     };
   }, [isOverlay]);
 
+  const compact = !desktop && !rail;
+  const showTools = !compact || expandedTools;
   const playerNode = (
     <div
       ref={playerRef}
       data-testid="dss-player"
       className={cn(
-        "rounded-xl border border-border bg-card shadow-sm",
-        isOverlay && "z-50 flex flex-col rounded-none border-0 bg-black p-2 sm:p-3",
+        "flex min-w-0 flex-col rounded-xl border border-border bg-card",
+        desktop && "h-full min-h-0",
+        rail && "flex-row-reverse",
+        isOverlay && "app-vh fixed inset-0 z-50 w-full rounded-none border-0",
       )}
-      style={
-        isOverlay
-          ? { position: "fixed", top: 0, left: 0, right: 0, bottom: 0, width: "100vw", height: "100vh" }
-          : undefined
-      }
     >
       <div
-        className={cn("space-y-2 px-3 pt-2.5 pb-2.5", isOverlay && "rounded-lg")}
-        style={isOverlay ? { backgroundColor: "rgba(24, 24, 27, 0.92)" } : undefined}
+        className={cn(
+          "flex min-w-0 shrink-0 gap-2 p-2",
+          rail ? "min-h-0 flex-col p-3" : "flex-col",
+          compact && isOverlay && "max-h-[45vh] overflow-y-auto",
+        )}
+        style={rail ? { width: railWidth } : undefined}
       >
-        <div className="flex flex-wrap items-center gap-2">
-          <Button
-            variant="outline"
-            size="icon-sm"
-            onClick={onClose}
-            aria-label="返回列表"
-            title="返回列表"
-          >
-            {isOverlay ? <X className="size-4" /> : <ChevronLeft className="size-4" />}
-          </Button>
-          <div className="flex min-w-0 items-baseline gap-2">
-            <span className={cn("text-base font-semibold tracking-tight", isOverlay && "text-white")}>
-              {shortName(cam)}
-            </span>
-            <span className={cn("truncate rounded bg-muted px-1.5 py-0.5 text-[11px]", isOverlay && "bg-white/10 text-white/70")}>
-              {branchOf(cam)}
-            </span>
-          </div>
-
-          {siblings.length > 1 && onSelectSibling ? (
-            <div className="flex min-w-0 w-full flex-1 items-center sm:w-auto sm:justify-end">
-              <div className="flex max-w-full items-center gap-0.5 overflow-x-auto rounded-lg border border-border bg-muted p-0.5">
-                {siblings.map((c) => {
-                  const selected = c.id === cam.id;
-                  return (
-                    <button
-                      key={c.id}
-                      type="button"
-                      aria-pressed={selected}
-                      onClick={() => onSelectSibling(c.id)}
-                      className={cn(
-                        "shrink-0 rounded-md px-2 py-1 text-xs font-medium tabular-nums transition-colors",
-                        selected
-                          ? "bg-primary text-primary-foreground shadow-xs"
-                          : "text-muted-foreground hover:text-foreground",
-                      )}
-                    >
-                      {shortName(c)}
-                    </button>
-                  );
-                })}
-              </div>
+        <div className={cn("flex min-w-0 gap-2", rail ? "min-h-0 flex-1 flex-col" : "flex-wrap items-center")}>
+          <div className="flex min-w-0 flex-1 items-center gap-2 lg:flex-initial">
+            <Button variant="ghost" size="icon" onClick={onClose} aria-label="返回列表" title="返回列表">
+              {isOverlay ? <X /> : <ChevronLeft />}
+            </Button>
+            <div className={cn("flex min-w-0 flex-col", !rail && "lg:max-w-56 lg:flex-row lg:items-baseline lg:gap-2")}>
+              <span className="truncate text-sm font-semibold" title={shortName(cam)}>{shortName(cam)}</span>
+              <span className="truncate text-xs text-muted-foreground" title={branchOf(cam)}>{branchOf(cam)}</span>
             </div>
+          </div>
+          {compact ? (
+            <>
+              <Button variant="ghost" aria-expanded={expandedTools} onClick={() => setExpandedTools((open) => !open)}>
+                {expandedTools ? "收起" : "工具"}
+              </Button>
+              <Button variant="ghost" size="icon" aria-label={isOverlay ? "退出全屏" : "全屏"} onClick={() => void toggleFullscreen()}>
+                {isOverlay ? <Minimize /> : <Maximize />}
+              </Button>
+            </>
           ) : null}
-        </div>
-
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <div className="flex flex-wrap items-center gap-2">
-            <div className="flex items-center rounded-lg border border-border bg-muted p-0.5">
-              {PRESETS.map((p) => (
+          {siblings.length > 1 && onSelectSibling ? (
+            <div
+              role="group" aria-label="同组通道"
+              className={cn(
+                "flex min-w-0 gap-1",
+                rail
+                  ? "min-h-0 flex-1 flex-col overflow-y-auto border-t border-border pt-2"
+                  : "scroll-x w-full items-center lg:w-auto lg:flex-1 lg:justify-start",
+              )}
+            >
+              {siblings.map((c) => (
                 <button
-                  key={p.key}
+                  key={c.id}
+                  ref={c.id === cam.id ? selectedSibling : undefined}
                   type="button"
-                  aria-pressed={quality === p.key}
-                  onClick={() => onQualityChange(p.key)}
+                  aria-pressed={c.id === cam.id}
+                  onClick={() => onSelectSibling(c.id)}
                   className={cn(
-                    "rounded-md px-2.5 py-1 text-xs font-medium transition-colors",
-                    p.key === quality
-                      ? "bg-primary text-primary-foreground shadow-xs"
-                      : "text-muted-foreground hover:text-foreground",
+                    buttonVariants({ variant: c.id === cam.id ? "secondary" : "ghost" }),
+                    rail ? "w-full justify-start" : "shrink-0",
                   )}
+                  title={shortName(c)}
                 >
-                  {p.label}
+                  <span className="truncate">{shortName(c)}</span>
                 </button>
               ))}
             </div>
-            {!isWatch && supportsDssMse() ? (
-              <button
-                type="button"
-                onClick={() => onModeChange(mode === "hd-low" ? "mjpeg" : "hd-low")}
-                title={mode === "hd-low" ? "切换到兼容模式（耗流量较多，无声音）" : "切换到低延迟模式"}
-                className={cn(
-                  "h-8 rounded-md border px-2.5 text-xs font-medium transition-colors",
-                  mode === "mjpeg"
-                    ? "border-border bg-accent text-foreground"
-                    : "border-border bg-card text-muted-foreground hover:text-foreground",
-                )}
-              >
-                {mode === "hd-low" ? "兼容模式" : "低延迟模式"}
-              </button>
-            ) : null}
-            <DssQuickRecordButton cid={cam.id} />
-          </div>
-
-          <div className="flex flex-wrap items-center gap-1.5">
-            {mode === "hd-low" ? (
-              <DssAudioControl camId={cam.id} active={true} overlay={isOverlay} />
-            ) : null}
-            <div className="flex items-center rounded-lg border border-border bg-card p-0.5">
-              <button
-                type="button"
-                aria-label="缩小"
-                title="缩小"
-                onClick={() => apply(scale / 1.5, tx / 1.5, ty / 1.5)}
-                className="inline-flex size-7 items-center justify-center rounded text-muted-foreground hover:bg-muted hover:text-foreground"
-              >
-                <Minus className="size-3.5" />
-              </button>
-              <span className="min-w-10 text-center text-xs tabular-nums text-muted-foreground">{scale.toFixed(1)}x</span>
-              <button
-                type="button"
-                aria-label="放大"
-                title="放大"
-                onClick={() => apply(scale * 1.5, tx, ty)}
-                className="inline-flex size-7 items-center justify-center rounded text-muted-foreground hover:bg-muted hover:text-foreground"
-              >
-                <Plus className="size-3.5" />
-              </button>
-            </div>
-            <div className="flex items-center rounded-lg border border-border bg-card p-0.5">
-              <button
-                type="button"
-                aria-label="复位"
-                title="复位缩放"
-                onClick={() => apply(1, 0, 0)}
-                className="inline-flex size-7 items-center justify-center rounded text-muted-foreground hover:bg-muted hover:text-foreground"
-              >
-                <RotateCcw className="size-3.5" />
-              </button>
-              <button
-                type="button"
-                aria-label="重连"
-                title="重新连接"
-                onClick={() => {
-                  setNonce((n) => n + 1);
-                }}
-                className="inline-flex size-7 items-center justify-center rounded text-muted-foreground hover:bg-muted hover:text-foreground"
-              >
-                <RefreshCw className="size-3.5" />
-              </button>
-              <button
-                type="button"
-                aria-label={isOverlay ? "退出全屏" : "全屏"}
-                title={isOverlay ? "退出全屏" : "全屏（含工具栏，可开关声音）"}
-                onClick={() => void toggleFullscreen()}
-                className="inline-flex size-7 items-center justify-center rounded text-muted-foreground hover:bg-muted hover:text-foreground"
-              >
-                {isOverlay ? <Minimize className="size-3.5" /> : <Maximize className="size-3.5" />}
-              </button>
-            </div>
-          </div>
+          ) : null}
+          {!compact && !rail ? (
+            <Button variant="ghost" size="icon" aria-label={isOverlay ? "退出全屏" : "全屏"} title={isOverlay ? "退出全屏" : "全屏"} onClick={() => void toggleFullscreen()}>
+              {isOverlay ? <Minimize /> : <Maximize />}
+            </Button>
+          ) : null}
+        </div>
+        <div className={cn("flex min-w-0 flex-wrap items-center gap-2", rail && "border-t border-border pt-3")}>
+          {mode === "hd-low" ? <DssAudioControl camId={cam.id} active={true} overlay={isOverlay} /> : null}
+          <DssQuickRecordButton key={cam.id} cid={cam.id} isWatch={isWatch} />
+          {showTools ? (
+            <>
+              <div className="flex min-w-0 items-center gap-1" role="group" aria-label="画质">
+                {PRESETS.map((p) => (
+                  <Button
+                    key={p.key} size="sm" variant={quality === p.key ? "secondary" : "ghost"}
+                    aria-pressed={quality === p.key} onClick={() => onQualityChange(p.key)}
+                  >{p.label}</Button>
+                ))}
+              </div>
+              {!isWatch && supportsDssMse() ? (
+                <Button
+                  variant="outline" size="sm" onClick={() => onModeChange(mode === "hd-low" ? "mjpeg" : "hd-low")}
+                  title={mode === "hd-low" ? "切换到兼容模式（耗流量较多，无声音）" : "切换到低延迟模式"}
+                >
+                  {mode === "hd-low" ? "切换兼容模式" : "切换低延迟"}
+                </Button>
+              ) : null}
+              <div className={cn("flex min-w-0 items-center gap-1", !rail && "lg:ml-auto")}>
+                <Button variant="ghost" size="icon" aria-label="缩小" title="缩小" onClick={() => apply(scale / 1.5, tx / 1.5, ty / 1.5)}><Minus /></Button>
+                <Button variant="ghost" size="sm" aria-label="复位缩放" title="复位缩放" className="tnum" onClick={() => apply(1, 0, 0)}>{scale.toFixed(1)}×</Button>
+                <Button variant="ghost" size="icon" aria-label="放大" title="放大" onClick={() => apply(scale * 1.5, tx, ty)}><Plus /></Button>
+                <Button variant="ghost" size="icon" aria-label="重连" title="重新连接" onClick={() => setNonce((n) => n + 1)}><RefreshCw /></Button>
+                {rail ? (
+                  <Button variant="ghost" size="icon" aria-label={isOverlay ? "退出全屏" : "全屏"} title={isOverlay ? "退出全屏" : "全屏"} onClick={() => void toggleFullscreen()}>
+                    {isOverlay ? <Minimize /> : <Maximize />}
+                  </Button>
+                ) : null}
+              </div>
+            </>
+          ) : null}
         </div>
       </div>
 
       <div
         ref={wrapRef}
         className={cn(
-          "relative overflow-hidden rounded-lg border border-border bg-black select-none",
-          isOverlay ? "min-h-0 flex-1 rounded-none border-0" : "ratio-16-9 mx-3 mb-3",
+          "relative min-w-0 overflow-hidden bg-black select-none",
+          desktop || isOverlay ? "min-h-0 flex-1" : "ratio-16-9",
+          !isOverlay && (rail ? "rounded-l-xl" : "rounded-b-xl"),
         )}
         style={{ touchAction: isWatch && !isOverlay ? "pan-y pinch-zoom" : "none" }}
       >

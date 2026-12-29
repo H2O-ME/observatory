@@ -69,7 +69,7 @@ export function LoginPage({ version }: Props) {
 
   const submit = async (event: React.FormEvent) => {
     event.preventDefault();
-    if (busy) return;
+    if (busy || !password || (showTotp && totp.length !== 6)) return;
     setBusy(true);
     setError("");
     try {
@@ -86,7 +86,11 @@ export function LoginPage({ version }: Props) {
     } catch (failure) {
       const message = isApiError(failure) ? failure.message : "登录失败";
       setError(message);
-      if (/二次验证|验证码/.test(message) && !isSubUser) setNeedTotp(true);
+      if (/二次验证|验证码/.test(message) && !isSubUser) {
+        setNeedTotp(true);
+        setTotp("");
+        requestAnimationFrame(() => document.getElementById("totp")?.focus());
+      }
     } finally {
       setBusy(false);
     }
@@ -118,16 +122,10 @@ export function LoginPage({ version }: Props) {
         </Button>
       </header>
 
-      <main className="flex flex-1 items-center justify-center px-4 py-8 sm:px-6">
-        <div
-          className={
-            watch
-              ? "w-full max-w-[19rem]"
-              : "grid w-full max-w-5xl grid-cols-1 items-center gap-10 lg:grid-cols-[minmax(0,1fr)_22rem] lg:gap-16"
-          }
-        >
-          {/* ------------------------------------------------------------ intro */}
-          {watch ? null : (
+      <main className="flex min-w-0 flex-1 items-center justify-center px-3 py-3 sm:px-6 sm:py-8">
+        <div className="grid w-full min-w-0 max-w-md grid-cols-1 items-center lg:max-w-5xl lg:grid-cols-[minmax(0,1fr)_24rem] lg:gap-16">
+          {/* Mobile goes straight to the form; keep the introduction on desktop. */}
+          {viewport === "desktop" ? (
             <section className="min-w-0">
               <p className="eyebrow mb-3">deep-field mission control</p>
               <h1 className="text-[2.1rem] leading-[1.05] font-semibold tracking-[-0.03em] text-foreground sm:text-[2.5rem]">
@@ -158,7 +156,7 @@ export function LoginPage({ version }: Props) {
                 })}
               </ul>
             </section>
-          )}
+          ) : null}
 
           {/* ------------------------------------------------------------- form */}
           <div className={watch ? "rounded-2xl bg-card p-4 shadow-sm" : "rounded-2xl bg-card p-6 shadow-sm"}>
@@ -192,15 +190,22 @@ export function LoginPage({ version }: Props) {
                     id="username"
                     type="text"
                     autoComplete="username"
+                    autoCapitalize="none"
+                    spellCheck={false}
                     value={username}
-                    onChange={(event) => setUsername(event.target.value)}
-                    placeholder="管理员留空或填 admin，子用户填用户名"
-                    autoFocus={!watch}
+                    disabled={busy}
+                    onChange={(event) => {
+                      setUsername(event.target.value);
+                      setError("");
+                      setTotp("");
+                    }}
+                    placeholder="管理员可留空"
+                    className="h-11 lg:h-10"
+                    autoFocus={viewport === "desktop"}
                   />
                 </Field>
-
                 <Field>
-                  <FieldLabel htmlFor="password" className="text-xs">
+                  <FieldLabel htmlFor="password">
                     <KeyRound className="size-3.5 text-faint" />
                     {isSubUser ? "登录密码" : "控制台密码"}
                   </FieldLabel>
@@ -210,26 +215,28 @@ export function LoginPage({ version }: Props) {
                       type={showPassword ? "text" : "password"}
                       autoComplete="current-password"
                       value={password}
-                      onChange={(event) => setPassword(event.target.value)}
+                      disabled={busy}
+                      onChange={(event) => { setPassword(event.target.value); setError(""); }}
                       placeholder="请输入密码"
-                      className="pr-10"
+                      className="h-11 pr-12 lg:h-10"
                       required
                     />
-                    <button
+                    <Button
                       type="button"
+                      variant="ghost"
+                      size="icon"
                       onClick={() => setShowPassword((current) => !current)}
                       aria-label={showPassword ? "隐藏密码" : "显示密码"}
-                      title={showPassword ? "隐藏密码" : "显示密码"}
-                      className="absolute top-0 right-0 flex h-9 w-9 items-center justify-center text-faint hover:text-foreground"
+                      aria-pressed={showPassword}
+                      className="absolute top-0 right-0 size-11 lg:size-10"
                     >
-                      {showPassword ? <EyeOff className="size-4" /> : <Eye className="size-4" />}
-                    </button>
+                      {showPassword ? <EyeOff /> : <Eye />}
+                    </Button>
                   </div>
                 </Field>
-
                 {showTotp ? (
                   <Field>
-                    <FieldLabel htmlFor="totp" className="text-xs">
+                    <FieldLabel htmlFor="totp">
                       <ShieldCheck className="size-3.5 text-faint" />
                       二次验证码
                     </FieldLabel>
@@ -238,11 +245,11 @@ export function LoginPage({ version }: Props) {
                       inputMode="numeric"
                       autoComplete="one-time-code"
                       value={totp}
-                      onChange={(event) => setTotp(event.target.value.replace(/\D/g, "").slice(0, 6))}
+                      disabled={busy}
+                      onChange={(event) => { setTotp(event.target.value.replace(/\D/g, "").slice(0, 6)); setError(""); }}
                       placeholder="6 位数字"
-                      className="h-10 text-center font-mono text-lg tracking-[0.3em]"
-                      maxLength={6}
-                      autoFocus={totpEnabled && !watch}
+                      className="h-11 text-center font-mono text-lg tracking-[0.3em] lg:h-10"
+                      required
                     />
                   </Field>
                 ) : null}
@@ -253,7 +260,7 @@ export function LoginPage({ version }: Props) {
                   </Alert>
                 ) : null}
 
-                <Button type="submit" disabled={busy || !password} className="w-full">
+                <Button type="submit" disabled={busy || !password || (showTotp && totp.length !== 6)} className="h-11 w-full lg:h-10">
                   {busy ? <Spinner className="size-4" /> : <KeyRound className="size-4" />}
                   {busy ? "正在验证…" : "进入控制台"}
                   {busy ? null : <ArrowRight className="size-4" />}

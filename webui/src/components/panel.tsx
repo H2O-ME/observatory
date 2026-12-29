@@ -33,30 +33,34 @@ export function Panel({
   tone = "default",
 }: PanelProps) {
   return (
-    <Card className={cn("min-w-0 gap-0 overflow-hidden rounded-2xl py-0", className)}>
+    <Card className={cn("min-w-0 gap-0 overflow-hidden rounded-xl py-0", className)}>
       {title || actions ? (
-        <header className="flex min-w-0 items-center justify-between gap-3 px-6 pt-6 pb-3">
-          <div className="min-w-0">
+        <header className="content-inset flex min-w-0 flex-wrap items-center justify-between gap-x-4 gap-y-2 pt-4 pb-3">
+          <div className="min-w-0 flex-auto">
             <h2
               className={cn(
-                "min-w-0 truncate text-base leading-snug font-semibold text-foreground",
+                "min-w-0 break-words text-base leading-snug font-semibold text-foreground",
                 tone === "danger" && "text-destructive",
               )}
             >
               {title}
             </h2>
             {hint ? (
-              <p className="mt-1 text-xs leading-relaxed text-muted-foreground">{hint}</p>
+              <p className="mt-1 break-words text-xs leading-relaxed text-muted-foreground">{hint}</p>
             ) : null}
           </div>
           {actions ? (
-            <div className="flex shrink-0 flex-wrap items-center justify-end gap-1.5">
+            <div className="flex min-w-0 max-w-full flex-wrap items-center gap-2 sm:justify-end">
               {actions}
             </div>
           ) : null}
         </header>
       ) : null}
-      <div className={cn("min-w-0", flush ? null : "p-6", bodyClassName)}>{children}</div>
+      <div className={cn(
+        "min-w-0",
+        !flush && (title || actions ? "content-inset pt-1 pb-4" : "content-inset py-4"),
+        bodyClassName,
+      )}>{children}</div>
     </Card>
   );
 }

@@ -33,7 +33,7 @@ function isTabValue(value: string): value is TabValue {
 }
 
 /**
- * Device shell: identity hero, telemetry strip, then a scrollable tab strip.
+ * Device shell: identity, telemetry and a responsive six-tab navigation.
  *
  * The active tab lives in the URL (`/device/:uid/<tab>`), so a link to the live
  * view stays a link to the live view after a reload. The 0.2.x URLs (`/` and
@@ -58,7 +58,8 @@ export function DevicePage() {
   });
 
   const device = query.data?.device;
-  const spacing = watch ? "space-y-2" : "space-y-3 sm:space-y-4";
+  const desktop = viewport === "desktop";
+  const fileWorkspace = desktop && tab === "files";
 
   const selectTab = (value: string) => {
     const next: TabValue = isTabValue(value) ? value : "overview";
@@ -67,7 +68,7 @@ export function DevicePage() {
 
   if (query.isError && !device) {
     return (
-      <div className="min-w-0 space-y-3">
+      <div className="grid min-w-0 gap-4 [overflow-wrap:anywhere]">
         <Link
           to="/wall"
           className="inline-flex min-h-11 items-center text-xs text-muted-foreground no-underline hover:text-foreground"
@@ -84,34 +85,55 @@ export function DevicePage() {
 
   if (!device) {
     return (
-      <div className={cn("min-w-0", spacing)}>
-        <div className="flex items-start gap-3">
-          <Skeleton className="size-8 shrink-0 rounded-md" />
-          <div className="space-y-2">
-            <Skeleton className="h-7 w-56" />
-            <Skeleton className="h-3 w-72" />
+      <div className="grid min-w-0 gap-4" aria-busy="true" aria-label="正在读取设备信息">
+        <div className="flex min-w-0 items-start gap-3">
+          <Skeleton className="size-9 shrink-0 rounded-md" />
+          <div className="grid min-w-0 flex-1 gap-2">
+            <Skeleton className="h-7 w-2/3 max-w-56" />
+            <Skeleton className="h-4 w-full max-w-72" />
           </div>
         </div>
-        <Skeleton className="h-[74px] w-full rounded-md" />
-        <Skeleton className="h-64 w-full rounded-md" />
+        {desktop ? <Skeleton className="h-28 w-full rounded-2xl" /> : null}
+        <Skeleton className="h-24 w-full rounded-md sm:h-11" />
+        <Skeleton className="h-64 w-full rounded-2xl" />
       </div>
     );
   }
 
   return (
-    <div className={cn("min-w-0", spacing)}>
+    <div className={cn(
+      "grid min-w-0 grid-cols-1 gap-4 [overflow-wrap:anywhere]",
+      fileWorkspace && "h-full min-h-[26rem] grid-rows-[auto_minmax(0,1fr)]",
+    )}>
       <DeviceHero device={device} isFetching={query.isFetching} onRefresh={() => void query.refetch()} />
 
-      <Tabs value={tab} onValueChange={selectTab} className="flex min-w-0 flex-col gap-0">
-        <div className="scroll-x hide-scrollbar mb-6 w-full max-w-full border-b border-border">
-          <TabsList variant="line" className="h-9 w-full justify-start border-0">
-            {TABS.map((item) => (
-              <TabsTrigger key={item.value} value={item.value} className="h-full flex-none px-3 py-2">
-                {item.label}
-              </TabsTrigger>
-            ))}
-          </TabsList>
-        </div>
+      <Tabs
+        value={tab}
+        onValueChange={selectTab}
+        className={cn("min-h-0 min-w-0 gap-4", fileWorkspace && "flex-1")}
+      >
+        <TabsList
+          aria-label="设备管理"
+          variant={desktop ? "line" : "default"}
+          className={cn(
+            "w-full min-w-0 group-data-[orientation=horizontal]/tabs:h-auto",
+            desktop ? "justify-start" : "grid grid-cols-3 gap-1 p-1 sm:grid-cols-6",
+          )}
+        >
+          {TABS.map(({ value, label }) => (
+            <TabsTrigger
+              key={value}
+              value={value}
+              className={cn(
+                "h-auto min-w-0 data-active:font-semibold",
+                desktop ? "min-h-9 flex-none" : "min-h-11 px-1",
+                watch && "text-xs",
+              )}
+            >
+              {label}
+            </TabsTrigger>
+          ))}
+        </TabsList>
 
         <TabsContent value="overview">
           <OverviewView device={device} onRefresh={() => void query.refetch()} />
@@ -126,7 +148,11 @@ export function DevicePage() {
         <TabsContent value="timeline">
           <TimelineView device={device} />
         </TabsContent>
-        <TabsContent value="files" keepMounted>
+        <TabsContent
+          value="files"
+          keepMounted
+          className={cn(fileWorkspace && "h-full min-h-0 overflow-hidden")}
+        >
           {/* key=uid：/device/:uid/* 切设备不重挂载，路径/搜索/页码等本地状态会串设备 */}
           <FilesView key={device.uid} device={device} />
         </TabsContent>

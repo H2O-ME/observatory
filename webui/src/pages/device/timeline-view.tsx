@@ -10,6 +10,9 @@ import {
   LoadingBlock,
 } from "@/components/async-state";
 import { FrameView } from "@/components/frame-view";
+import { Panel } from "@/components/panel";
+import { Badge } from "@/components/ui/badge";
+import { Field, FieldLabel } from "@/components/ui/field";
 import { Button, buttonVariants } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
@@ -334,110 +337,106 @@ export function TimelineView({ device }: { device: DeviceLike }) {
     : "grid-cols-2 md:grid-cols-3 xl:grid-cols-4";
 
   return (
-    <div ref={rootRef} className={cn("min-w-0", watch ? "space-y-3" : viewport === "mobile" ? "space-y-4" : "space-y-5")}>
-      {/* Filter bar: segmented day picker + explicit window + quiet actions. */}
-      <div className="flex min-w-0 flex-col justify-between gap-4 rounded-xl bg-card p-4 shadow-sm md:flex-row md:flex-wrap md:items-center">
-        <div className="flex min-w-0 flex-col gap-3 md:flex-row md:items-center md:gap-4">
-          <div className="flex min-w-0 items-center gap-1 rounded-md bg-muted p-1">
+    <div ref={rootRef} className="grid min-w-0 grid-cols-1 gap-4">
+      <Panel bodyClassName="grid min-w-0 grid-cols-1 gap-4 p-4 sm:px-6">
+        <div className="flex min-w-0 flex-col gap-2 sm:flex-row sm:flex-wrap sm:items-center sm:justify-between">
+          <div role="group" aria-label="日期" className="grid min-w-0 grid-cols-3 gap-1 rounded-lg bg-muted p-1">
             {DAY_OPTIONS.map((item) => {
               const active = !custom && daysAgo === item.days;
               return (
-                <button
+                <Button
                   key={item.days}
                   type="button"
+                  variant={active ? "outline" : "ghost"}
                   onClick={() => pickDay(item.days)}
                   aria-pressed={active}
-                  className={cn(
-                    "inline-flex h-7 min-w-0 items-center justify-center rounded-sm px-3 text-xs font-medium transition-colors",
-                    active
-                      ? "bg-card text-foreground shadow-sm"
-                      : "text-muted-foreground hover:text-foreground",
-                  )}
+                  className="h-11 min-w-0 px-2 sm:px-4 lg:h-9"
                 >
                   {item.label}
-                </button>
+                </Button>
               );
             })}
           </div>
-
-          <div className="flex min-w-0 flex-wrap items-center gap-3">
-            <Input
-              type="datetime-local"
-              className="h-9 w-full min-w-0 text-sm sm:w-[10.5rem]"
-              value={fromText}
-              onChange={(event) => setFromText(event.target.value)}
-              aria-label="开始时间"
-            />
-            <Input
-              type="datetime-local"
-              className="h-9 w-full min-w-0 text-sm sm:w-[10.5rem]"
-              value={toText}
-              onChange={(event) => setToText(event.target.value)}
-              aria-label="结束时间"
-            />
-            {anchor !== null && timeWindow && !fromText && !toText ? (
-              <button
-                type="button"
-                className="inline-flex h-9 items-center whitespace-nowrap text-xs text-muted-foreground underline-offset-2 hover:text-foreground hover:underline"
-                onClick={() => {
-                  setFromText(toDateTimeLocal(timeWindow.fromMs));
-                  setToText(toDateTimeLocal(timeWindow.toMs));
-                }}
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <Button size="sm" variant="ghost" className="h-11 lg:h-9" onClick={() => void feedQuery.refetch()} disabled={feedQuery.isFetching || !timeWindow}>
+              <RefreshCw className={cn(feedQuery.isFetching && "animate-spin")} aria-hidden />
+              刷新
+            </Button>
+            {newestFrameId ? (
+              <a
+                href={api.frameUrl(uid, newestFrameId, "full")}
+                className={cn(buttonVariants({ variant: "ghost", size: "sm" }), "tap-target no-underline")}
+                title="在新标签页打开最新一张原图"
+                target="_blank"
+                rel="noreferrer"
               >
-                用当前范围填充
-              </button>
+                <ExternalLink className="size-4" aria-hidden />
+                打开最新原图
+              </a>
             ) : null}
           </div>
         </div>
-
-        <div className="flex flex-wrap items-center gap-2 md:ml-auto md:justify-end">
-          <Button
-            size="sm"
-            variant="ghost"
-            onClick={() => void feedQuery.refetch()}
-            disabled={feedQuery.isFetching || !timeWindow}
-          >
-            <RefreshCw className={cn("size-4", feedQuery.isFetching && "animate-spin")} aria-hidden />
-            刷新
-          </Button>
-          {newestFrameId ? (
-            <a
-              href={api.frameUrl(uid, newestFrameId, "full")}
-              className={cn(buttonVariants({ variant: "ghost", size: "sm" }), "tap-target no-underline")}
-              title="在新标签页打开最新一张原图"
-              target="_blank"
-              rel="noreferrer"
-            >
-              <ExternalLink className="size-4" aria-hidden />
-              打开最新原图
-            </a>
-          ) : null}
-          <Button
-            variant="outline"
-            size="sm"
-            onClick={applyCustom}
-            disabled={!fromText || !toText}
-          >
-            应用范围
-          </Button>
-        </div>
-      </div>
-
-      {timeWindow ? (
-        <p className="min-w-0 break-words text-sm text-muted-foreground">
-          <span className="tnum">{formatWindow(timeWindow)}</span>
-          <span className="text-faint"> · </span>
-          <span className="tnum">
-            {feedQuery.isError
-              ? "读取失败"
-              : feedQuery.data
-                ? `共 ${totalFrames} 帧 · 最新在前`
-                : "读取中…"}
-          </span>
-        </p>
-      ) : null}
-
-      {rangeError ? <Banner tone="error">{rangeError}</Banner> : null}
+        <details open={Boolean(custom)} className="min-w-0 border-t border-border-soft pt-2">
+          <summary className="min-h-11 cursor-pointer py-3 text-sm font-medium lg:min-h-9 lg:py-2">
+            自定义时间范围{custom ? " · 已应用" : ""}
+          </summary>
+          <div className="grid min-w-0 grid-cols-1 items-end gap-3 pt-2 md:grid-cols-[minmax(0,1fr)_minmax(0,1fr)_auto]">
+            <Field>
+              <FieldLabel htmlFor="timeline-from">开始时间</FieldLabel>
+              <Input
+                id="timeline-from"
+                type="datetime-local"
+                className="tnum h-11 w-full min-w-0 lg:h-9"
+                value={fromText}
+                onChange={(event) => setFromText(event.target.value)}
+              />
+            </Field>
+            <Field>
+              <FieldLabel htmlFor="timeline-to">结束时间</FieldLabel>
+              <Input
+                id="timeline-to"
+                type="datetime-local"
+                className="tnum h-11 w-full min-w-0 lg:h-9"
+                value={toText}
+                onChange={(event) => setToText(event.target.value)}
+              />
+            </Field>
+            <div className="flex flex-wrap items-center justify-end gap-2">
+              {anchor !== null && timeWindow && !fromText && !toText ? (
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  className="h-11 lg:h-9"
+                  onClick={() => {
+                    setFromText(toDateTimeLocal(timeWindow.fromMs));
+                    setToText(toDateTimeLocal(timeWindow.toMs));
+                  }}
+                >
+                  填入当前范围
+                </Button>
+              ) : null}
+              <Button variant="outline" size="sm" className="h-11 lg:h-9" onClick={applyCustom} disabled={!fromText || !toText}>
+                应用范围
+              </Button>
+            </div>
+          </div>
+        </details>
+        {rangeError ? <Banner tone="error">{rangeError}</Banner> : null}
+        {timeWindow ? (
+          <div className="tnum flex min-w-0 flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground" role="status">
+            <span>服务端时间 · {custom ? `${formatDateTime(timeWindow.fromMs)} 至 ${formatDateTime(timeWindow.toMs)}` : formatWindow(timeWindow)}</span>
+            <span>
+              {feedQuery.isError
+                ? "读取失败"
+                : feedQuery.isPlaceholderData
+                  ? "正在切换范围，暂时显示上次结果"
+                  : feedQuery.data
+                    ? `已加载 ${flatFrames.length} / ${totalFrames} 帧 · 最新在前`
+                    : "读取中…"}
+            </span>
+          </div>
+        ) : null}
+      </Panel>
 
       {!timeWindow ? (
         <LoadingBlock label="等待服务端校时后再查询时间线…" />
@@ -460,36 +459,26 @@ export function TimelineView({ device }: { device: DeviceLike }) {
           <div className="relative min-w-0">
             <span
               aria-hidden
-              className="absolute bottom-2 left-[5.25rem] top-2 hidden w-px bg-border sm:block md:left-[6.25rem]"
+              className="absolute top-2 bottom-2 left-[6rem] hidden w-px bg-border sm:block"
             />
-            <div className="flex min-w-0 flex-col gap-8">
+            <div className="flex min-w-0 flex-col gap-4 sm:gap-8">
               {hourGroups.map((group, groupIndex) => (
                 <section key={group.key} className="relative min-w-0">
-                  <div className="flex min-w-0 gap-4 sm:gap-5">
-                    <div className="w-14 shrink-0 pt-0.5 text-right sm:w-16 md:w-20">
-                      <div className="tnum text-xl font-semibold leading-tight text-foreground md:text-2xl">
-                        {group.hourLabel}
-                      </div>
-                      <div className="tnum text-xs text-muted-foreground">{group.dateLabel}</div>
-                      <div className="tnum mt-1 text-xs text-faint">{group.frames.length} 帧</div>
-                    </div>
-
+                  <div className="flex min-w-0 flex-col gap-2 sm:flex-row sm:gap-4">
+                    <h3 className="tnum flex min-w-0 flex-wrap items-center gap-2 sm:w-[4.25rem] sm:shrink-0 sm:flex-col sm:items-end sm:gap-1">
+                      <span className="text-base leading-tight font-semibold sm:text-xl">{group.hourLabel}:00</span>
+                      <span className="text-xs text-muted-foreground">{group.dateLabel}</span>
+                      <span className="text-xs text-muted-foreground">{group.frames.length} 帧</span>
+                      {groupIndex === 0 && <Badge variant="neutral">最新</Badge>}
+                    </h3>
                     <div className="relative hidden w-6 shrink-0 self-stretch sm:block" aria-hidden>
-                      <span
-                        className={cn(
-                          // 不用 -translate-x-1/2：Tailwind v4 编译成 translate:
-                          // 属性（Chromium 104），手表上圆点会偏出轨道。
-                          "absolute top-2 size-3 rounded-full ring-4 ring-background left-[calc(50%-0.375rem)]",
-                          groupIndex === 0 ? "bg-primary" : "bg-border-strong",
-                        )}
-                      />
+                      <span className={cn(
+                        "absolute top-2 left-1.5 size-3 rounded-full ring-4 ring-background",
+                        groupIndex === 0 ? "bg-primary" : "bg-border-strong",
+                      )} />
                     </div>
-
                     <div className="min-w-0 flex-1">
-                      {groupIndex === 0 ? (
-                        <div className="mb-3 text-xs font-medium text-muted-foreground">最新</div>
-                      ) : null}
-                      <div className={cn("grid min-w-0 gap-3", frameGridClass)}>
+                      <div className={cn("grid min-w-0 gap-2 sm:gap-4", frameGridClass)}>
                         {group.frames.map((frame) => (
                           <button
                             key={frame.id}
@@ -499,7 +488,7 @@ export function TimelineView({ device }: { device: DeviceLike }) {
                             title={`${formatDateTime(frame.ts_ms)} 的画面`}
                           >
                             <span className="relative block w-full overflow-hidden">
-                              <span className="ratio-16-9 aspect-video relative block w-full bg-muted">
+                              <span className="ratio-16-9 relative block w-full bg-muted">
                                 <span className="absolute-fill block overflow-hidden">
                                   <FrameView
                                     uid={uid}
@@ -511,13 +500,11 @@ export function TimelineView({ device }: { device: DeviceLike }) {
                                 </span>
                               </span>
                             </span>
-                            <span className="tnum flex min-w-0 items-center justify-between gap-2 p-2.5">
-                              <span className="min-w-0 truncate text-sm font-medium text-foreground">
+                            <span className="tnum flex min-w-0 flex-wrap items-center justify-between gap-x-2 gap-y-1 p-2.5">
+                              <span className="text-sm font-medium text-foreground">
                                 {formatDateTime(frame.ts_ms).slice(11)}
                               </span>
-                              <span className="shrink-0 text-xs text-muted-foreground">
-                                {formatDateTime(frame.ts_ms).slice(5, 10)}
-                              </span>
+                              <span className="text-xs text-muted-foreground">{formatBytes(frame.size_bytes)}</span>
                             </span>
                           </button>
                         ))}
@@ -607,14 +594,20 @@ export function TimelineView({ device }: { device: DeviceLike }) {
               />
             </div>
             {openFrame ? (
-              <p className="text-xs leading-relaxed text-muted-foreground">
-                设备时间 <span className="tnum">{formatDateTime(openFrame.device_time_ms)}</span> · 服务端时间{" "}
-                <span className="tnum">{formatDateTime(openFrame.ts_ms)}</span> ·{" "}
-                <span className="tnum">
-                  {openFrame.width}×{openFrame.height}
-                </span>{" "}
-                · {formatBytes(openFrame.size_bytes)}
-              </p>
+              <dl className="tnum grid min-w-0 gap-3 text-xs sm:grid-cols-3">
+                <div>
+                  <dt className="text-muted-foreground">设备时间</dt>
+                  <dd className="mt-1">{formatDateTime(openFrame.device_time_ms)}</dd>
+                </div>
+                <div>
+                  <dt className="text-muted-foreground">服务端时间</dt>
+                  <dd className="mt-1">{formatDateTime(openFrame.ts_ms)}</dd>
+                </div>
+                <div>
+                  <dt className="text-muted-foreground">分辨率与大小</dt>
+                  <dd className="mt-1">{openFrame.width} × {openFrame.height} · {formatBytes(openFrame.size_bytes)}</dd>
+                </div>
+              </dl>
             ) : null}
           </div>
         </DialogContent>

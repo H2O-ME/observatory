@@ -122,14 +122,22 @@ export function CommandsView({ device }: { device: Device }) {
   const busy = query.isFetching;
   const page = Math.floor(offset / PAGE) + 1;
 
+  const activeCount = commands.filter(({ status }) => status === "pending" || status === "dispatched" || status === "running").length;
+  const attentionCount = commands.filter(({ status }) => status === "error" || status === "timeout" || status === "unconfirmed").length;
+
   return (
-    <div className={cn("w-full max-w-full min-w-0 overflow-x-hidden", watch ? "space-y-3" : "space-y-4")}>
-      <div className="grid min-w-0 grid-cols-[minmax(0,1fr)_auto] items-center gap-3">
-        <p className="min-w-0 truncate text-xs text-muted-foreground">
-          第 {page} 页 · 本页 {commands.length} 条 · 每 5 秒刷新
-        </p>
-        <Button size="sm" variant="outline" onClick={() => void query.refetch()} disabled={busy}>
-          <RefreshCw className={cn("size-3.5", busy && "animate-spin")} aria-hidden />
+    <div className="grid min-w-0 grid-cols-1 gap-4">
+      <div className="grid min-w-0 grid-cols-[minmax(0,1fr)_auto] items-center gap-4">
+        <div className="min-w-0">
+          <h2 className="text-base font-semibold">命令记录</h2>
+          <p className="tnum mt-1 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted-foreground">
+            <span>第 {page} 页 · 本页 {commands.length} 条</span>
+            {activeCount > 0 && <span>进行中 {activeCount}</span>}
+            {attentionCount > 0 && <span className="text-warning">失败、超时或未确认 {attentionCount}</span>}
+          </p>
+        </div>
+        <Button size="sm" variant="outline" className="h-11 lg:h-9" onClick={() => void query.refetch()} disabled={busy}>
+          <RefreshCw className={cn(busy && "animate-spin")} aria-hidden />
           刷新
         </Button>
       </div>
@@ -145,7 +153,7 @@ export function CommandsView({ device }: { device: Device }) {
       ) : commands.length === 0 ? (
         <EmptyBlock
           title={offset > 0 ? "这一页没有更多记录" : "还没有命令记录"}
-          description="截图、文件操作、升级与卸载都会在这里留下一条带 deadline 与错误码的记录。"
+          description="这里按时间记录操作类型、用时及执行结果。"
           action={
             offset > 0 ? (
               <Button
@@ -159,8 +167,12 @@ export function CommandsView({ device }: { device: Device }) {
           }
         />
       ) : (
-        <Panel flush className="min-w-0">
-          <ol className="divide-y divide-border">
+        <Panel flush>
+          <div className="tnum flex flex-wrap justify-between gap-2 border-b border-border-soft px-4 py-3 text-xs text-muted-foreground sm:px-6">
+            <span>展开查看参数与结果</span>
+            <span>服务端时间 · {activeCount > 0 ? "每 5 秒刷新" : "每 30 秒刷新"}</span>
+          </div>
+          <ol className="divide-y divide-border-soft">
             {commands.map((command) => {
               const open = expanded === command.id;
               const status = (command.status ?? "pending") as CommandStatus;
@@ -173,43 +185,32 @@ export function CommandsView({ device }: { device: Device }) {
                     type="button"
                     onClick={() => setExpanded(open ? null : command.id)}
                     aria-expanded={open}
-                    className="tap-row grid w-full min-w-0 grid-cols-[auto_minmax(0,1fr)_auto] items-start gap-3 px-3 py-2.5 text-left transition-colors hover:bg-muted"
+                    className="tap-row grid w-full min-w-0 grid-cols-[auto_minmax(0,1fr)_auto] items-start gap-2 px-4 py-4 text-left hover:bg-muted sm:gap-3 sm:px-6"
                   >
                     <span className="mt-1.5 flex w-2 shrink-0 justify-center">
                       <span className={cn("size-2 rounded-full", STATUS_DOT[status])} aria-hidden />
                     </span>
-                    <span className="min-w-0">
+                    <span className="grid min-w-0 grid-cols-1 gap-1.5 sm:grid-cols-[minmax(0,1fr)_auto] sm:items-center">
                       <span className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1">
-                        <span
-                          className={cn(
-                            "min-w-0 font-semibold text-foreground",
-                            watch ? "text-sm" : "text-sm",
-                          )}
-                        >
+                        <span className="min-w-0 text-sm font-semibold text-foreground">
                           {TYPE_LABEL[command.type] ?? command.type}
                         </span>
-                        <Badge variant={STATUS_VARIANT[status]} className="text-xs">
-                          {STATUS_LABEL[status] ?? status}
-                        </Badge>
-                        {command.attempts > 1 ? (
-                          <span className="shrink-0 text-xs text-warning">
-                            重投 {command.attempts} 次
-                          </span>
-                        ) : null}
+                        <Badge variant={STATUS_VARIANT[status]}>{STATUS_LABEL[status] ?? status}</Badge>
+                        {command.attempts > 1 && (
+                          <span className="tnum text-xs text-warning">已投递 {command.attempts} 次</span>
+                        )}
                       </span>
-                      <span className="mt-1 block min-w-0 truncate text-xs text-faint">
-                        {formatDateTime(command.created_at_ms)} · 预算 {command.deadline_ms / 1000}s ·
-                        耗时 {elapsedOf(command)} ·{" "}
-                        <span className="font-mono">{command.id.slice(0, 8)}</span>
+                      <span className="tnum text-xs text-muted-foreground">
+                        创建于 {formatDateTime(command.created_at_ms)}
                       </span>
-                      {errorText ? (
-                        <span
-                          className={cn(
-                            "mt-1 block text-xs leading-relaxed text-destructive",
-                            !open && "truncate",
-                          )}
-                        >
-                          {errorText}
+                      <span className="tnum flex min-w-0 flex-wrap gap-x-4 gap-y-1 text-xs text-muted-foreground sm:col-span-2">
+                        <span>耗时 {elapsedOf(command)}</span>
+                        <span>预算 {command.deadline_ms / 1000} 秒</span>
+                        <span className="font-mono text-faint">#{command.id.slice(0, 8)}</span>
+                      </span>
+                      {!open && (errorText || command.error_code) ? (
+                        <span className="line-clamp-2 min-w-0 text-xs leading-relaxed text-destructive sm:col-span-2">
+                          {errorText || command.error_code}
                         </span>
                       ) : null}
                     </span>
@@ -221,14 +222,14 @@ export function CommandsView({ device }: { device: Device }) {
                   </button>
 
                   {open ? (
-                    <div className="animate-sm-fade mx-3 mb-3 space-y-2.5 rounded-md border border-border bg-muted p-2.5 sm:p-3.5">
+                    <div className="animate-sm-fade mx-3 mb-4 grid min-w-0 grid-cols-1 gap-4 rounded-lg bg-muted p-3 sm:mx-6 sm:p-4">
                       <dl
                         className={cn(
-                          "grid min-w-0 gap-x-3 gap-y-1.5 text-xs leading-relaxed",
-                          watch ? "grid-cols-1" : "grid-cols-[5.5rem_minmax(0,1fr)]",
+                          "tnum grid min-w-0 gap-x-4 gap-y-2 text-xs leading-relaxed",
+                          watch ? "grid-cols-1" : "grid-cols-[4rem_minmax(0,1fr)]",
                         )}
                       >
-                        <dt className="text-faint">命令 id</dt>
+                        <dt className="text-muted-foreground">命令 ID</dt>
                         <dd className="break-all font-mono text-muted-foreground">{command.id}</dd>
                         <dt className="text-faint">下发时间</dt>
                         <dd className="text-muted-foreground">
@@ -259,7 +260,7 @@ export function CommandsView({ device }: { device: Device }) {
         </Panel>
       )}
 
-      <div className="grid min-w-0 grid-cols-[auto_minmax(0,1fr)_auto] items-center gap-2">
+      <div className="grid min-w-0 grid-cols-[auto_minmax(0,1fr)_auto] items-center gap-2 [&_button]:min-h-11 lg:[&_button]:min-h-9">
         <Button
           size="sm"
           variant="outline"
@@ -268,8 +269,8 @@ export function CommandsView({ device }: { device: Device }) {
         >
           上一页
         </Button>
-        <span className="tnum min-w-0 truncate text-center text-xs text-muted-foreground">
-          第 {page} 页 · {commands.length} / {PAGE} 条
+        <span className="tnum min-w-0 text-center text-xs text-muted-foreground">
+          第 {page} 页{!watch && ` · 本页 ${commands.length} 条`}
         </span>
         <Button
           size="sm"
@@ -294,8 +295,8 @@ function JsonBlock({ label, value }: { label: string; value: unknown }) {
   if (text.length > 4000) text = `${text.slice(0, 4000)}\n…（已截断）`;
   return (
     <div className="min-w-0">
-      <p className="mb-1 text-xs font-medium text-faint">{label}</p>
-      <pre className="max-h-56 max-w-full overflow-auto rounded-md border border-border bg-card p-2.5 font-mono text-xs leading-relaxed text-muted-foreground">
+      <p className="mb-2 text-xs font-medium text-muted-foreground">{label}</p>
+      <pre className="max-w-full rounded-md bg-card p-3 font-mono text-xs leading-relaxed whitespace-pre-wrap [overflow-wrap:anywhere] sm:max-h-64 sm:overflow-auto">
         {text}
       </pre>
     </div>

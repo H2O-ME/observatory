@@ -1,17 +1,17 @@
 import { useEffect, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link } from "react-router-dom";
-import { Check, ChevronRight, Copy, Download, PackagePlus, RefreshCw, Rocket, Trash2, Upload, X } from "lucide-react";
+import { Check, ChevronRight, Copy, Download, RefreshCw, Rocket, Trash2, Upload, X } from "lucide-react";
 
 import { Banner, EmptyBlock, ErrorBlock, LoadingBlock } from "@/components/async-state";
 import { ConfirmDialog } from "@/components/confirm-dialog";
 import { MetaChip, PageHeader } from "@/components/page-header";
 import { Panel } from "@/components/panel";
 import { Button, buttonVariants } from "@/components/ui/button";
-import { Spinner } from "@/components/ui/spinner";
 import { Progress } from "@/components/ui/progress";
+import { Spinner } from "@/components/ui/spinner";
 import { Switch } from "@/components/ui/switch";
-import { useViewport } from "@/hooks/use-viewport";
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { api, isApiError } from "@/lib/api";
 import { formatBytes, formatDateTime } from "@/lib/format";
 import type { Command, Package as PackageDto } from "@/lib/types";
@@ -59,18 +59,91 @@ function commandDetail(command: Command): string {
   return [exitCode !== null ? `exit ${exitCode}` : "", tail].filter(Boolean).join(" · ");
 }
 
-/**
- * Agent packages.
- *
- * "Latest" is the highest semver among uploaded packages (`PackageService.latest`
- * sorts by version), not "the last file uploaded": uploading 0.2.9 while 0.3.0
- * exists does not downgrade the offer. The hero states that rule instead of
- * inventing a "set as latest" button the server does not have.
- */
+const tapClass = "min-h-11 lg:min-h-8";
+
+function PackagePanel({
+  go, packages, latest, deleting, onDelete,
+}: {
+  go: boolean;
+  packages: PackageDto[];
+  latest: string | null;
+  deleting: boolean;
+  onDelete: (pkg: PackageDto) => void;
+}) {
+  const channel = go ? "Go" : "Python";
+
+  return (
+    <Panel
+      title={`${channel} 安装包`}
+      hint={go ? "独立版本线，仅手动部署。" : "自动更新只使用最高语义版本，上传旧包不会降级。"}
+      actions={<span className="tnum text-sm text-muted-foreground">{packages.length} 个</span>}
+      flush
+    >
+      {!packages.length ? (
+        <EmptyBlock
+          title={`暂无 ${channel} 安装包`}
+          description={
+            <span className="break-all">
+              在上方选择 {go ? "observatory-goagent-<版本>.zip" : "observatory-agent-<版本>.zip"}。
+            </span>
+          }
+        />
+      ) : (
+        <ul className="min-w-0 divide-y divide-border">
+          {packages.map((pkg) => {
+            const isLatest = pkg.version === latest;
+            const label = `${channel} 安装包 v${pkg.version}`;
+            return (
+              <li
+                key={pkg.version}
+                className="grid min-w-0 grid-cols-1 gap-2 px-6 py-4 sm:grid-cols-[minmax(0,1fr)_auto] sm:items-center sm:gap-4"
+              >
+                <div className="grid min-w-0 gap-1">
+                  <div className="flex min-w-0 flex-wrap items-center gap-2">
+                    <span className="tnum min-w-0 break-all text-sm font-semibold">v{pkg.version}</span>
+                    {isLatest ? <MetaChip>最新</MetaChip> : null}
+                  </div>
+                  <div className="tnum flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted-foreground">
+                    <span>{formatDateTime(pkg.created_at_ms)}</span>
+                    <span>{formatBytes(pkg.size_bytes)}</span>
+                  </div>
+                  <details className="min-w-0 text-sm">
+                    <summary className="cursor-pointer py-1 text-muted-foreground">文件详情</summary>
+                    {pkg.notes ? <p className="mb-2 whitespace-pre-wrap [overflow-wrap:anywhere]">{pkg.notes}</p> : null}
+                    <p className="break-all">{pkg.filename}</p>
+                    {pkg.sha256 ? <code className="mt-1 block break-all text-xs text-muted-foreground select-all">SHA-256: {pkg.sha256}</code> : null}
+                  </details>
+                </div>
+                <div className="flex min-w-0 flex-wrap items-center gap-2">
+                  <a
+                    href={pkg.download_url}
+                    className={cn(buttonVariants({ variant: "outline", size: "sm" }), "no-underline", tapClass)}
+                    aria-label={`下载 ${label}`}
+                  >
+                    <Download data-icon="inline-start" aria-hidden />下载
+                  </a>
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    className={tapClass}
+                    disabled={deleting}
+                    onClick={() => onDelete(pkg)}
+                    title={isLatest ? "删除后将以剩余安装包中的最高版本为最新版本" : `删除 ${label}`}
+                    aria-label={`删除 ${label}`}
+                  >
+                    <Trash2 data-icon="inline-start" aria-hidden />删除
+                  </Button>
+                </div>
+              </li>
+            );
+          })}
+        </ul>
+      )}
+    </Panel>
+  );
+}
+
 export function UpdatesPage() {
-  const viewport = useViewport();
-  const watch = viewport === "watch";
-  const touch = viewport !== "desktop";
   const queryClient = useQueryClient();
   const inputRef = useRef<HTMLInputElement | null>(null);
   const abortRef = useRef<AbortController | null>(null);
@@ -79,6 +152,8 @@ export function UpdatesPage() {
   const [message, setMessage] = useState("");
   const [error, setError] = useState("");
   const [copiedCommand, setCopiedCommand] = useState(false);
+  const [copyError, setCopyError] = useState("");
+  const [fullRolloutOpen, setFullRolloutOpen] = useState(false);
   const [pendingDelete, setPendingDelete] = useState<{ pkg: PackageDto; go: boolean } | null>(null);
   const [goDeploySelected, setGoDeploySelected] = useState<Set<string>>(new Set());
   const [goDeploy, setGoDeploy] = useState<Record<string, GoDeployEntry>>({});
@@ -110,12 +185,13 @@ export function UpdatesPage() {
     onError: (failure) => setError(isApiError(failure) ? failure.message : "删除失败"),
   });
   const copyCommand = async (value: string) => {
+    setCopyError("");
     try {
       await navigator.clipboard.writeText(value);
       setCopiedCommand(true);
       window.setTimeout(() => setCopiedCommand(false), 1500);
     } catch {
-      setError("复制失败，请手动选择文本");
+      setCopyError("复制失败，请手动选择下方文本");
     }
   };
 
@@ -180,7 +256,7 @@ export function UpdatesPage() {
           : compare > 0
             ? "（高于当前最新版本，已成为最新）"
             : "（低于当前最新版本，不会成为最新）";
-      setMessage(`已上传 v${pkg.version} · sha256 ${pkg.sha256.slice(0, 16)}…${hint}`);
+      setMessage(`已上传 Python 包 v${pkg.version} · sha256 ${pkg.sha256.slice(0, 16)}…${hint}`);
       void queryClient.invalidateQueries({ queryKey: ["updates"] });
       void queryClient.invalidateQueries({ queryKey: ["devices"] });
     } catch (failure) {
@@ -200,7 +276,6 @@ export function UpdatesPage() {
   const goPackages = goAgent?.packages ?? [];
   const goLatest = goAgent?.latest_version ?? null;
   const outdated = data?.outdated ?? [];
-  const outdatedCount = outdated.length;
   const rolloutUids = data?.rollout_uids ?? [];
   const rolloutActive = data?.rollout_active ?? rolloutUids.length > 0;
   const rolloutSet = new Set(rolloutUids.map((uid) => uid.toUpperCase()));
@@ -209,18 +284,21 @@ export function UpdatesPage() {
   );
   const rolloutMutation = useMutation({
     mutationFn: (uids: string[]) => api.patchSettings({ update_rollout_uids: uids.join(",") }),
-    onSuccess: () => {
-      setMessage("灰度名单已保存");
-      setError("");
-      void queryClient.invalidateQueries({ queryKey: ["updates"] });
+    onSuccess: async () => {
       void queryClient.invalidateQueries({ queryKey: ["devices"] });
+      await queryClient.invalidateQueries({ queryKey: ["updates"] });
     },
-    onError: (failure) => setError(isApiError(failure) ? failure.message : "保存灰度名单失败"),
+    onSettled: () => setFullRolloutOpen(false),
   });
   const toggleRollout = (uid: string, checked: boolean) => {
     const next = new Set(rolloutSet);
     if (checked) next.add(uid.toUpperCase());
     else next.delete(uid.toUpperCase());
+    // 关闭最后一个开关等同于清空名单，必须确认扩大发布范围。
+    if (!next.size && rolloutActive) {
+      setFullRolloutOpen(true);
+      return;
+    }
     rolloutMutation.mutate(Array.from(next).sort());
   };
   const toggleGoDeployDevice = (uid: string, checked: boolean) => {
@@ -232,7 +310,6 @@ export function UpdatesPage() {
     });
   };
   const deployGoToSelected = () => {
-    setGoDeployConfirmOpen(false);
     const command = goAgent?.install_command ?? "";
     if (!command || !goLatest) return;
     const targets = Array.from(goDeploySelected);
@@ -261,27 +338,45 @@ export function UpdatesPage() {
           }));
         }
       }
+      setGoDeployConfirmOpen(false);
     })();
   };
-  const busy = query.isFetching;
+  const busy = query.isFetching || devicesQuery.isFetching;
   const uploading = progress !== null;
   const uploadPercent = progress && progress.total > 0 ? Math.round((progress.loaded / progress.total) * 100) : 0;
-  const tapClass = touch ? "min-h-11 min-w-11" : undefined;
+  const deletingLatest = pendingDelete && pendingDelete.pkg.version === (pendingDelete.go ? goLatest : latest);
+  const deployEntries = Object.values(goDeploy);
+  const dispatching = deployEntries.some((entry) => entry.status === "pending" && !entry.commandId);
+  const inProgress = deployEntries.filter((entry) => !COMMAND_TERMINAL.has(entry.status)).length;
+  const completed = deployEntries.filter((entry) => entry.status === "ok").length;
+  const deviceState = devicesQuery.isError ? (
+    <ErrorBlock
+      message={isApiError(devicesQuery.error) ? devicesQuery.error.message : "无法读取设备列表"}
+      retryable
+      onRetry={() => void devicesQuery.refetch()}
+    />
+  ) : devicesQuery.isLoading ? (
+    <LoadingBlock label="正在读取设备列表…" rows={2} />
+  ) : !rolloutDevices.length ? (
+    <EmptyBlock title="暂无可用设备" />
+  ) : null;
 
   return (
-    <div className={cn("w-full max-w-full min-w-0 space-y-5", watch && "space-y-3")}>
+    <div className="grid w-full min-w-0 grid-cols-1 gap-4 [overflow-wrap:anywhere]">
       <PageHeader
         title="版本与更新"
-        description={data ? `服务端 v${data.server_version} · 每 30 秒刷新` : "正在读取更新状态…"}
+        inlineAction
         actions={
           <Button
-            size="sm"
             variant="outline"
-            className={cn("w-full sm:w-auto", touch && "min-h-11")}
-            onClick={() => void query.refetch()}
+            title="每 30 秒自动刷新"
+            onClick={() => {
+              void query.refetch();
+              void devicesQuery.refetch();
+            }}
             disabled={busy}
           >
-            <RefreshCw className={cn("size-3.5", busy && "animate-spin")} aria-hidden />
+            <RefreshCw data-icon="inline-start" className={cn(busy && "animate-spin")} aria-hidden />
             刷新
           </Button>
         }
@@ -299,19 +394,16 @@ export function UpdatesPage() {
         }}
       />
 
-      {message ? <Banner tone="ok">{message}</Banner> : null}
-      {error ? <Banner tone="error">{error}</Banner> : null}
-
       {query.isError ? (
         <ErrorBlock
-          message={isApiError(query.error) ? query.error.message : "无法读取更新状态"}
+          message={`${data ? "刷新失败，以下为上次读取的数据。" : ""}${isApiError(query.error) ? query.error.message : "无法读取更新状态"}`}
           retryable
           onRetry={() => void query.refetch()}
         />
       ) : null}
 
-      {/* The upload target lives in one panel, without a second card. */}
       <div
+        className="min-w-0"
         onDragOver={(event) => event.preventDefault()}
         onDrop={(event) => {
           event.preventDefault();
@@ -320,481 +412,329 @@ export function UpdatesPage() {
           if (file) void upload(file);
         }}
       >
-        <Panel title="版本分发" hint="拖入 .zip 安装包，或使用右侧按钮选择文件。">
-          <div className="grid min-w-0 grid-cols-1 gap-4 sm:grid-cols-[minmax(0,1fr)_auto] sm:items-end">
-            <div className="min-w-0">
-              <p className="text-xs font-medium tracking-[0.08em] text-muted-foreground uppercase">
-                当前最新版本
-              </p>
-              <p className="tnum mt-1.5 break-all text-3xl leading-none font-bold tracking-[-0.03em] text-foreground">
-                {latest ? `v${latest}` : "—"}
-              </p>
-              <p className="mt-2 max-w-md text-xs leading-relaxed text-muted-foreground">
-                “最新”取已上传安装包里
-                <b className="mx-0.5 font-medium text-foreground">语义版本最高</b>
-                的一个；上传旧版本不会降低推送目标。
-              </p>
-            </div>
-
-            <div className="flex min-w-0 flex-wrap items-center sm:pb-0.5">
-              <Button
-                className="w-full sm:w-auto"
-                disabled={uploading}
-                onClick={() => inputRef.current?.click()}
-                title="选择 .zip 安装包"
-              >
-                {uploading ? <Spinner className="size-4" /> : <Upload className="size-4" aria-hidden />}
-                选择安装包
-              </Button>
-              {uploading ? (
-                <Button
-                  size="sm"
-                  variant="ghost"
-                  className={cn("mt-2 w-full sm:ml-2 sm:mt-0 sm:w-auto", touch && "min-h-11")}
-                  onClick={() => abortRef.current?.abort()}
-                >
-                  <X className="size-4" aria-hidden />
-                  取消
-                </Button>
-              ) : null}
-            </div>
-          </div>
-
-          {progress ? (
-            <div className="mt-3 min-w-0 border-t border-border pt-3">
-              <div className="flex min-w-0 flex-wrap items-center justify-between gap-2">
-                <span className="min-w-0 truncate font-mono text-xs text-muted-foreground">
-                  {progress.name} · {formatBytes(progress.loaded)} / {formatBytes(progress.total)}
-                </span>
-                <span className="tnum shrink-0 text-xs font-medium text-foreground">{uploadPercent}%</span>
+        <Panel
+          title={data ? <span className="tnum break-all">服务端 v{data.server_version}</span> : "版本概览"}
+          actions={
+            <Button className="min-h-11 lg:min-h-9" disabled={uploading} onClick={() => inputRef.current?.click()}>
+              {uploading ? <Spinner /> : <Upload data-icon="inline-start" aria-hidden />}
+              {uploading ? "上传中" : "选择安装包"}
+            </Button>
+          }
+          bodyClassName="grid grid-cols-1 gap-4 pt-1"
+        >
+          {data ? (
+            <dl className="tnum grid min-w-0 grid-cols-2 gap-4 md:grid-cols-4">
+              <div className="min-w-0">
+                <dt className="text-sm text-muted-foreground">Python 最新</dt>
+                <dd className="mt-1 text-base font-semibold break-all">{latest ? `v${latest}` : "未上传"}</dd>
               </div>
-              <Progress className="mt-2" value={uploadPercent} />
+              <div className="min-w-0">
+                <dt className="text-sm text-muted-foreground">Go 最新</dt>
+                <dd className="mt-1 text-base font-semibold break-all">{goLatest ? `v${goLatest}` : "未上传"}</dd>
+              </div>
+              <div className="min-w-0">
+                <dt className="text-sm text-muted-foreground">自动更新范围</dt>
+                <dd className="mt-1 text-base font-semibold">
+                  {rolloutActive ? "灰度" : "全量"}
+                  {rolloutActive ? <span className="ml-2 text-sm font-normal">{rolloutUids.length} 台</span> : null}
+                </dd>
+              </div>
+              <div className="min-w-0">
+                <dt className="text-sm text-muted-foreground">{rolloutActive ? "灰度内待更新" : "待更新设备"}</dt>
+                <dd className="mt-1 text-base font-semibold">
+                  {latest ? outdated.length : "—"}{latest ? <span className="ml-1 text-sm font-normal">台</span> : null}
+                </dd>
+              </div>
+            </dl>
+          ) : query.isLoading ? <LoadingBlock label="正在读取版本信息…" rows={1} /> : null}
+          <p className="text-xs leading-relaxed text-muted-foreground">
+            选择或拖入 .zip 即上传。Python 新版本按当前范围自动推送给低版本设备；Go 包仅供手动部署。
+          </p>
+          {progress ? (
+            <div className="grid min-w-0 gap-2 border-t border-border pt-4">
+              <div className="flex min-w-0 flex-wrap items-center justify-between gap-2">
+                <span className="min-w-0 break-all font-mono text-xs">{progress.name}</span>
+                <Button size="sm" variant="outline" className={tapClass} onClick={() => abortRef.current?.abort()}>
+                  <X data-icon="inline-start" aria-hidden />取消上传
+                </Button>
+              </div>
+              <Progress value={uploadPercent} aria-label="安装包上传进度" />
+              <div className="tnum flex flex-wrap justify-between gap-2 text-xs text-muted-foreground">
+                <span>{formatBytes(progress.loaded)} / {formatBytes(progress.total)}</span>
+                <span>{uploadPercent}%{uploadPercent === 100 ? " · 等待服务器确认" : ""}</span>
+              </div>
             </div>
           ) : null}
         </Panel>
       </div>
 
-      <Panel
-        title="灰度发布"
-        hint="名单非空时，新版本只会自动推送给名单内的设备；验证通过后清空名单再全量。"
-        actions={
-          rolloutActive ? (
-            <MetaChip tone="warn" className="shrink-0">
-              灰度中 · {rolloutUids.length} 台
-            </MetaChip>
-          ) : (
-            <MetaChip tone="ok" className="shrink-0">
-              全量
-            </MetaChip>
-          )
-        }
-        flush
-      >
-        {devicesQuery.isLoading ? (
-          <div className="px-6 py-4">
-            <LoadingBlock label="正在读取设备列表…" rows={3} />
-          </div>
-        ) : rolloutDevices.length === 0 ? (
-          <p className="px-6 py-4 text-xs text-muted-foreground">设备墙暂无可用设备。</p>
-        ) : (
-          <ul className="min-w-0 divide-y divide-border">
-            {rolloutDevices.map((device) => {
-              const checked = rolloutSet.has(device.uid.toUpperCase());
-              const label = device.name || device.uid;
-              return (
-                <li
-                  key={device.uid}
-                  className="grid min-w-0 grid-cols-[minmax(0,1fr)_auto] items-center gap-3 px-6 py-3"
-                >
-                  <div className="min-w-0">
-                    <p className="min-w-0 truncate text-sm font-medium text-foreground">{label}</p>
-                    <p className="min-w-0 truncate font-mono text-xs text-faint">
-                      {device.uid} · v{device.agent_version || "?"}
-                    </p>
-                  </div>
-                  <Switch
-                    checked={checked}
-                    disabled={rolloutMutation.isPending}
-                    onCheckedChange={(value) => toggleRollout(device.uid, Boolean(value))}
-                    aria-label={`将 ${label} 加入灰度名单`}
-                  />
-                </li>
-              );
-            })}
-          </ul>
-        )}
-        {rolloutActive ? (
-          <div className="border-t border-border px-6 py-3">
-            <Button
-              size="sm"
-              variant="outline"
-              disabled={rolloutMutation.isPending}
-              onClick={() => rolloutMutation.mutate([])}
-            >
-              清空灰度名单（全量推送）
-            </Button>
-          </div>
-        ) : null}
-      </Panel>
+      {error ? <Banner tone="error">{error}</Banner> : message ? <Banner tone="ok">{message}</Banner> : null}
 
-      <Panel
-        title="安装包"
-        hint={
-          rolloutActive
-            ? "当前为灰度发布：只有名单内设备会自动收到最新版本"
-            : "最新版本会自动推送给低于它的受控端"
-        }
-        flush
-        actions={<span className="tnum text-xs text-faint">{packages.length} 个</span>}
-      >
-        {query.isLoading ? (
-          <div className="px-6 py-4">
-            <LoadingBlock label="正在读取更新状态…" rows={4} />
-          </div>
-        ) : packages.length === 0 ? (
-          <div className="px-6 py-4">
-            <EmptyBlock
-              title="还没有上传安装包"
-              description="上传 observatory-agent-<版本>.zip 后，版本更高的受控端会自动收到升级指令。"
-              action={
-                <Button size="sm" onClick={() => inputRef.current?.click()}>
-                  <PackagePlus className="size-3.5" aria-hidden />
-                  上传第一个安装包
-                </Button>
-              }
-            />
-          </div>
-        ) : (
-          <ul className="min-w-0 divide-y divide-border">
-            {packages.map((pkg) => {
-              const isLatest = pkg.version === latest;
-              return (
-                <li
-                  key={pkg.version}
-                  className="grid min-w-0 grid-cols-1 gap-2.5 px-6 py-3 sm:grid-cols-[minmax(0,1fr)_auto] sm:items-center sm:gap-3"
-                >
-                  <div className="grid min-w-0 gap-1.5">
-                    <div className="flex min-w-0 flex-wrap items-center">
-                      <span className="tnum mr-2 text-sm font-semibold text-foreground">v{pkg.version}</span>
-                      {isLatest ? (
-                        <MetaChip tone="ok" className="shrink-0">
-                          当前最新
-                        </MetaChip>
-                      ) : (
-                        <MetaChip className="shrink-0">历史版本</MetaChip>
-                      )}
-                    </div>
-                    {pkg.notes ? (
-                      <p className="min-w-0 break-words text-xs leading-relaxed text-muted-foreground">{pkg.notes}</p>
-                    ) : null}
-                    <p
-                      className="min-w-0 truncate font-mono text-xs text-faint"
-                      title={`${pkg.filename}\n大小 ${formatBytes(pkg.size_bytes)}\nsha256 ${pkg.sha256}`}
-                    >
-                      {pkg.filename} · {formatBytes(pkg.size_bytes)} · sha256 {pkg.sha256.slice(0, 16)}…
-                    </p>
-                    <p className="min-w-0 truncate text-xs text-faint">
-                      上传于 {formatDateTime(pkg.created_at_ms)}
-                    </p>
-                  </div>
-
-                  <div className="flex min-w-0 flex-wrap items-center justify-start sm:justify-end">
-                    <a
-                      href={pkg.download_url}
-                      className={cn(buttonVariants({ variant: "ghost", size: "sm" }), "no-underline", tapClass)}
-                      title="下载该版本安装包"
-                      aria-label={`下载 v${pkg.version} 安装包`}
-                    >
-                      <Download className="size-4" aria-hidden />
-                      <span className="ml-1.5 hidden sm:inline">下载</span>
-                    </a>
-                    <Button
-                      size="sm"
-                      variant="ghost"
-                      className={cn("hover:text-destructive", tapClass)}
-                      disabled={remove.isPending}
-                      onClick={() => setPendingDelete({ pkg, go: false })}
-                      title={isLatest ? "删除当前最新版本会回退到次高版本" : "删除该安装包"}
-                      aria-label={`删除 v${pkg.version} 安装包`}
-                    >
-                      <Trash2 className="size-4" aria-hidden />
-                      <span className="ml-1.5 hidden sm:inline">删除</span>
-                    </Button>
-                  </div>
-                </li>
-              );
-            })}
-          </ul>
-        )}
-      </Panel>
-
-      <Panel
-        title="Go 受控端（并存灰度）"
-        hint="独立版本线：上传 observatory-goagent-<版本>.zip 后不会自动推送；只通过设备 exec 命令通道对选中的灰度设备手动部署。"
-        flush
-        actions={
-          goLatest ? (
-            <MetaChip tone="ok" className="shrink-0">
-              最新 v{goLatest}
-            </MetaChip>
-          ) : (
-            <MetaChip className="shrink-0">
-              未上传
-            </MetaChip>
-          )
-        }
-      >
-        <div className="min-w-0 space-y-3 px-6 py-4">
-          <p className="text-xs leading-relaxed text-muted-foreground">
-            灰度部署：在下方勾选设备后一键下发 exec 命令（SYSTEM 身份）。脚本只安装 Go 伴生受控端（服务
-            ObservatoryAgentGo / 数据目录 ObservatoryGo / 设备标识 -G），不改动现有 Python
-            受控端与安装程序，也不会一次性推送到所有设备。也可以复制命令到设备「命令」页手工执行。
-          </p>
-          {goAgent?.install_command ? (
-            <div className="min-w-0 space-y-2">
-              <div className="flex min-w-0 items-center justify-between gap-2">
-                <span className="text-xs font-medium tracking-[0.08em] text-muted-foreground uppercase">部署命令</span>
-                <Button
-                  size="sm"
-                  variant="ghost"
-                  className={tapClass}
-                  disabled={!goLatest}
-                  onClick={() => void copyCommand(goAgent.install_command)}
-                  title={goLatest ? "复制部署命令" : "先上传 Go 受控端包"}
-                >
-                  {copiedCommand ? <Check className="size-4" aria-hidden /> : <Copy className="size-4" aria-hidden />}
-                  {copiedCommand ? "已复制" : "复制"}
-                </Button>
-              </div>
-              <pre className="min-w-0 overflow-x-auto rounded-md border border-border bg-muted px-3 py-2 font-mono text-xs leading-relaxed break-all whitespace-pre-wrap text-foreground">
-                {goLatest ? goAgent.install_command : "（先上传 Go 受控端包，脚本接口才有内容）"}
-              </pre>
+      {data ? (
+        <Tabs defaultValue="packages" className="min-w-0 flex-col gap-4">
+          <TabsList variant="line" className="min-h-11 w-full justify-start" aria-label="更新管理">
+            <TabsTrigger value="packages" className="min-h-11 sm:flex-none">安装包</TabsTrigger>
+            <TabsTrigger value="rollout" className="min-h-11 sm:flex-none">自动更新</TabsTrigger>
+            <TabsTrigger value="go" className="min-h-11 sm:flex-none">Go 灰度</TabsTrigger>
+          </TabsList>
+          <TabsContent value="packages" className="min-w-0">
+            <div className="grid min-w-0 grid-cols-1 items-start gap-4 xl:grid-cols-2">
+              <PackagePanel
+                go={false}
+                packages={packages}
+                latest={latest}
+                deleting={remove.isPending}
+                onDelete={(pkg) => setPendingDelete({ pkg, go: false })}
+              />
+              <PackagePanel
+                go
+                packages={goPackages}
+                latest={goLatest}
+                deleting={removeGo.isPending}
+                onDelete={(pkg) => setPendingDelete({ pkg, go: true })}
+              />
             </div>
-          ) : null}
-        </div>
+          </TabsContent>
 
-        <div className="min-w-0 space-y-3 border-t border-border px-6 py-4">
-          <div className="flex min-w-0 flex-wrap items-center justify-between gap-2">
-            <span className="text-xs font-medium tracking-[0.08em] text-muted-foreground uppercase">
-              灰度设备（手动下发 exec）
-            </span>
-            <Button
-              size="sm"
-              disabled={!goLatest || !goAgent?.install_command || goDeploySelected.size === 0}
-              onClick={() => setGoDeployConfirmOpen(true)}
-              title={
-                !goLatest
-                  ? "先上传 Go 受控端包"
-                  : goDeploySelected.size === 0
-                    ? "先勾选要部署的设备"
-                    : "向所选设备下发 exec 部署命令"
-              }
-            >
-              <Rocket className="size-4" aria-hidden />
-              部署 Go 到所选设备（{goDeploySelected.size}）
-            </Button>
-          </div>
-          {devicesQuery.isLoading ? (
-            <LoadingBlock label="正在读取设备列表…" rows={2} />
-          ) : rolloutDevices.length === 0 ? (
-            <p className="text-xs text-muted-foreground">设备墙暂无可用设备。</p>
-          ) : (
-            <ul className="min-w-0 divide-y divide-border rounded-md border border-border">
-              {rolloutDevices.map((device) => {
-                const selected = goDeploySelected.has(device.uid);
-                const companion = device.go ?? null;
-                const goOnly = (device.agent_impl || "").toLowerCase() === "go";
-                const entry = goDeploy[device.uid];
-                const failed =
-                  entry?.status === "error" || entry?.status === "timeout" || entry?.status === "unconfirmed";
-                return (
-                  <li
-                    key={device.uid}
-                    className="grid min-w-0 grid-cols-[auto_minmax(0,1fr)] items-start gap-3 px-3 py-2.5"
-                  >
-                    <Switch
-                      checked={selected}
-                      onCheckedChange={(value) => toggleGoDeployDevice(device.uid, Boolean(value))}
-                      aria-label={`选择 ${device.name || device.uid} 部署 Go 受控端`}
-                    />
-                    <div className="min-w-0">
-                      <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1">
-                        <span className="min-w-0 truncate text-sm font-medium text-foreground">
-                          {device.name || device.uid}
-                        </span>
-                        <span className="tnum shrink-0 font-mono text-xs text-faint">
-                          v{device.agent_version || "?"}
-                        </span>
-                        {companion ? (
-                          <MetaChip tone={companion.state === "online" ? "ok" : undefined} className="shrink-0">
-                            go v{companion.agent_version || "?"} · {GO_COMPANION_LABEL[companion.state] ?? companion.state}
-                          </MetaChip>
-                        ) : goOnly ? (
-                          <MetaChip tone="ok" className="shrink-0">
-                            go
-                          </MetaChip>
-                        ) : (
-                          <MetaChip className="shrink-0">未部署</MetaChip>
-                        )}
-                        {entry ? (
-                          <MetaChip
-                            tone={entry.status === "ok" ? "ok" : failed ? "warn" : undefined}
-                            className="shrink-0"
-                          >
-                            {DEPLOY_STATUS_LABEL[entry.status] ?? entry.status}
-                          </MetaChip>
-                        ) : null}
-                      </div>
-                      <p className="mt-0.5 min-w-0 truncate font-mono text-xs text-faint">{device.uid}</p>
-                      {entry?.detail ? (
-                        <p
-                          className={cn(
-                            "mt-1 min-w-0 break-words text-xs",
-                            failed ? "text-destructive" : "text-muted-foreground",
-                          )}
-                        >
-                          {entry.detail}
-                        </p>
-                      ) : null}
-                    </div>
-                  </li>
-                );
-              })}
-            </ul>
-          )}
-        </div>
-        {goPackages.length > 0 ? (
-          <ul className="min-w-0 divide-y divide-border border-t border-border">
-            {goPackages.map((pkg) => {
-              const isLatest = pkg.version === goLatest;
-              return (
-                <li
-                  key={pkg.version}
-                  className="grid min-w-0 grid-cols-1 gap-2.5 px-6 py-3 sm:grid-cols-[minmax(0,1fr)_auto] sm:items-center sm:gap-3"
-                >
-                  <div className="grid min-w-0 gap-1.5">
-                    <div className="flex min-w-0 flex-wrap items-center">
-                      <span className="tnum mr-2 text-sm font-semibold text-foreground">v{pkg.version}</span>
-                      {isLatest ? (
-                        <MetaChip tone="ok" className="shrink-0">
-                          当前最新
-                        </MetaChip>
-                      ) : (
-                        <MetaChip className="shrink-0">历史版本</MetaChip>
-                      )}
-                    </div>
-                    {pkg.notes ? (
-                      <p className="min-w-0 break-words text-xs leading-relaxed text-muted-foreground">{pkg.notes}</p>
-                    ) : null}
-                    <p
-                      className="min-w-0 truncate font-mono text-xs text-faint"
-                      title={`${pkg.filename}\n大小 ${formatBytes(pkg.size_bytes)}\nsha256 ${pkg.sha256}`}
-                    >
-                      {pkg.filename} · {formatBytes(pkg.size_bytes)} · sha256 {pkg.sha256.slice(0, 16)}…
-                    </p>
-                    <p className="min-w-0 truncate text-xs text-faint">
-                      上传于 {formatDateTime(pkg.created_at_ms)}
-                    </p>
+          <TabsContent value="rollout" className="min-w-0">
+            <div className="grid min-w-0 grid-cols-1 items-start gap-4 xl:grid-cols-2">
+              <Panel
+                title="灰度名单"
+                hint="切换后立即保存。名单非空时，只有名单内设备会自动收到 Python 更新。"
+                actions={
+                  <MetaChip tone={rolloutActive ? "warn" : "default"} className="tnum">
+                    {rolloutActive ? `灰度 · ${rolloutUids.length} 台` : "全量"}
+                  </MetaChip>
+                }
+                flush
+              >
+                {rolloutMutation.isPending || rolloutMutation.isError || rolloutMutation.isSuccess ? (
+                  <div className="px-6 py-2">
+                    {rolloutMutation.isError ? (
+                      <Banner tone="error">
+                        {isApiError(rolloutMutation.error) ? rolloutMutation.error.message : "保存灰度名单失败"}
+                      </Banner>
+                    ) : rolloutMutation.isPending ? (
+                      <Banner>正在保存灰度名单…</Banner>
+                    ) : <Banner tone="ok">灰度名单已保存</Banner>}
                   </div>
-                  <div className="flex min-w-0 flex-wrap items-center justify-start sm:justify-end">
-                    <a
-                      href={pkg.download_url}
-                      className={cn(buttonVariants({ variant: "ghost", size: "sm" }), "no-underline", tapClass)}
-                      title="下载该版本 Go 受控端包"
-                      aria-label={`下载 Go 受控端包 v${pkg.version}`}
-                    >
-                      <Download className="size-4" aria-hidden />
-                      <span className="ml-1.5 hidden sm:inline">下载</span>
-                    </a>
+                ) : null}
+                {deviceState ? <div className="px-6 py-4">{deviceState}</div> : (
+                  <ul className="min-w-0 divide-y divide-border">
+                    {rolloutDevices.map((device) => {
+                      const checked = rolloutSet.has(device.uid.toUpperCase());
+                      const label = device.name || device.uid;
+                      return (
+                        <li key={device.uid} className="grid min-w-0 grid-cols-[minmax(0,1fr)_auto] items-center gap-4 px-6 py-3">
+                          <div className="min-w-0">
+                            <p className="text-sm font-medium">{label}</p>
+                            <p className="tnum mt-1 break-all font-mono text-xs text-muted-foreground">
+                              {device.name ? `${device.uid} · ` : ""}v{device.agent_version || "?"}
+                            </p>
+                          </div>
+                          <Switch
+                            className="after:-top-3.5 after:-bottom-3.5"
+                            checked={checked}
+                            disabled={rolloutMutation.isPending || query.isError}
+                            onCheckedChange={(value) => toggleRollout(device.uid, Boolean(value))}
+                            aria-label={`${label} 的灰度更新`}
+                          />
+                        </li>
+                      );
+                    })}
+                  </ul>
+                )}
+                {rolloutActive ? (
+                  <div className="border-t border-border px-6 py-4">
                     <Button
                       size="sm"
-                      variant="ghost"
-                      className={cn("hover:text-destructive", tapClass)}
-                      disabled={removeGo.isPending}
-                      onClick={() => setPendingDelete({ pkg, go: true })}
-                      title={isLatest ? "删除当前最新 Go 包会回退到次高版本" : "删除该 Go 包"}
-                      aria-label={`删除 Go 受控端包 v${pkg.version}`}
+                      variant="outline"
+                      className={tapClass}
+                      disabled={rolloutMutation.isPending || query.isError}
+                      onClick={() => setFullRolloutOpen(true)}
                     >
-                      <Trash2 className="size-4" aria-hidden />
-                      <span className="ml-1.5 hidden sm:inline">删除</span>
+                      清空名单并恢复全量
                     </Button>
                   </div>
-                </li>
-              );
-            })}
-          </ul>
-        ) : (
-          <p className="border-t border-border px-6 py-3 text-xs text-muted-foreground">
-            还没有 Go 受控端包。用上方「选择安装包」上传 observatory-goagent-&lt;版本&gt;.zip（按文件名自动识别为 Go
-            包，不会进入 Python 更新通道）。
-          </p>
-        )}
-      </Panel>
+                ) : null}
+              </Panel>
 
-      {data && latest ? (
-        <Panel
-          title={`仍低于最新版本的设备（${outdatedCount}）`}
-          hint={
-            rolloutActive
-              ? "灰度发布中：这里只列出灰度名单内低于最新版本的受控端。"
-              : "低于 0.3.0 的受控端不在自动升级路径上，需要重新运行安装脚本覆盖安装。"
-          }
-          flush
-        >
-          {outdatedCount === 0 ? (
-            <p className="px-6 py-4 text-xs text-muted-foreground">
-              {rolloutActive
-                ? `灰度名单内的受控端都不低于当前最新版本 v${latest}。`
-                : `所有受控端的版本都不低于当前最新版本 v${latest}。`}
-            </p>
-          ) : (
-            <ul className="min-w-0 divide-y divide-border">
-              {outdated.map((device) => (
-                <li
-                  key={device.uid}
-                  className="grid min-w-0 grid-cols-[minmax(0,1fr)_auto] items-center gap-2 px-6 py-3"
-                >
-                  <Link
-                    to={`/device/${device.uid}/overview`}
-                    className="tap-row flex min-w-0 items-center text-sm font-medium text-foreground no-underline hover:underline"
+              <Panel
+                title="待更新设备"
+                hint={rolloutActive ? "仅列出灰度名单内低于最新版本的设备。" : "低于 0.3.0 的受控端无法自动升级，需要覆盖安装。"}
+                actions={latest ? <MetaChip className="tnum">{outdated.length} 台</MetaChip> : null}
+                flush
+              >
+                {!latest ? (
+                  <EmptyBlock title="暂无 Python 安装包" description="上传后可查看当前范围内低于最新版本的设备。" />
+                ) : !outdated.length ? (
+                  <EmptyBlock title="暂无待更新设备" description={`当前范围内没有低于 v${latest} 的设备。`} />
+                ) : (
+                  <ul className="min-w-0 divide-y divide-border">
+                    {outdated.map((device) => (
+                      <li key={device.uid}>
+                        <Link
+                          to={`/device/${device.uid}/overview`}
+                          className="tap-row grid min-w-0 grid-cols-[minmax(0,1fr)_auto] items-center gap-2 px-6 py-3 text-sm text-foreground no-underline hover:bg-muted"
+                        >
+                          <span className="flex min-w-0 flex-wrap items-center justify-between gap-2">
+                            <span className="min-w-0 font-medium">{device.name || device.uid}</span>
+                            <span className="tnum min-w-0 break-all font-mono text-xs text-muted-foreground">
+                              v{device.version} → v{latest}
+                            </span>
+                          </span>
+                          <ChevronRight className="size-4 text-faint" aria-hidden />
+                        </Link>
+                      </li>
+                    ))}
+                  </ul>
+                )}
+              </Panel>
+            </div>
+          </TabsContent>
+
+          <TabsContent value="go" className="min-w-0">
+            <div className="grid min-w-0 grid-cols-1 gap-4">
+              <Panel
+                title="Go 并存部署"
+                hint={goLatest ? `最新 v${goLatest} · 不参与 Python 自动更新` : "暂无 Go 安装包"}
+                bodyClassName="grid grid-cols-1 gap-4 pt-1"
+              >
+                <p className="text-sm leading-relaxed text-muted-foreground">
+                  仅在所选设备上通过 exec 以 SYSTEM 身份安装 Go 伴生受控端，不改动现有 Python 受控端与安装程序。
+                  服务 ObservatoryAgentGo，数据目录 ObservatoryGo，设备标识后缀 -G。
+                </p>
+                {!goLatest ? (
+                  <Banner>请先上传 Go 安装包，上传后不会自动部署。</Banner>
+                ) : goAgent?.install_command ? (
+                  <div className="grid min-w-0 gap-2">
+                    <div className="flex min-w-0 flex-wrap items-center justify-between gap-2">
+                      <span className="text-sm font-medium">部署命令</span>
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        className={tapClass}
+                        onClick={() => void copyCommand(goAgent.install_command)}
+                      >
+                        {copiedCommand ? <Check data-icon="inline-start" aria-hidden /> : <Copy data-icon="inline-start" aria-hidden />}
+                        {copiedCommand ? "已复制" : "复制"}
+                      </Button>
+                    </div>
+                    {copyError ? <Banner tone="error">{copyError}</Banner> : null}
+                    <pre className="min-w-0 rounded-md bg-muted px-3 py-2 font-mono text-xs leading-relaxed break-all whitespace-pre-wrap">
+                      {goAgent.install_command}
+                    </pre>
+                  </div>
+                ) : <Banner tone="warn">未获取到部署命令，暂时无法下发。</Banner>}
+              </Panel>
+
+              <Panel title="灰度设备" hint="手动选择设备，与 Python 灰度名单相互独立。" flush>
+                <div className="flex min-w-0 flex-wrap items-center justify-between gap-2 px-6 pb-4">
+                  <span className="tnum text-sm text-muted-foreground">已选 {goDeploySelected.size} 台</span>
+                  <Button
+                    size="sm"
+                    className={tapClass}
+                    disabled={!goLatest || !goAgent?.install_command || goDeploySelected.size === 0 || dispatching || query.isError || devicesQuery.isError}
+                    onClick={() => setGoDeployConfirmOpen(true)}
                   >
-                    <span className="min-w-0 truncate">{device.name || device.uid}</span>
-                    <ChevronRight className="ml-1 size-3.5 shrink-0 text-faint" aria-hidden />
-                  </Link>
-                  <span className="tnum shrink-0 font-mono text-xs text-faint">
-                    v{device.version} → v{latest}
-                  </span>
-                </li>
-              ))}
-            </ul>
-          )}
-        </Panel>
+                    <Rocket data-icon="inline-start" aria-hidden />部署到所选设备
+                  </Button>
+                </div>
+                {deployEntries.length ? (
+                  <p role="status" className="tnum px-6 pb-4 text-xs text-muted-foreground">
+                    本页任务 · 进行中 {inProgress} · 已完成 {completed} · 未成功或无回执 {deployEntries.length - inProgress - completed}
+                  </p>
+                ) : null}
+                {deviceState ? <div className="px-6 pb-4">{deviceState}</div> : (
+                  <ul className="min-w-0 divide-y divide-border">
+                    {rolloutDevices.map((device) => {
+                      const selected = goDeploySelected.has(device.uid);
+                      const companion = device.go ?? null;
+                      const goOnly = (device.agent_impl || "").toLowerCase() === "go";
+                      const entry = goDeploy[device.uid];
+                      const failed = entry?.status === "error" || entry?.status === "timeout" || entry?.status === "unconfirmed";
+                      return (
+                        <li key={device.uid} className="grid min-w-0 grid-cols-[minmax(0,1fr)_auto] items-start gap-4 px-6 py-4">
+                          <div className="grid min-w-0 gap-1.5">
+                            <div className="flex min-w-0 flex-wrap items-center gap-2">
+                              <span className="min-w-0 text-sm font-medium">{device.name || device.uid}</span>
+                              <span className="tnum min-w-0 break-all font-mono text-xs text-muted-foreground">
+                                v{device.agent_version || "?"}
+                              </span>
+                            </div>
+                            {device.name ? <p className="break-all font-mono text-xs text-muted-foreground">{device.uid}</p> : null}
+                            <div className="flex min-w-0 flex-wrap items-center gap-2">
+                              {companion ? (
+                                <MetaChip tone={companion.state === "online" ? "ok" : undefined} className="tnum max-w-full whitespace-normal">
+                                  Go v{companion.agent_version || "?"} · {GO_COMPANION_LABEL[companion.state] ?? companion.state}
+                                </MetaChip>
+                              ) : goOnly ? <MetaChip>Go</MetaChip> : <MetaChip>未部署</MetaChip>}
+                              {entry ? (
+                                <MetaChip tone={entry.status === "ok" ? "ok" : failed ? "danger" : undefined}>
+                                  {DEPLOY_STATUS_LABEL[entry.status] ?? entry.status}
+                                </MetaChip>
+                              ) : null}
+                            </div>
+                            {entry?.detail ? (
+                              <p className={cn("min-w-0 text-xs", failed ? "text-destructive" : "text-muted-foreground")}>
+                                {entry.detail}
+                              </p>
+                            ) : null}
+                          </div>
+                          <Switch
+                            className="after:-top-3.5 after:-bottom-3.5"
+                            checked={selected}
+                            onCheckedChange={(value) => toggleGoDeployDevice(device.uid, Boolean(value))}
+                            aria-label={`选择 ${device.name || device.uid} 部署 Go 受控端`}
+                          />
+                        </li>
+                      );
+                    })}
+                  </ul>
+                )}
+              </Panel>
+            </div>
+          </TabsContent>
+        </Tabs>
       ) : null}
 
       <ConfirmDialog
+        open={fullRolloutOpen}
+        onOpenChange={(open) => { if (!rolloutMutation.isPending) setFullRolloutOpen(open); }}
+        title="恢复全量自动更新？"
+        description={`将清空灰度名单（${rolloutUids.length} 台）。所有符合条件的低版本设备都将收到 Python 自动更新，不再限于名单内设备。`}
+        confirmLabel="清空名单并恢复全量"
+        busy={rolloutMutation.isPending}
+        onConfirm={() => rolloutMutation.mutate([])}
+      />
+
+      <ConfirmDialog
         open={goDeployConfirmOpen}
-        onOpenChange={setGoDeployConfirmOpen}
+        onOpenChange={(open) => { if (!dispatching) setGoDeployConfirmOpen(open); }}
         title="部署 Go 受控端（并存灰度）"
-        description={`将在 ${goDeploySelected.size} 台所选设备上以 SYSTEM 身份执行 Go 伴生受控端安装脚本（服务 ObservatoryAgentGo，不改动现有 Python 受控端与安装程序）。仅对所选设备生效。确认开始部署？`}
-        confirmLabel="开始部署"
+        description={`将在 ${goDeploySelected.size} 台所选设备上以 SYSTEM 身份执行 Go 伴生受控端 v${goLatest} 安装脚本（服务 ObservatoryAgentGo，不改动现有 Python 受控端与安装程序）。仅对所选设备生效。确认开始部署？`}
+        confirmLabel={dispatching ? "正在下发" : "开始部署"}
+        busy={dispatching}
         onConfirm={deployGoToSelected}
       />
 
       <ConfirmDialog
         open={pendingDelete !== null}
         onOpenChange={(open) => {
-          if (!open) setPendingDelete(null);
+          if (!open && !remove.isPending && !removeGo.isPending) setPendingDelete(null);
         }}
-        title={pendingDelete?.go ? "删除 Go 受控端包" : "删除安装包"}
+        title={pendingDelete?.go ? "删除 Go 受控端包" : "删除 Python 安装包"}
         description={
           pendingDelete
-            ? `确定删除 ${pendingDelete.go ? "Go 受控端包" : "安装包"} v${pendingDelete.pkg.version} 的文件？删除后无法再向设备提供该版本下载。`
+            ? `确定删除 ${pendingDelete.go ? "Go" : "Python"} 安装包 v${pendingDelete.pkg.version}？删除后无法再提供该版本下载。${deletingLatest ? "这是当前最新版本，删除后将改用剩余安装包中的最高版本；若无其他包，该通道将没有可用版本。" : ""}`
             : ""
         }
         confirmLabel="删除"
         busy={remove.isPending || removeGo.isPending}
         onConfirm={() => {
           if (!pendingDelete) return;
+          setMessage("");
+          setError("");
           const target = pendingDelete;
           if (target.go) {
             removeGo.mutate(target.pkg.version, { onSettled: () => setPendingDelete(null) });
@@ -810,7 +750,7 @@ export function UpdatesPage() {
 /**
  * 比较两个 `major.minor.patch` 版本号，返回 -1 / 0 / 1。
  *
- * 0.3.7 审计 O06：上传后的提示原先用"是否等于 latest"来判断，于是上传更高版本
+ * 0.3.7 审计 O06：上传后的提示原先用"是否等于 latest"来判断，把更高版本
  * 也会被说成"低于当前最新版本"。服务端 `PackageService.latest` 取的是最高
  * semver（等价于 server 侧 `parse_version` 的元组比较），前端要给出正确提示就
  * 必须真的比大小。无法解析的版本号按 0.0.0 处理，不抛错（提示文案不值得崩页面）。

@@ -1,7 +1,7 @@
 import { useMemo, useState } from "react";
 import { Link } from "react-router-dom";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { Check, Lock, RotateCcw, Save, TriangleAlert } from "lucide-react";
+import { Lock, RotateCcw, Save, TriangleAlert } from "lucide-react";
 
 import { Banner, EmptyBlock, ErrorBlock, LoadingBlock } from "@/components/async-state";
 import { MetaChip } from "@/components/page-header";
@@ -43,10 +43,7 @@ function showValue(value: unknown): string {
 export function DeviceSettingsView({ device }: { device: Device }) {
   const queryClient = useQueryClient();
   const viewport = useViewport();
-  const desktop = viewport === "desktop";
-  const watch = viewport === "watch";
-  const touch = !desktop;
-  const stack = watch ? "space-y-3" : "space-y-4";
+  const touch = viewport !== "desktop";
   const uid = device.uid;
   // Go 伴生行自己没有"归属"可切；go_features 的归属切换在专用面板里做，不再
   // 当成普通文本项渲染。
@@ -181,15 +178,15 @@ export function DeviceSettingsView({ device }: { device: Device }) {
 
   return (
     <div className="w-full min-w-0">
-      <div className="grid min-w-0 gap-2 sm:grid-cols-[minmax(0,1fr)_auto] sm:items-center sm:gap-3">
-        <p className="min-w-0 text-xs leading-relaxed text-muted-foreground">
-          只影响 <span className="break-all font-mono">{device.name || uid}</span>，留空 = 继承全局；全局默认在{" "}
-          <Link to="/settings" className="text-primary no-underline hover:underline">
-            设置
-          </Link>{" "}
-          页修改。
-        </p>
-        <div className="grid min-w-0 grid-cols-2 gap-2">
+      <div className="grid min-w-0 grid-cols-1 gap-4 sm:grid-cols-[minmax(0,1fr)_auto] sm:items-center">
+        <div className="min-w-0">
+          <h2 className="text-base font-semibold">设备设置</h2>
+          <p className="mt-1 text-sm leading-relaxed text-muted-foreground">
+            仅影响 <span className="break-all font-medium text-foreground">{device.name || uid}</span>。其他设备请查看
+            <Link to="/settings" className="ml-1 text-primary underline underline-offset-4">全局设置</Link>。
+          </p>
+        </div>
+        <div className="grid min-w-0 grid-cols-2 gap-2 [&_button]:h-11 lg:[&_button]:h-9">
           <Button
             size="sm"
             variant="outline"
@@ -210,7 +207,7 @@ export function DeviceSettingsView({ device }: { device: Device }) {
         </div>
       </div>
 
-      <div className={cn("mt-4 min-w-0", stack)}>
+      <div className="mt-4 grid min-w-0 grid-cols-1 gap-4">
         {message ? <Banner tone="ok">{message}</Banner> : null}
         {error ? (
           <Banner tone="error" title="保存失败">
@@ -235,10 +232,10 @@ export function DeviceSettingsView({ device }: { device: Device }) {
               <GoFeaturePanel device={device} goFeatures={goFeatures} busy={busy} onApply={applyGoFeatures} />
             )}
             <Panel
-              title="可按设备覆盖"
-              hint="留空 = 继承全局"
-              actions={<MetaChip>{overridable.length} 项</MetaChip>}
-              className="min-w-0"
+              title="设备覆盖项"
+              hint="留空只会放弃本次编辑，不会删除已保存的覆盖。"
+              actions={<MetaChip className="tnum">{overridable.length} 项</MetaChip>}
+              bodyClassName="grid min-w-0 grid-cols-1 gap-4 px-4 pt-1 pb-4 sm:px-6 sm:pb-6"
             >
               {overridable.length === 0 ? (
                 <div>
@@ -256,7 +253,7 @@ export function DeviceSettingsView({ device }: { device: Device }) {
                   />
                 </div>
               ) : (
-                <div className="grid min-w-0">
+                <div className="grid min-w-0 grid-cols-1">
                   {overridable.map(([key, spec]) => (
                     <DeviceSettingRow
                       key={key}
@@ -336,36 +333,29 @@ function DeviceSettingRow({
 }) {
   const id = `device-setting-${name}`;
   const effectiveText = showValue(effectiveValue);
+  const draftLabel = editValue === undefined
+    ? "保持现有设置"
+    : `覆盖为：${spec.kind === "bool" ? (editValue === "true" ? "开" : "关") : String(editValue)}`;
 
   return (
-    <div className="grid min-w-0 gap-3 border-b border-border py-3.5 first:pt-0 last:border-b-0 last:pb-0 lg:grid-cols-[minmax(0,1fr)_minmax(0,18rem)] lg:items-center lg:gap-5">
+    <div className="grid min-w-0 gap-3 border-b border-border-soft py-4 first:pt-0 last:border-b-0 last:pb-0 md:grid-cols-[minmax(0,1fr)_minmax(0,18rem)] md:items-center md:gap-4">
       <div className="min-w-0">
-        <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1">
-          <label htmlFor={id} className="min-w-0 text-sm leading-snug font-medium text-foreground">
-            {spec.description || name}
-          </label>
-          {overridden ? (
-            <Badge variant="default" className="text-xs">
-              本设备已覆盖
-            </Badge>
+        <div className="flex min-w-0 flex-wrap items-center gap-2">
+          <label htmlFor={id} className="min-w-0 text-sm font-medium">{spec.description || name}</label>
+          {editValue !== undefined ? (
+            <Badge variant="warning">未保存</Badge>
           ) : (
-            <Badge variant="neutral" className="text-xs">
-              继承全局
-            </Badge>
+            <Badge variant={overridden ? "outline" : "neutral"}>{overridden ? "与全局不同" : "与全局一致"}</Badge>
           )}
         </div>
-        <p className="mt-1 min-w-0 break-all text-xs leading-relaxed text-faint">
-          全局 <span className="font-mono text-muted-foreground">{showValue(globalValue)}</span>
-          <span className="ml-1.5">
-            · 有效{" "}
-            <span className={cn("font-mono", overridden ? "font-semibold text-primary" : "text-muted-foreground")}>
-              {effectiveText}
-            </span>
-          </span>
-          {spec.kind === "int" && (spec.min !== null || spec.max !== null)
-            ? ` · 范围 ${spec.min ?? "—"}..${spec.max ?? "—"}`
-            : ""}
-        </p>
+        {spec.description && <p className="mt-1 break-all font-mono text-xs text-muted-foreground">{name}</p>}
+        <dl className="tnum mt-2 flex min-w-0 flex-wrap gap-x-4 gap-y-1 text-sm">
+          <div className="min-w-0"><dt className="inline text-muted-foreground">全局 </dt><dd className="inline">{showValue(globalValue)}</dd></div>
+          <div className="min-w-0"><dt className="inline text-muted-foreground">当前生效 </dt><dd className="inline font-medium">{effectiveText}</dd></div>
+          {spec.kind === "int" && (spec.min !== null || spec.max !== null) && (
+            <div><dt className="inline text-muted-foreground">范围 </dt><dd className="inline">{spec.min ?? "—"} 至 {spec.max ?? "—"}</dd></div>
+          )}
+        </dl>
       </div>
 
       <div className="grid min-w-0 grid-cols-[minmax(0,1fr)_auto] items-center gap-1.5">
@@ -374,11 +364,11 @@ function DeviceSettingRow({
             value={editValue === undefined ? INHERIT : String(editValue)}
             onValueChange={(value) => onChange(String(value) === INHERIT ? INHERIT : String(value))}
           >
-            <SelectTrigger id={id} size="sm" className="w-full">
-              <SelectValue />
+            <SelectTrigger id={id} size="sm" className={cn("w-full min-w-0", touch && "min-h-11")}>
+              <SelectValue className="min-w-0 truncate">{draftLabel}</SelectValue>
             </SelectTrigger>
             <SelectContent>
-              <SelectItem value={INHERIT}>继承全局（{showValue(globalValue)}）</SelectItem>
+              <SelectItem value={INHERIT}>保持现有设置</SelectItem>
               <SelectItem value="true">覆盖为：开</SelectItem>
               <SelectItem value="false">覆盖为：关</SelectItem>
             </SelectContent>
@@ -388,11 +378,11 @@ function DeviceSettingRow({
             value={editValue === undefined ? INHERIT : String(editValue)}
             onValueChange={(value) => onChange(String(value) === INHERIT ? INHERIT : String(value))}
           >
-            <SelectTrigger id={id} size="sm" className="w-full">
-              <SelectValue />
+            <SelectTrigger id={id} size="sm" className={cn("w-full min-w-0", touch && "min-h-11")}>
+              <SelectValue className="min-w-0 truncate">{draftLabel}</SelectValue>
             </SelectTrigger>
             <SelectContent>
-              <SelectItem value={INHERIT}>继承全局（{showValue(globalValue)}）</SelectItem>
+              <SelectItem value={INHERIT}>保持现有设置</SelectItem>
               {spec.choices.map((choice) => (
                 <SelectItem key={choice} value={choice}>
                   覆盖为：{choice}
@@ -406,7 +396,7 @@ function DeviceSettingRow({
             type={spec.kind === "int" ? "number" : "text"}
             inputMode={spec.kind === "int" ? "numeric" : undefined}
             value={editValue === undefined ? "" : String(editValue)}
-            placeholder={`继承全局：${showValue(globalValue)}`}
+            placeholder={`当前：${effectiveText}`}
             onChange={(event) =>
               onChange(
                 event.target.value === ""
@@ -420,14 +410,14 @@ function DeviceSettingRow({
           />
         )}
         <Button
-          size="icon-sm"
-          variant="ghost"
-          className={cn("shrink-0", touch && "size-11")}
+          size="sm"
+          variant="outline"
+          className={cn("shrink-0", touch && "h-11")}
           title="填入全局默认值（保存后成为覆盖）"
           aria-label={`填入 ${name} 的全局默认值`}
           onClick={onFillGlobal}
         >
-          <Check className="size-3.5" />
+          填全局值
         </Button>
       </div>
     </div>

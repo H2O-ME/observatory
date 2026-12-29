@@ -1,189 +1,115 @@
 import { useEffect, useMemo, useState } from "react";
-import type { ComponentType, ReactNode } from "react";
+import type { ReactNode } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link } from "react-router-dom";
-import {
-  Archive,
-  Camera,
-  Check,
-  Download,
-  FolderOpen,
-  KeyRound,
-  Link2,
-  MonitorPlay,
-  PackageCheck,
-  Rocket,
-  RotateCcw,
-  SquareTerminal,
-  Save,
-  Settings2,
-  Timer,
-  Wifi,
-} from "lucide-react";
+import { Check, Download, Link2 } from "lucide-react";
 
-import { Banner, ErrorBlock, LoadingBlock } from "@/components/async-state";
+import { ErrorBlock, LoadingBlock } from "@/components/async-state";
+import { ConfirmDialog } from "@/components/confirm-dialog";
 import { MetaChip, PageHeader } from "@/components/page-header";
-import { Badge } from "@/components/ui/badge";
+import { Panel } from "@/components/panel";
 import { Button, buttonVariants } from "@/components/ui/button";
-import { Spinner } from "@/components/ui/spinner";
+import { Field, FieldError, FieldGroup, FieldLabel } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
-import { Label } from "@/components/ui/label";
-import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
+import { Select, SelectContent, SelectGroup, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
+import { Spinner } from "@/components/ui/spinner";
 import { Switch } from "@/components/ui/switch";
+import { toast } from "@/components/ui/toast";
 import { useViewport } from "@/hooks/use-viewport";
 import { api, isApiError } from "@/lib/api";
-import { formatBytes, formatDuration } from "@/lib/format";
 import type { SettingSpec } from "@/lib/types";
 import { cn } from "@/lib/utils";
 
-type IconType = ComponentType<{ className?: string }>;
-
-/** Ordered sections; unknown keys fall into 其他 so a new server spec still renders. */
-const GROUPS: Array<{ id: string; title: string; hint: string; icon: IconType; keys: string[] }> = [
-  {
-    id: "capture",
-    title: "采集",
-    hint: "截图频率、画质与去重策略",
-    icon: Camera,
-    keys: [
-      "capture_enabled",
-      "capture_interval_s",
-      "capture_on_change_only",
-      "capture_change_threshold",
-      "jpeg_quality",
-      "max_width",
-      "thumb_width",
-      "capture_scope",
-      "lockscreen_capture_enabled",
-      "capture_backend",
-      "auto_unlock_enabled",
-    ],
-  },
-  {
-    id: "transport",
-    title: "连接与传输",
-    hint: "实时通道、轮询回退与心跳",
-    icon: Wifi,
-    keys: ["ws_enabled", "poll_interval_s", "transport_reprobe_s", "heartbeat_interval_s"],
-  },
-  {
-    id: "control",
-    title: "实时控制",
-    hint: "远程画面与输入频率",
-    icon: MonitorPlay,
-    keys: ["control_enabled", "control_fps", "control_quality", "control_max_width"],
-  },
-  {
-    id: "exec",
-    title: "远程命令",
-    hint: "以设备最高权限（SYSTEM）执行 shell 命令",
-    icon: SquareTerminal,
-    keys: ["exec_enabled"],
-  },
-  {
-    id: "security",
-    title: "安全",
-    hint: "本地自动化的长效 API 密钥（Bearer 调用）",
-    icon: KeyRound,
-    keys: ["api_key"],
-  },
-  {
-    id: "files",
-    title: "文件管理",
-    hint: "文件操作与上传体积上限",
-    icon: FolderOpen,
-    keys: ["file_write_enabled", "file_upload_max_mb"],
-  },
-  { id: "updates", title: "更新", hint: "受控端自动升级策略", icon: PackageCheck, keys: ["auto_update", "update_channel"] },
-  {
-    id: "retention",
-    title: "保留与配额",
-    hint: "服务端数据保留与磁盘配额",
-    icon: Timer,
-    keys: [
-      "frame_retention_days",
-      "audit_retention_days",
-      "command_retention_days",
-      "storage_quota_mb",
-      "quota_target",
-    ],
-  },
-  {
-    id: "archive",
-    title: "归档",
-    hint: "远端仓库与归档令牌（secret 不回显）",
-    icon: Archive,
-    keys: ["archive_enabled", "archive_repo", "archive_branch", "archive_path_prefix", "archive_token"],
-  },
-  {
-    id: "install",
-    title: "安装",
-    hint: "安装页备注",
-    icon: Rocket,
-    keys: ["install_script_note"],
-  },
+/** Unknown keys stay accessible when a newer server adds a spec. */
+const GROUPS = [
+  { id: "capture", title: "采集", keys: [
+    "capture_enabled", "capture_interval_s", "capture_on_change_only", "capture_change_threshold",
+    "jpeg_quality", "max_width", "thumb_width", "capture_scope", "lockscreen_capture_enabled",
+    "capture_backend", "auto_unlock_enabled",
+  ] },
+  { id: "transport", title: "连接与传输", keys: ["ws_enabled", "poll_interval_s", "transport_reprobe_s", "heartbeat_interval_s"] },
+  { id: "control", title: "实时控制", keys: ["control_enabled", "control_fps", "control_quality", "control_max_width"] },
+  { id: "exec", title: "远程命令", keys: ["exec_enabled"] },
+  { id: "security", title: "安全", keys: ["api_key"] },
+  { id: "files", title: "文件管理", keys: ["file_write_enabled", "file_upload_max_mb"] },
+  { id: "updates", title: "更新", keys: ["auto_update", "update_channel"] },
+  { id: "retention", title: "保留与配额", keys: ["frame_retention_days", "audit_retention_days", "command_retention_days", "storage_quota_mb", "quota_target"] },
+  { id: "archive", title: "归档", keys: ["archive_enabled", "archive_repo", "archive_branch", "archive_path_prefix", "archive_token"] },
+  { id: "install", title: "安装", keys: ["install_script_note"] },
 ];
 
 function specLabel(key: string, spec: SettingSpec): string {
   return spec.description || key;
 }
 
-/**
- * Settings.
- *
- * Draft handling is the point of this page:
- *  - the draft is seeded **once**; a background refetch (window focus, socket
- *    notice) never overwrites what the operator is typing;
- *  - saving sends only changed keys, then writes the server's response straight
- *    into the query cache (`setQueryData`) and refreshes only the derived
- *    `system` / `install` queries — no full page reload, no query invalidation of
- *    this form.
- *
- * Secrets (`archive_token`) never reach the browser: their value is absent from
- * `values`, the field renders empty and is only sent when the operator types a
- * new one.
- *
- * Presentation (0.4): one centred column of grouped panels (the old desktop
- * section rail duplicated every group title, so it is gone). Phones/watches get
- * a save bar that floats above the dock, so the primary action never scrolls
- * away.
- */
+function integerError(spec: SettingSpec, value: unknown) {
+  if (value == null || value === "") return "请输入整数";
+  const number = Number(value);
+  if (!Number.isSafeInteger(number)) return "必须是整数，不能包含小数";
+  if (spec.min != null && number < spec.min) return `不能小于 ${spec.min}`;
+  if (spec.max != null && number > spec.max) return `不能大于 ${spec.max}`;
+  return "";
+}
+
+function showField(key: string) {
+  const field = document.getElementById(`setting-${key}`);
+  field?.focus({ preventScroll: true });
+  field?.scrollIntoView({ block: "center" });
+}
+
+/** Keep one draft across all groups and refetches; never search or echo secret values. */
 export function SettingsPage() {
   const queryClient = useQueryClient();
   const viewport = useViewport();
   const watch = viewport === "watch";
   const desktop = viewport === "desktop";
+  const touch = !desktop;
 
   const [draft, setDraft] = useState<Record<string, unknown> | null>(null);
   const [baseline, setBaseline] = useState<Record<string, unknown> | null>(null);
   const [secrets, setSecrets] = useState<Record<string, string>>({});
-  const [message, setMessage] = useState("");
+  const [section, setSection] = useState("");
+  const [details, setDetails] = useState(false);
+  const [review, setReview] = useState(false);
+  const [discardOpen, setDiscardOpen] = useState(false);
   const [error, setError] = useState("");
   const [saving, setSaving] = useState(false);
   const [copied, setCopied] = useState("");
 
   const query = useQuery({ queryKey: ["settings"], queryFn: api.getSettings });
-  const systemQuery = useQuery({ queryKey: ["system"], queryFn: api.getSystem, refetchInterval: 30_000 });
   const installQuery = useQuery({ queryKey: ["install"], queryFn: api.getInstall, staleTime: 60_000 });
 
   useEffect(() => {
-    // Seed once. `draft !== null` is the guard that keeps refetches from clobbering edits.
     if (!query.data || draft !== null) return;
     setDraft(query.data.values);
     setBaseline(query.data.values);
   }, [query.data, draft]);
 
-  const dirtyKeys = useMemo(() => {
-    if (!draft || !baseline) return [];
-    return Object.keys(draft).filter((key) => !Object.is(draft[key], baseline[key]));
-  }, [draft, baseline]);
+  const dirty = useMemo(() => {
+    const keys = new Set<string>();
+    if (draft && baseline) {
+      for (const key of Object.keys(draft)) {
+        if (!Object.is(draft[key], baseline[key])) keys.add(key);
+      }
+    }
+    for (const key of Object.keys(secrets)) {
+      if (secrets[key].trim()) keys.add(key);
+    }
+    return keys;
+  }, [draft, baseline, secrets]);
 
-  const secretKeys = useMemo(() => Object.keys(secrets).filter((key) => secrets[key].trim() !== ""), [secrets]);
-
-  const dirtyCount = dirtyKeys.length + secretKeys.length;
-  const canSave = !saving && dirtyCount > 0;
-  const touch = !desktop;
-  const stack = watch ? "space-y-3" : "space-y-5";
+  useEffect(() => {
+    if (!dirty.size) {
+      setReview(false);
+      return;
+    }
+    const warn = (event: BeforeUnloadEvent) => {
+      event.preventDefault();
+      event.returnValue = "";
+    };
+    window.addEventListener("beforeunload", warn);
+    return () => window.removeEventListener("beforeunload", warn);
+  }, [dirty.size]);
 
   const specs = query.data?.specs ?? {};
   const grouped = new Set(GROUPS.flatMap((group) => group.keys));
@@ -192,14 +118,28 @@ export function SettingsPage() {
     ...group,
     keys: group.keys.filter((key) => specs[key]),
   })).filter((group) => group.keys.length > 0);
-  const otherSection =
-    leftovers.length > 0
-      ? { id: "other", title: "其他", hint: "服务端新增、尚未归类的设置键", icon: Settings2, keys: leftovers }
-      : null;
-  const fieldSections = otherSection ? [...sections, otherSection] : sections;
+  if (leftovers.length) sections.push({ id: "other", title: "其他", keys: leftovers });
+  if (!sections.some((group) => group.id === "install")) {
+    sections.push({ id: "install", title: "安装", keys: [] });
+  }
+  const active = sections.find((group) => group.id === section) ?? sections[0];
+  const fieldSections = review
+    ? sections.map((group) => ({ ...group, keys: group.keys.filter((key) => dirty.has(key)) })).filter((group) => group.keys.length)
+    : [active];
+  const errors = new Map<string, string>();
+  for (const key of dirty) {
+    if (specs[key]?.kind !== "int") continue;
+    const issue = integerError(specs[key], draft?.[key]);
+    if (issue) errors.set(key, issue);
+  }
 
   const update = (key: string, value: unknown) => {
-    setDraft((current) => (current ? { ...current, [key]: value } : current));
+    setError("");
+    if (specs[key].secret) {
+      setSecrets((current) => ({ ...current, [key]: String(value ?? "") }));
+    } else {
+      setDraft((current) => (current ? { ...current, [key]: value } : current));
+    }
   };
 
   const reset = () => {
@@ -207,56 +147,42 @@ export function SettingsPage() {
     setDraft(query.data.values);
     setBaseline(query.data.values);
     setSecrets({});
-    setMessage("已放弃未保存的修改");
+    setDiscardOpen(false);
+    setReview(false);
     setError("");
+    toast.add({ type: "success", title: "已放弃所有未保存的修改" });
   };
 
   const save = async () => {
-    if (!draft || !query.data) return;
-    const specs = query.data.specs;
-    const values: Record<string, unknown> = {};
-    for (const key of dirtyKeys) {
-      const spec = specs[key];
-      const value = draft[key];
-      if (spec?.kind === "int") {
-        if (value === "" || value === null || value === undefined) {
-          setError(`${specLabel(key, spec)} 不能为空`);
-          return;
-        }
-        const number = Number(value);
-        if (!Number.isFinite(number)) {
-          setError(`${specLabel(key, spec)} 必须是整数`);
-          return;
-        }
-        values[key] = Math.trunc(number);
-      } else {
-        values[key] = value;
-      }
-    }
-    for (const key of secretKeys) values[key] = secrets[key].trim();
-    if (Object.keys(values).length === 0) {
-      setMessage("没有需要保存的修改");
+    if (!draft || !query.data || saving || !dirty.size) return;
+    const [firstError] = errors.keys();
+    if (firstError) {
+      setReview(true);
+      requestAnimationFrame(() => showField(firstError));
       return;
+    }
+    const values: Record<string, unknown> = {};
+    for (const key of dirty) {
+      values[key] = specs[key]?.secret ? secrets[key].trim() : draft[key];
     }
     setSaving(true);
     setError("");
-    setMessage("");
     try {
       const result = await api.patchSettings(values);
-      // Local update only: the form is now the source of truth for this page.
       queryClient.setQueryData(["settings"], result);
       setDraft(result.values);
       setBaseline(result.values);
       setSecrets({});
-      setMessage(
-        `已保存 ${Object.keys(values).length} 项${
-          typeof result.pushed_to === "number" ? `，已推送到 ${result.pushed_to} 台在线设备` : ""
-        }`,
-      );
+      setReview(false);
+      toast.add({
+        type: "success",
+        title: `已保存 ${dirty.size} 项设置`,
+        description: typeof result.pushed_to === "number" ? `已推送到 ${result.pushed_to} 台在线设备` : undefined,
+      });
       void queryClient.invalidateQueries({ queryKey: ["system"] });
       void queryClient.invalidateQueries({ queryKey: ["install"] });
     } catch (failure) {
-      setError(isApiError(failure) ? failure.message : "保存失败");
+      setError(isApiError(failure) ? failure.message : "保存失败，请重试");
     } finally {
       setSaving(false);
     }
@@ -268,13 +194,13 @@ export function SettingsPage() {
       setCopied(tag);
       window.setTimeout(() => setCopied(""), 2000);
     } catch {
-      setError("复制失败，请手动选择文本");
+      toast.add({ type: "error", title: "复制失败，请手动选择文本" });
     }
   };
 
   const absolute = (url: string) => (url.startsWith("http") ? url : `${location.origin}${url}`);
 
-  if (query.isLoading) {
+  if (query.isLoading || (query.data && !draft)) {
     return (
       <div className="w-full min-w-0">
         <PageHeader
@@ -288,7 +214,7 @@ export function SettingsPage() {
     );
   }
 
-  if (query.isError) {
+  if (query.isError && !query.data) {
     return (
       <div className="w-full min-w-0">
         <PageHeader title="设置" description="服务端全局配置" />
@@ -303,76 +229,71 @@ export function SettingsPage() {
     );
   }
 
-  const system = systemQuery.data;
   const install = installQuery.data;
-  const serverVersion = system?.version ?? query.data?.server_version ?? "—";
+  const sectionItems = sections.map(({ id, title }) => ({ value: id, label: title }));
+  const toggleReview = () => {
+    setReview(!review);
+    requestAnimationFrame(() => document.getElementById("settings-filters")?.scrollIntoView({ block: "start" }));
+  };
 
   return (
-    <div className={cn("w-full min-w-0", !desktop && "pb-32")}>
+    <div className={cn("flex w-full min-w-0 flex-col gap-4", watch && "gap-3")}>
       <PageHeader
-        title="设置"
-        description="修改只在点“保存”后生效并推送给在线受控端；草稿只保存在本页。"
-        actions={
-          <>
-            <Button size="sm" variant="outline" className="h-9 px-3" onClick={reset} disabled={!canSave}>
-              <RotateCcw className="size-3.5" />
-              放弃
-            </Button>
-            <Button size="sm" className="h-9 px-3" disabled={!canSave} onClick={() => void save()}>
-              {saving ? <Spinner className="size-4" /> : <Save className="size-4" />}
-              保存{dirtyCount > 0 ? `（${dirtyCount}）` : ""}
-            </Button>
-          </>
-        }
+        title={review ? `待保存的修改（${dirty.size}）` : "设置"}
+        inlineAction
+        actions={review ? <Button variant="outline" onClick={toggleReview}>返回设置</Button> : (
+          <Button variant="outline" aria-pressed={details} onClick={() => setDetails(!details)}>
+            {details ? "隐藏参数说明" : "显示参数说明"}
+          </Button>
+        )}
       />
-
-      <div className={cn("mt-4 min-w-0 sm:mt-5", stack)}>
-        {message ? <Banner tone="ok">{message}</Banner> : null}
-        {error ? (
-          <Banner tone="error" title="操作失败">
-            {error}
-          </Banner>
-        ) : null}
-
-        <div className={cn("w-full min-w-0", stack)}>
-            {fieldSections.map((group) => {
-              const changed = group.keys.filter(
-                (key) => dirtyKeys.includes(key) || (secrets[key] ?? "").trim() !== "",
-              ).length;
+      {query.isError ? <ErrorBlock message="刷新失败，已保留当前草稿" retryable onRetry={() => void query.refetch()} /> : null}
+      <div id="settings-filters" className={cn("grid min-w-0 scroll-mt-4 grid-cols-1 items-start gap-4", !review && "lg:grid-cols-[11rem_minmax(0,1fr)]", watch && "scroll-mt-14")}>
+        {!review && (desktop ? (
+          <nav className="flex min-w-0 flex-col gap-1" aria-label="设置分组">
+            {sections.map(({ id, title, keys }) => {
+              const changed = keys.filter((key) => dirty.has(key)).length;
               return (
-                <SettingsCard
-                  key={group.id}
-                  padded={false}
-                  title={group.title}
-                  description={group.hint}
-                  actions={
-                    changed > 0 ? (
-                      <MetaChip tone="warn" className="text-xs">
-                        {changed} 项改动
-                      </MetaChip>
-                    ) : undefined
-                  }
+                <Button
+                  key={id} variant={active.id === id ? "secondary" : "ghost"} aria-pressed={active.id === id}
+                  className="justify-between" onClick={() => setSection(id)}
                 >
-                  <div className="divide-y divide-border">
-                    {group.keys.map((key) => (
-                      <SettingField
-                        key={key}
-                        name={key}
-                        spec={specs[key]}
-                        value={draft?.[key]}
-                        secretValue={secrets[key] ?? ""}
-                        dirty={dirtyKeys.includes(key) || (secrets[key] ?? "").trim() !== ""}
-                        touch={touch}
-                        onChange={(value) => update(key, value)}
-                        onSecretChange={(value) => setSecrets((current) => ({ ...current, [key]: value }))}
-                      />
-                    ))}
-                  </div>
-                </SettingsCard>
+                  {title}{changed > 0 ? <span className="tnum" aria-label={`${changed} 项未保存`}>{changed}</span> : null}
+                </Button>
               );
             })}
+          </nav>
+        ) : (
+          <Select items={sectionItems} value={active.id} onValueChange={(id) => { if (id) setSection(id); }}>
+            <SelectTrigger className="w-full" aria-label="设置分组"><SelectValue /></SelectTrigger>
+            <SelectContent>
+              <SelectGroup>
+                {sectionItems.map(({ value, label }) => <SelectItem key={value} value={value}>{label}</SelectItem>)}
+              </SelectGroup>
+            </SelectContent>
+          </Select>
+        ))}
+        <div className="grid min-w-0 grid-cols-1 gap-4">
+          {fieldSections.map((group) => group.keys.length ? (
+            <Panel
+              key={group.id} flush title={desktop || review ? group.title : undefined}
+              hint={group.id === "exec" ? "远程命令以设备最高权限（SYSTEM）执行。" : undefined}
+            >
+              <FieldGroup className="gap-0 divide-y divide-border">
+                {group.keys.map((key) => (
+                  <SettingField
+                    key={key} name={key} spec={specs[key]} details={details}
+                    value={specs[key].secret ? secrets[key] ?? "" : draft?.[key]}
+                    dirty={dirty.has(key)} issue={errors.get(key)} disabled={saving} touch={touch}
+                    onChange={(value) => update(key, value)}
+                    onUndo={() => update(key, specs[key].secret ? "" : baseline?.[key])}
+                  />
+                ))}
+              </FieldGroup>
+            </Panel>
+          ) : null)}
 
-            {/* ------------------------------------------------ install launchpad */}
+          {!review && active.id === "install" ? (
             <div className="min-w-0">
               <SettingsCard
                 title="安装受控端"
@@ -438,236 +359,180 @@ export function SettingsPage() {
                 </div>
               </SettingsCard>
             </div>
-
-            {/* ------------------------------------------------ account hand-off */}
-            <SettingsCard
-              title="账户与安全"
-              description="密码修改、二次验证与会话登出在独立页面维护"
-              actions={
-                <Link
-                  to="/account"
-                  className={cn(buttonVariants({ variant: "outline", size: "sm" }), "h-11 no-underline sm:h-9")}
-                >
-                  打开账户页
-                </Link>
-              }
-            >
-              <p className="text-sm leading-relaxed text-muted-foreground">
-                登录密码、二次验证（TOTP）与会话登出都在账户页完成，本页不再重复这些表单。
-              </p>
-            </SettingsCard>
-
-            {/* ------------------------------------------------ server summary */}
-            <SettingsCard
-              title="服务器"
-              description="只读状态"
-              actions={
-                systemQuery.isError ? (
-                  <MetaChip tone="danger">读取失败</MetaChip>
-                ) : (
-                  <MetaChip tone="brand">v{serverVersion}</MetaChip>
-                )
-              }
-            >
-                {systemQuery.isError ? (
-                  <ErrorBlock message="无法读取服务器状态" retryable onRetry={() => void systemQuery.refetch()} />
-                ) : (
-                  <dl className="grid min-w-0 grid-cols-1 gap-x-4 gap-y-2 sm:grid-cols-2">
-                    <ServerRow label="版本" value={`v${system?.version ?? "—"}`} mono />
-                    <ServerRow label="运行时长" value={formatDuration(system?.uptime_s)} />
-                    <ServerRow
-                      label="设备 / 通道"
-                      value={`${system?.devices ?? "—"} 台（WS ${system?.channels.ws ?? "—"} / 轮询 ${system?.channels.poll ?? "—"}）`}
-                    />
-                    <ServerRow
-                      label="控制会话 / 待处理命令"
-                      value={`${system?.control_sessions ?? "—"} / ${system?.pending_commands ?? "—"}`}
-                      mono
-                    />
-                    <ServerRow
-                      label="存储"
-                      value={`画面 ${formatBytes(system?.storage.frames_bytes)} · 缩略图 ${formatBytes(
-                        system?.storage.thumbs_bytes,
-                      )} · 数据库 ${formatBytes(system?.storage.db_bytes)} · 磁盘剩余 ${formatBytes(system?.storage.disk_free)}`}
-                    />
-                    <ServerRow
-                      label="安装 / 数据量"
-                      value={`${system?.install.enabled ? "安装可用" : "安装未启用"} · 画面 ${system?.frames ?? 0} 帧 · 命令记录 ${
-                        system?.commands ?? 0
-                      } 条`}
-                    />
-                    <ServerRow
-                      label="域名"
-                      value={(system?.base_urls ?? []).join("  |  ") || "—"}
-                      className="sm:col-span-2"
-                    />
-                  </dl>
-                )}
-            </SettingsCard>
+          ) : null}
+          {!review && active.id === "security" ? (
+            <Link to="/account" className={cn(buttonVariants({ variant: "outline" }), "w-fit no-underline")}>
+              账户与二次验证
+            </Link>
+          ) : null}
         </div>
       </div>
+
+      {dirty.size > 0 ? (
+        <div
+          className={cn(
+            "sticky z-10 flex min-w-0 flex-col gap-2 rounded-xl border border-border bg-card p-2 shadow-sm lg:bottom-4 lg:p-3",
+            watch ? "bottom-[calc(3rem+env(safe-area-inset-bottom))]" : "bottom-[calc(4rem+env(safe-area-inset-bottom))]",
+          )}
+        >
+          {error ? <ErrorBlock message={error} /> : null}
+          <div className="flex min-w-0 items-center justify-between gap-1.5">
+            <Button
+              variant="ghost"
+              size="sm"
+              aria-pressed={review}
+              disabled={saving}
+              onClick={toggleReview}
+              className="min-h-11 lg:min-h-9"
+            >
+              {review ? "返回设置" : `${dirty.size} 项待保存`}
+            </Button>
+            <div className="flex items-center gap-1.5">
+              <Button variant="outline" size="sm" disabled={saving} onClick={() => setDiscardOpen(true)} className="min-h-11 lg:min-h-9">
+                放弃
+              </Button>
+              <Button size="sm" disabled={saving} onClick={() => void save()} className="min-h-11 lg:min-h-9">
+                {saving ? <Spinner /> : null}
+                {saving ? "保存中" : errors.size ? `检查 ${errors.size} 项` : "保存全部"}
+              </Button>
+            </div>
+          </div>
+        </div>
+      ) : null}
+      <ConfirmDialog
+        open={discardOpen}
+        onOpenChange={setDiscardOpen}
+        title="放弃所有修改？"
+        description={`将清除全部 ${dirty.size} 项未保存的修改，包括其他分组和当前筛选隐藏的项目。`}
+        confirmLabel="放弃全部"
+        onConfirm={reset}
+      />
     </div>
   );
 }
 
-/** One label/value pair in the read-only server card. */
-function ServerRow({
-  label,
-  value,
-  mono = false,
-  className,
-}: {
-  label: string;
-  value: string;
-  mono?: boolean;
-  className?: string;
-}) {
-  return (
-    <div className={cn("flex min-w-0 items-baseline justify-between gap-4", className)}>
-      <dt className="shrink-0 text-sm text-foreground">{label}</dt>
-      <dd className={cn("min-w-0 break-all text-right text-sm text-muted-foreground", mono && "tnum")}>{value}</dd>
-    </div>
-  );
-}
-
-/**
- * Settings group: one flat surface with a shadow instead of a border, a 16px
- * title, a 14px description and a divider before the rows. Cards breathe at
- * p-6 so content never touches the edge.
- */
+/** Supplementary information uses the same panel as the editable sections. */
 function SettingsCard({
   title,
   description,
   actions,
   children,
-  padded = true,
 }: {
   title: ReactNode;
   description?: ReactNode;
   actions?: ReactNode;
   children: ReactNode;
-  padded?: boolean;
 }) {
   return (
-    <section className="min-w-0 overflow-hidden rounded-2xl bg-card shadow-sm">
-      <header className="flex min-w-0 items-start justify-between gap-3 px-6 pt-5 pb-4">
-        <div className="min-w-0">
-          <h2 className="text-base font-semibold tracking-[-0.01em] text-foreground">{title}</h2>
-          {description ? (
-            <p className="mt-2 text-sm leading-relaxed text-muted-foreground">{description}</p>
-          ) : null}
-        </div>
-        {actions ? <div className="flex shrink-0 items-center gap-1.5">{actions}</div> : null}
-      </header>
-      <div className={cn("border-t border-border", padded && "px-6 py-5")}>{children}</div>
-    </section>
+    <Panel title={title} hint={description} actions={actions} bodyClassName="px-4 pt-1 pb-4 sm:px-6">
+      {children}
+    </Panel>
   );
 }
 
-/**
- * One settings row: label/hint on the left, control on the right on wide
- * screens; stacked on phones and watches (no fixed-width control column).
- */
 function SettingField({
   name,
   spec,
   value,
-  secretValue,
   dirty,
+  issue,
+  disabled,
   touch,
+  details,
   onChange,
-  onSecretChange,
+  onUndo,
 }: {
   name: string;
   spec: SettingSpec;
   value: unknown;
-  secretValue: string;
   dirty: boolean;
+  issue?: string;
+  disabled: boolean;
   touch: boolean;
+  details: boolean;
   onChange: (value: unknown) => void;
-  onSecretChange: (value: string) => void;
+  onUndo: () => void;
 }) {
   const id = `setting-${name}`;
   const label = specLabel(name, spec);
-  const range =
-    spec.kind === "int" && (spec.min !== null || spec.max !== null)
-      ? `范围 ${spec.min ?? "—"}..${spec.max ?? "—"}`
-      : "";
-  const height = touch ? "h-11" : "h-9";
+  const range = spec.kind === "int" && (spec.min != null || spec.max != null)
+    ? `范围 ${spec.min ?? "—"} 至 ${spec.max ?? "—"}`
+    : "";
+  const height = touch ? "min-h-11" : "min-h-9";
+  const toggle = spec.kind === "bool";
 
   return (
-    <div className="grid min-w-0 gap-3 px-6 py-4 sm:grid-cols-[minmax(0,1fr)_16rem] sm:items-center sm:gap-6">
-      <div className="min-w-0">
+    <Field
+      data-invalid={Boolean(issue)}
+      data-disabled={disabled}
+      className={cn(
+        "grid min-w-0 items-center gap-2 px-4 py-3 sm:grid-cols-[minmax(0,1fr)_16rem] sm:gap-6 sm:px-6",
+        toggle && "grid-cols-[minmax(0,1fr)_auto]",
+      )}
+    >
+      <div className="flex min-w-0 flex-col gap-1">
         <div className="flex min-w-0 flex-wrap items-center gap-2">
-          <Label htmlFor={id} className="min-w-0 text-sm font-medium leading-relaxed text-foreground">
-            {label}
-          </Label>
+          <FieldLabel htmlFor={id} className="min-w-0 break-words">{label}</FieldLabel>
           {dirty ? (
-            <Badge variant="warning" className="text-xs font-medium">
-              已修改
-            </Badge>
+            <Button size="xs" variant="ghost" disabled={disabled} onClick={onUndo} aria-label={`撤销修改：${label}`}>
+              撤销
+            </Button>
           ) : null}
         </div>
-        <div className="mt-2 flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 text-xs leading-relaxed text-muted-foreground">
-          <code className="rounded-sm bg-muted px-1.5 py-0.5 font-mono text-xs text-muted-foreground">
-            {name}
-          </code>
-          <span>{spec.per_device ? "可按设备覆盖" : "仅全局"}</span>
-          {spec.secret ? <span>已配置值不回显，留空表示不修改</span> : null}
-          {range ? <span>{range}</span> : null}
-        </div>
+        {details || spec.secret ? (
+          <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 text-xs text-muted-foreground">
+            {details ? (
+              <>
+                <code className="min-w-0 break-all font-mono">{name}</code>
+                <span>{spec.per_device ? "可按设备覆盖" : "仅全局"}</span>
+                {range ? <span>{range}</span> : null}
+              </>
+            ) : null}
+            {spec.secret ? <span>已配置值不回显，留空表示不修改</span> : null}
+          </div>
+        ) : null}
       </div>
-
-      <div className="flex min-w-0 items-center justify-end">
+      <div className="flex min-w-0 flex-col items-end gap-1">
         {spec.secret ? (
           <Input
-            id={id}
-            type="password"
-            autoComplete="new-password"
-            value={secretValue}
-            onChange={(event) => onSecretChange(event.target.value)}
-            placeholder="留空不修改"
-            className={cn("w-full", height)}
+            id={id} type="password" autoComplete="new-password" disabled={disabled}
+            value={String(value ?? "")} onChange={(event) => onChange(event.target.value)}
+            placeholder="留空不修改" className={height}
           />
-        ) : spec.kind === "bool" ? (
-          <Switch
-            id={id}
-            checked={Boolean(value)}
-            onCheckedChange={(checked) => onChange(checked)}
-            aria-label={label}
-          />
+        ) : toggle ? (
+          <Switch id={id} checked={Boolean(value)} onCheckedChange={onChange} disabled={disabled} aria-label={label} />
         ) : spec.kind === "choice" ? (
-          <Select value={String(value ?? spec.choices[0] ?? "")} onValueChange={(next) => onChange(next)}>
-            <SelectTrigger id={id} className="w-48">
+          <Select
+            value={String(value ?? spec.choices[0] ?? "")} disabled={disabled}
+            onValueChange={(next) => onChange(next)}
+          >
+            <SelectTrigger id={id} className={cn("w-full", height)}>
               <SelectValue />
             </SelectTrigger>
             <SelectContent>
-              {spec.choices.map((choice) => (
-                <SelectItem key={choice} value={choice}>
-                  {choice}
-                </SelectItem>
-              ))}
+              <SelectGroup>
+                {spec.choices.map((choice) => <SelectItem key={choice} value={choice}>{choice}</SelectItem>)}
+              </SelectGroup>
             </SelectContent>
           </Select>
         ) : spec.kind === "int" ? (
           <Input
-            id={id}
-            type="number"
-            inputMode="numeric"
-            value={value === undefined || value === null ? "" : String(value)}
+            id={id} type="number" inputMode="numeric" disabled={disabled}
+            min={spec.min ?? undefined} max={spec.max ?? undefined} step={1}
+            aria-invalid={Boolean(issue)} aria-describedby={issue ? `${id}-error` : undefined}
+            value={String(value ?? "")}
             onChange={(event) => onChange(event.target.value === "" ? "" : Number(event.target.value))}
-            className={cn("tnum w-32 text-right", height)}
+            className={cn("tnum text-right", height)}
           />
         ) : (
           <Input
-            id={id}
-            value={typeof value === "string" ? value : value === undefined || value === null ? "" : String(value)}
-            onChange={(event) => onChange(event.target.value)}
-            className={cn("w-full", height)}
+            id={id} disabled={disabled} value={String(value ?? "")}
+            onChange={(event) => onChange(event.target.value)} className={height}
             placeholder={spec.kind === "optional_str" ? "可留空" : undefined}
           />
         )}
+        {issue ? <FieldError id={`${id}-error`}>{issue}</FieldError> : null}
       </div>
-    </div>
+    </Field>
   );
 }

@@ -83,11 +83,11 @@
   --color-chart-5: var(--c-chart-5);
 
   /* ------------------------------------------------------------- layout -- */
-  --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Text",
-    "Segoe UI Variable Text", "Segoe UI", "PingFang SC", "Microsoft YaHei",
+  --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC",
+    "Microsoft YaHei UI", "Microsoft YaHei", "Noto Sans CJK SC", "Noto Sans SC",
     "Hiragino Sans GB", system-ui, sans-serif;
   --font-mono: ui-monospace, "SF Mono", "Cascadia Mono", "Consolas",
-    "Liberation Mono", monospace;
+    "Liberation Mono", var(--font-sans);
 
   --radius-sm: calc(var(--radius) - 2px);
   --radius-md: var(--radius);
@@ -95,11 +95,21 @@
   --radius-xl: calc(var(--radius) + 4px);
 
   --shadow-pop: var(--sh-pop);
+  /* Keep controls and body copy at the same optical size. */
+  --text-xs: 0.8125rem;
+  --text-xs--line-height: 1.25rem;
+  --text-sm: 0.875rem;
+  --text-sm--line-height: 1.375rem;
+  --text-base: 1rem;
+  --text-base--line-height: 1.5rem;
 }
 
 /* ------------------------------------------------------------------ light -- */
 :root {
   --radius: 0.5rem;
+  --reading-size: 0.875rem;
+  --reading-line: 1.375rem;
+  --control-height: 2.75rem;
 
   /* Zinc neutrals: the canvas and the panels are separated by one value step,
      never by a coloured tint. */
@@ -111,8 +121,8 @@
   --c-accent: #f4f4f5;
   --c-selected: #ececef;
   --c-fg: #09090b;
-  --c-muted-fg: #71717a;
-  --c-faint: #a1a1aa;
+  --c-muted-fg: #616167;
+  --c-faint: #68686e;
 
   /* Primary is ink, not brand blue: one confident action colour, no decoration. */
   --c-primary: #18181b;
@@ -120,16 +130,16 @@
   --c-primary-soft: #f4f4f5;
   --c-primary-hover: #2b2b30;
 
-  --c-destructive: #dc2626;
+  --c-destructive: #b91c1c;
   --c-destructive-fg: #ffffff;
   --c-destructive-soft: #fef2f2;
-  --c-destructive-hover: #b91c1c;
-  --c-success: #047857;
+  --c-destructive-hover: #991b1b;
+  --c-success: #18634d;
   --c-success-fg: #ffffff;
-  --c-success-soft: #d1fae5;
-  --c-warning: #c2410c;
+  --c-success-soft: #eff6f2;
+  --c-warning: #904515;
   --c-warning-fg: #ffffff;
-  --c-warning-soft: #ffedd5;
+  --c-warning-soft: #fbf5ee;
 
   --c-border: #e4e4e7;
   --c-border-soft: #ededf0;
@@ -156,8 +166,8 @@
   --c-accent: #27272a;
   --c-selected: #232327;
   --c-fg: #fafafa;
-  --c-muted-fg: #a1a1aa;
-  --c-faint: #71717a;
+  --c-muted-fg: #bcbcc1;
+  --c-faint: #a1a1aa;
 
   --c-primary: #fafafa;
   --c-primary-fg: #18181b;
@@ -168,16 +178,16 @@
   --c-destructive-fg: #1a0c0b;
   --c-destructive-soft: #2a1516;
   --c-destructive-hover: #fca5a5;
-  --c-success: #34d399;
+  --c-success: #8ecead;
   --c-success-fg: #07160d;
-  --c-success-soft: #0b2e26;
-  --c-warning: #fdba74;
+  --c-success-soft: #14221b;
+  --c-warning: #e1b47d;
   --c-warning-fg: #1a1305;
-  --c-warning-soft: #2a1a10;
+  --c-warning-soft: #261f17;
 
-  --c-border: #26262b;
-  --c-border-soft: #202024;
-  --c-border-strong: #3f3f46;
+  --c-border: #303033;
+  --c-border-soft: #242427;
+  --c-border-strong: #525256;
 
   --c-chart-1: #fafafa;
   --c-chart-2: #a1a1aa;
@@ -213,11 +223,10 @@
     background-color: var(--c-bg);
     color: var(--c-fg);
     font-family: var(--font-sans);
-    font-size: 0.875rem;
-    line-height: 1.6;
-    letter-spacing: -0.011em;
+    font-size: var(--reading-size);
+    line-height: var(--reading-line);
+    letter-spacing: normal;
     -webkit-font-smoothing: antialiased;
-    text-rendering: optimizeLegibility;
     overflow-x: hidden;
   }
 
@@ -226,14 +235,14 @@
     color: var(--c-primary-fg);
   }
 
-  /* Chromium 81 has no :focus-visible; the :focus fallback keeps keyboard
-     outlines on the watch without painting a ring on every tap. */
+  /* Chromium 81 keeps the :focus outline; newer browsers restrict it to
+     keyboard navigation. */
   :focus {
-    outline: none;
-  }
-  :focus-visible {
     outline: 2px solid var(--c-primary);
     outline-offset: 2px;
+  }
+  :focus:not(:focus-visible) {
+    outline: none;
   }
 
   ::-webkit-scrollbar {
@@ -260,25 +269,23 @@
   h4 {
     margin: 0;
     font-weight: 600;
-    letter-spacing: -0.02em;
+    letter-spacing: normal;
     color: var(--c-fg);
   }
 
   h1 {
-    font-size: 1.375rem;
-    line-height: 1.25;
+    font-size: 1.25rem;
+    line-height: 1.75rem;
   }
   h2 {
-    font-size: 0.9375rem;
-    line-height: 1.35;
+    font-size: 1rem;
+    line-height: 1.5rem;
   }
-  h3 {
-    font-size: 0.875rem;
-    line-height: 1.4;
-  }
+  h3,
   h4 {
-    font-size: 0.8125rem;
-    line-height: 1.4;
+    font-size: var(--reading-size);
+    line-height: var(--reading-line);
+    font-weight: 500;
   }
 
   p {
@@ -636,12 +643,41 @@
   transform: translateY(100%);
 }
 
-/* Coarse pointers: nothing may be smaller than a fingertip. */
+/* The heading, panel body and flush rows share a single text edge. */
+.content-inset {
+  padding-left: 1rem;
+  padding-right: 1rem;
+}
+@media (min-width: 640px) {
+  .content-inset {
+    padding-left: 1.5rem;
+    padding-right: 1.5rem;
+  }
+}
+@media (max-width: 480px) and (max-height: 560px), (max-width: 340px) {
+  .content-inset {
+    padding-left: 0.75rem;
+    padding-right: 0.75rem;
+  }
+}
+@media (min-width: 1024px) and (pointer: fine) {
+  :root {
+    --control-height: 2.25rem;
+  }
+}
+
+/* Touch targets can extend beyond the track without stretching the switch. */
 @media (pointer: coarse) {
-  button,
+  button:not([data-slot="switch"]),
   [role="button"],
   a.tap-target {
     min-height: 44px;
+  }
+  [data-slot="switch"]::after {
+    top: 50%;
+    bottom: auto;
+    height: 44px;
+    transform: translateY(-50%);
   }
 }
 

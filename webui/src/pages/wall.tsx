@@ -1,158 +1,123 @@
 import { useQuery } from "@tanstack/react-query";
-import { Link } from "react-router-dom";
-import { MonitorSmartphone, Plus, RefreshCw } from "lucide-react";
+import { Link, useLocation, useNavigate } from "react-router-dom";
 
+import { EmptyBlock, ErrorBlock } from "@/components/async-state";
 import { DeviceCard } from "@/components/device-card";
 import { PageHeader } from "@/components/page-header";
-import { StatCell, StatStrip } from "@/components/stat-card";
-import { EmptyBlock, ErrorBlock } from "@/components/async-state";
 import { Button, buttonVariants } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import { useViewport } from "@/hooks/use-viewport";
 import { api, isApiError } from "@/lib/api";
 import { isPollMode } from "@/lib/presence";
-import { useViewport } from "@/hooks/use-viewport";
-import { useLive } from "@/store/live";
+import type { Device } from "@/lib/types";
 import { cn } from "@/lib/utils";
+import { useAuth } from "@/store/auth";
+import { useLive } from "@/store/live";
 
-/**
- * The wall: fleet overview.
- *
- * Every number and label here comes from the server's `presence` block: state
- * counts are `presence.state` tallies, "poll only" is `presence.transport`, and
- * the age on each card is `presence.age_ms`. The page never derives liveness and
- * never compares timestamps itself (spec C5, A12).
- */
+// Polling is a transport, not a presence state. A device can match both filters.
+const filters: Array<{ id: string; label: string; hint?: string; matches: (device: Device) => boolean }> = [
+  { id: "all", label: "全部", matches: () => true },
+  { id: "online", label: "在线", matches: (d) => d.presence.state === "online" },
+  { id: "degraded", label: "受限", matches: (d) => d.presence.state === "degraded" },
+  {
+    id: "offline", label: "离线", hint: "含已卸载的设备",
+    matches: (d) => d.presence.state === "offline" || d.presence.state === "uninstalled",
+  },
+  { id: "uninstalling", label: "卸载中", matches: (d) => d.presence.state === "uninstalling" },
+  { id: "poll", label: "仅轮询", hint: "按连接方式筛选，可能与其他状态重叠", matches: (d) => isPollMode(d.presence) },
+];
+
 export function WallPage() {
-  const viewport = useViewport();
+  const watch = useViewport() === "watch";
   const connected = useLive((state) => state.connected);
-  const watch = viewport === "watch";
-  const desktop = viewport === "desktop";
+  const admin = useAuth((state) => state.role === "admin");
+  const location = useLocation();
+  const navigate = useNavigate();
+  const active = filters.find((item) => item.id === location.state?.wallFilter) ?? filters[0];
+  const changeFilter = (wallFilter: string) => {
+    void navigate(location, { replace: true, state: { ...location.state, wallFilter } });
+  };
 
   const { data, isLoading, isError, error, refetch, isFetching } = useQuery({
     queryKey: ["devices"],
     queryFn: api.listDevices,
-    // The socket pushes changes; polling is the repair path. When it is down the
-    // console polls faster so the wall still converges without the event stream.
     refetchInterval: connected ? 20_000 : 8_000,
   });
 
   const devices = data?.devices ?? [];
-  const counts = {
-    online: devices.filter((device) => device.presence.state === "online").length,
-    degraded: devices.filter((device) => device.presence.state === "degraded").length,
-    offline: devices.filter(
-      (device) => device.presence.state === "offline" || device.presence.state === "uninstalled",
-    ).length,
-  };
-  const pollOnly = devices.filter((device) => isPollMode(device.presence)).length;
-
-  // Desktop reads as a 3-up shelf at the acceptance width; phones and the watch
-  // are strictly single column so nothing horizontally overflows.
-  const columns = desktop
-    ? "grid-cols-2 gap-x-5 gap-y-6 xl:grid-cols-3"
-    : "grid-cols-1 gap-y-5";
-  const retryable = isApiError(error) && Boolean(error.retryable);
-
-  const description = (
-    <span className="flex min-w-0 flex-wrap items-baseline gap-x-1.5">
-      <span className="tnum">v{data?.server_version ?? "—"}</span>
-      <span className="text-faint" aria-hidden>
-        ·
-      </span>
-      <span className="tnum">{isLoading ? "…" : `${devices.length} 台受控端`}</span>
-      {pollOnly > 0 ? (
-        <>
-          <span className="text-faint" aria-hidden>
-            ·
-          </span>
-          <span className="tnum text-warning">{pollOnly} 台仅轮询</span>
-        </>
-      ) : null}
-    </span>
+  const visible = devices.filter(active.matches);
+  const columns = cn(
+    "grid min-w-0 grid-cols-1 items-start gap-4 sm:grid-cols-2 xl:grid-cols-3",
+    visible.length >= 4 && visible.length !== 6 && "2xl:grid-cols-4",
   );
 
   return (
-    <div className="min-w-0 space-y-5">
+    <Tabs value={active.id} onValueChange={(value) => changeFilter(String(value))} className={cn("min-w-0 gap-4", watch && "gap-3")}>
       <PageHeader
         title="设备墙"
-        description={description}
+        inlineAction
+        toolbar={devices.length ? (
+          <TabsList aria-label="设备状态与连接方式" className="max-w-full flex-wrap justify-start">
+            {filters.map((item) => {
+              const count = devices.filter(item.matches).length;
+              if (!count && active.id !== item.id && (item.id === "uninstalling" || item.id === "poll")) return null;
+              return (
+                <TabsTrigger key={item.id} value={item.id} title={item.hint} className="flex-none px-2 sm:px-3">
+                  {item.label}<span className="tnum font-normal text-muted-foreground">{count}</span>
+                </TabsTrigger>
+              );
+            })}
+          </TabsList>
+        ) : undefined}
+        description={!connected && data ? "实时连接中断，正在轮询更新" : undefined}
         actions={
-          <Button
-            variant="outline"
-            size="sm"
-            onClick={() => void refetch()}
-            disabled={isFetching}
-            aria-label="刷新设备列表"
-          >
-            <RefreshCw className={cn("size-3.5", isFetching && "animate-spin")} aria-hidden />
+          <Button variant="outline" onClick={() => void refetch()} disabled={isFetching} aria-label="刷新设备列表">
             刷新
           </Button>
         }
       />
-
-      <StatStrip>
-        <StatCell label="在线" value={isLoading ? "—" : counts.online} hint="有活动实时通道" />
-        <StatCell label="受限" value={isLoading ? "—" : counts.degraded} tone="warn" hint="通道降级或受限" />
-        <StatCell label="离线" value={isLoading ? "—" : counts.offline} hint="含已卸载" />
-        <StatCell label="仅轮询" value={isLoading ? "—" : pollOnly} tone={pollOnly > 0 ? "warn" : "neutral"} hint="无实时控制" />
-      </StatStrip>
-
       {isError ? (
         <ErrorBlock
-          message={`无法读取设备列表：${isApiError(error) ? error.message : "未知错误"}${
-            retryable ? "（可点击重试）" : ""
-          }`}
-          retryable={retryable}
+          message={`${data ? "刷新失败，显示上次结果" : "无法读取设备列表"}：${isApiError(error) ? error.message : "未知错误"}`}
+          retryable={!isApiError(error) || error.retryable}
           onRetry={() => void refetch()}
         />
       ) : null}
-
       {isLoading ? (
-        <div className={cn("grid min-w-0", columns)}>
+        <div className={columns} aria-busy="true" aria-label="正在加载设备">
           {[0, 1, 2].map((index) => (
-            <div key={index} className="min-w-0">
-              <Skeleton className="ratio-16-10 w-full rounded-md" />
-              <div className="mt-2.5 space-y-1.5">
-                <Skeleton className="h-3.5 w-2/3" />
-                <Skeleton className="h-3 w-1/2" />
-                <Skeleton className="h-2.5 w-1/3" />
-              </div>
+            <div key={index} className="flex min-w-0 flex-col gap-2">
+              <Skeleton className="ratio-16-9 w-full rounded-lg" />
+              <Skeleton className="h-4 w-2/3" />
+              <Skeleton className="h-4 w-1/3" />
             </div>
           ))}
         </div>
-      ) : devices.length === 0 ? (
+      ) : !data ? null : devices.length === 0 ? (
         <EmptyBlock
-          icon={MonitorSmartphone}
           title="还没有受控端"
-          description="在设置页获取安装程序，在目标机器上运行即可接入控制台。"
-          action={
-            <Link
-              to="/settings"
-              className={cn(buttonVariants({ size: "sm" }), "no-underline")}
-            >
-              <Plus className="size-4" aria-hidden />
-              获取安装程序
-            </Link>
-          }
-          className={cn("border-solid", watch && "p-5")}
+          description={admin ? "在设置页获取安装程序，在目标机器上运行即可接入控制台。" : "请联系管理员确认设备是否已接入。"}
+          action={admin ? (
+            <Link to="/settings" className={cn(buttonVariants({ size: "sm" }), "no-underline")}>获取安装程序</Link>
+          ) : null}
         />
       ) : (
-        <div className="min-w-0">
-          <div className="mb-3 flex items-baseline justify-between gap-3">
-            <h2 className="text-xs font-medium tracking-[0.08em] text-muted-foreground uppercase">
-              受控端
-            </h2>
-            <span className="tnum text-xs text-faint">
-              {devices.length} 台 · {connected ? "实时更新" : "轮询更新"}
-            </span>
-          </div>
-          <div className={cn("grid min-w-0", columns)}>
-            {devices.map((device) => (
-              <DeviceCard key={device.uid} device={device} variant={watch ? "compact" : "full"} />
-            ))}
-          </div>
-        </div>
+        <TabsContent value={active.id} className="min-w-0">
+          {visible.length ? (
+            <div className={columns}>
+              {visible.map((device) => (
+                <DeviceCard key={device.uid} device={device} variant={watch ? "compact" : "full"} />
+              ))}
+            </div>
+          ) : (
+            <EmptyBlock
+              title={`当前没有“${active.label}”设备`}
+              action={<Button variant="outline" onClick={() => changeFilter("all")}>查看全部</Button>}
+            />
+          )}
+        </TabsContent>
       )}
-    </div>
+    </Tabs>
   );
 }

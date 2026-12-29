@@ -3,6 +3,7 @@ import react from "@vitejs/plugin-react";
 import tailwindcss from "@tailwindcss/vite";
 import path from "node:path";
 
+import { campusMeshes } from "./vite-plugin-campus";
 import { legacyCss } from "./vite-plugin-legacy-css";
 import { legacyJs } from "./vite-plugin-legacy-js";
 
@@ -10,7 +11,7 @@ import { legacyJs } from "./vite-plugin-legacy-js";
 // production build talks to the same origin. `pnpm dev` proxies to a local
 // or remote server instead, which keeps a single code path for API URLs.
 export default defineConfig({
-  plugins: [react(), tailwindcss(), legacyCss(), legacyJs()],
+  plugins: [react(), tailwindcss(), campusMeshes(), legacyCss(), legacyJs()],
   resolve: {
     alias: { "@": path.resolve(__dirname, "src") },
   },

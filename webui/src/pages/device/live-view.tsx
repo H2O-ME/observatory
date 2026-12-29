@@ -3,6 +3,8 @@ import type { CSSProperties } from "react";
 import { Expand, Keyboard, Lock, MousePointer2, Power, RefreshCw, Shrink, WifiOff } from "lucide-react";
 
 import { FrameStage } from "@/components/frame-view";
+import { Panel } from "@/components/panel";
+import { StatStrip } from "@/components/stat-card";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -190,13 +192,13 @@ function LiveMetric({
   tone?: string;
 }) {
   return (
-    <div className="min-w-0 px-6 py-3">
-      <p className="truncate text-xs font-medium tracking-[0.08em] text-muted-foreground uppercase">{label}</p>
-      <p className={cn("tnum mt-1.5 truncate text-lg font-semibold leading-none tracking-[-0.02em]", tone ?? "text-foreground")}>
+    <div className="min-w-0 p-4 sm:px-6">
+      <p className="text-sm text-muted-foreground">{label}</p>
+      <p className={cn("tnum mt-1 text-base leading-snug font-semibold sm:text-xl", tone ?? "text-foreground")}>
         {value}
-        {unit ? <span className="ml-0.5 text-xs font-medium text-faint">{unit}</span> : null}
+        {unit && value !== "—" ? <span className="ml-1 text-xs font-medium text-muted-foreground">{unit}</span> : null}
       </p>
-      {hint ? <p className="mt-1 truncate text-xs text-faint">{hint}</p> : null}
+      {hint ? <p className="mt-1 text-xs text-muted-foreground">{hint}</p> : null}
     </div>
   );
 }
@@ -1918,41 +1920,33 @@ export function LiveView({ device }: Props) {
   if (blockedReason) {
     const pollMode = isPollMode(device.presence);
     return (
-      <div className={cn("min-w-0", watch ? "space-y-3" : "space-y-4")}>
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <ControlModeToggle mode={mode} onChange={changeMode} disabled={busy} />
-          <p className="text-xs text-faint">
-            {mode === "video" && !padIssue ? "可切换到触控板模式，不传输画面" : "当前模式不可用"}
-          </p>
-        </div>
-        <div className="grid min-w-0 gap-2 sm:grid-cols-[minmax(0,1fr)_auto] sm:items-center">
-          <p className="grid min-w-0 grid-cols-[auto_minmax(0,1fr)] items-center gap-2 text-sm font-medium text-warning">
-            <span className="size-2 shrink-0 rounded-full bg-warning" aria-hidden />
-            <span className="truncate">{mode === "video" ? "实时控制不可用" : "触控板控制不可用"}</span>
-          </p>
-          <div className="grid grid-cols-2 gap-2 sm:flex sm:flex-wrap sm:items-center sm:gap-2">
-            <Button disabled className="min-h-9" title={blockedReason}>
-              <MousePointer2 className="size-4" aria-hidden />
-              {mode === "video" ? "开始实时控制" : "开始触控板控制"}
-            </Button>
-            <Button variant="outline" disabled className="min-h-9" title={blockedReason}>
-              <Expand className="size-4" aria-hidden />
-              全屏
-            </Button>
+      <div className="grid min-w-0 grid-cols-1 gap-4">
+        <Panel title={mode === "video" ? "实时控制不可用" : "触控板控制不可用"} bodyClassName="grid min-w-0 grid-cols-1 gap-4 px-4 pt-1 pb-4 sm:px-6 sm:pb-6">
+          <Alert variant="warning" className="grid grid-cols-[auto_minmax(0,1fr)] items-start gap-2">
+            <WifiOff className="mt-0.5 size-4 shrink-0" aria-hidden />
+            <div className="min-w-0">
+              <AlertDescription className="[overflow-wrap:anywhere]">{blockedReason}</AlertDescription>
+              <p className="mt-1 text-sm leading-relaxed text-muted-foreground">
+                {pollMode
+                  ? "当前为轮询通道，不支持实时控制。其他功能以设备上报的可用状态为准。"
+                  : "当前模式无法建立控制会话。其他功能以设备上报的可用状态为准。"}
+              </p>
+            </div>
+          </Alert>
+          <div className="flex min-w-0 flex-wrap items-center justify-between gap-4">
+            <ControlModeToggle mode={mode} onChange={changeMode} disabled={busy} />
+            <div className="flex min-w-0 flex-wrap items-center gap-2">
+              <Button disabled title={blockedReason}>
+                <MousePointer2 aria-hidden />
+                {mode === "video" ? "开始实时控制" : "开始触控板控制"}
+              </Button>
+              <Button variant="outline" disabled title={blockedReason}>
+                <Expand aria-hidden />
+                全屏
+              </Button>
+            </div>
           </div>
-        </div>
-
-        <Alert variant="warning" className="grid grid-cols-[auto_minmax(0,1fr)] items-start gap-2">
-          <WifiOff className="mt-0.5 size-4 shrink-0" aria-hidden />
-          <div className="min-w-0">
-            <AlertDescription className="break-words text-warning">{blockedReason}</AlertDescription>
-            <p className="mt-1 break-words text-xs leading-relaxed text-muted-foreground">
-              {pollMode
-                ? "轮询模式下截图、文件、命令与历史画面仍可用；受控端恢复实时通道后会自动可用。"
-                : "截图、文件管理、命令下发与历史画面仍可正常使用。"}
-            </p>
-          </div>
-        </Alert>
+        </Panel>
       </div>
     );
   }
@@ -1965,7 +1959,7 @@ export function LiveView({ device }: Props) {
     message || (padMode && streaming ? "触控板已连接" : STATUS_LABEL[status]);
 
   return (
-    <div className={cn("min-w-0", watch ? "space-y-3" : "space-y-4")}>
+    <div className="grid min-w-0 grid-cols-1 gap-4">
       {/* Compact toolbar: status left, actions right; the stage sits directly below. */}
       <div className="grid min-w-0 gap-2 sm:grid-cols-[minmax(0,1fr)_auto] sm:items-center">
         <p
@@ -1976,7 +1970,7 @@ export function LiveView({ device }: Props) {
           title={statusText}
         >
           <span className={cn("size-2 shrink-0 rounded-full", STATUS_DOT[status])} aria-hidden />
-          <span className="truncate" role="status" aria-live="polite">
+          <span className="min-w-0 leading-relaxed [overflow-wrap:anywhere]" role="status" aria-live="polite">
             {statusText}
           </span>
         </p>
@@ -2013,8 +2007,9 @@ export function LiveView({ device }: Props) {
 
       <div className="flex flex-wrap items-center justify-between gap-2">
         <ControlModeToggle mode={mode} onChange={changeMode} disabled={busy} />
-        <p className="text-xs text-faint">
-          {mode === "pad" ? "触控板：不传输画面，仅上行输入（省流量）" : "画面：实时传输画面 + 输入"}
+        <p className="min-w-0 text-sm leading-relaxed text-muted-foreground">
+          {mode === "pad" ? "触控板模式只传输输入，不传输画面。" : "画面模式传输实时画面与输入。"}
+          {session && <span className="font-medium text-warning">切换模式将结束当前会话。</span>}
         </p>
       </div>
 
@@ -2056,11 +2051,7 @@ export function LiveView({ device }: Props) {
                 // 手表：高度沿用画面模式的视口上限，拇指不用够到屏幕外。
                 watch && !fullscreen && "max-h-[48vh]",
               )}
-              style={{
-                backgroundImage: "radial-gradient(rgba(127, 127, 127, 0.18) 1px, transparent 1px)",
-                backgroundSize: "16px 16px",
-                ...(fullscreen ? { width: "100%", height: "100%" } : undefined),
-              }}
+              style={fullscreen ? { width: "100%", height: "100%" } : undefined}
               onPointerEnter={onPadPointerEnter}
               onPointerDown={onPadPointerDown}
               onPointerMove={onPadPointerMove}
@@ -2162,43 +2153,37 @@ export function LiveView({ device }: Props) {
       </div>
 
       {/* Status strip: every number is server-clock / measured, tabular. */}
-      <div className="stat-strip min-w-0 overflow-hidden rounded-md border border-border bg-card">
-          {padMode ? (
-            <>
-              <LiveMetric label="模式" value="触控板" hint="不传输画面" tone="text-success" />
-              <LiveMetric
-                label="输入"
-                value={streaming ? String(inputRate) : "—"}
-                unit="/s"
-                hint={session ? "相对指针事件" : undefined}
-              />
-            </>
-          ) : (
-            <>
-              <LiveMetric
-                label="帧率"
-                value={streaming ? String(fps) : "—"}
-                unit="fps"
-                hint={session ? `目标 ${session.fps} fps` : undefined}
-                tone={streaming ? "text-success" : undefined}
-              />
-              <LiveMetric label="画质" value={session ? String(session.quality) : "—"} />
-            </>
-          )}
-          <LiveMetric
-            label="往返"
-            value={rttMs === null ? "—" : rttMs.toFixed(0)}
-            unit="ms"
-            tone={rttMs !== null && rttMs > 400 ? "text-warning" : undefined}
-          />
-          <LiveMetric
-            label="剩余"
-            value={secondsLeft === null ? "—" : String(secondsLeft)}
-            unit="s"
-            hint="服务端时钟"
-            tone={secondsLeft !== null && secondsLeft <= 60 ? "text-warning" : undefined}
-          />
-      </div>
+      <StatStrip>
+        {padMode ? (
+          <>
+            <LiveMetric label="模式" value="触控板" hint="不传输画面" />
+            <LiveMetric label="输入" value={streaming ? String(inputRate) : "—"} unit="/s" hint={session ? "相对指针事件" : undefined} />
+          </>
+        ) : (
+          <>
+            <LiveMetric
+              label="帧率"
+              value={streaming ? String(fps) : "—"}
+              unit="fps"
+              hint={session ? `目标 ${session.fps} fps` : undefined}
+            />
+            <LiveMetric label="画质" value={session ? String(session.quality) : "—"} />
+          </>
+        )}
+        <LiveMetric
+          label="往返延迟"
+          value={rttMs === null ? "—" : rttMs.toFixed(0)}
+          unit="ms"
+          tone={rttMs !== null && rttMs > 400 ? "text-warning" : undefined}
+        />
+        <LiveMetric
+          label="会话剩余"
+          value={secondsLeft === null ? "—" : String(secondsLeft)}
+          unit="s"
+          hint="服务端时钟"
+          tone={secondsLeft !== null && secondsLeft <= 60 ? "text-warning" : undefined}
+        />
+      </StatStrip>
 
       {/* Keyboard text row: textarea 支持多行粘贴；回车只属于输入法/换行，
           Ctrl+Enter 或按钮才发送（0.3.21：修中文 IME 候选词回车误发送）。 */}

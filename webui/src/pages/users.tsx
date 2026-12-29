@@ -1,342 +1,275 @@
-import { useCallback, useEffect, useState } from "react";
+import { useState } from "react";
 import type { FormEvent } from "react";
-import { KeyRound, Plus, ShieldCheck, Trash2, UserPlus, UsersRound } from "lucide-react";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { KeyRound, Plus, RefreshCw, Trash2, UsersRound } from "lucide-react";
 
-import { Banner } from "@/components/async-state";
+import { Banner, EmptyBlock, ErrorBlock, LoadingBlock } from "@/components/async-state";
+import { ConfirmDialog } from "@/components/confirm-dialog";
 import { PageHeader } from "@/components/page-header";
-import { Section } from "@/components/section";
+import { Panel } from "@/components/panel";
 import { Button } from "@/components/ui/button";
-import { Field, FieldLabel } from "@/components/ui/field";
+import { Field, FieldGroup, FieldLabel, FieldLegend, FieldSet } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
 import { Spinner } from "@/components/ui/spinner";
 import { Switch } from "@/components/ui/switch";
+import { toast } from "@/components/ui/toast";
 import { api, isApiError } from "@/lib/api";
 import type { ConsoleUserItem } from "@/lib/types";
 import { cn } from "@/lib/utils";
 
-const FEATURE_OPTIONS: Array<{ key: string; label: string; hint: string }> = [
+const FEATURE_OPTIONS = [
   { key: "dss", label: "视频监控", hint: "教学楼监控导览与视频播放" },
-  { key: "wall", label: "设备墙", hint: "查看受控端列表、截图与文件浏览（只读）" },
+  { key: "wall", label: "设备墙", hint: "受控端列表、截图与文件浏览" },
   { key: "transfers", label: "文件取回", hint: "下载服务器已暂存的取回文件" },
-  { key: "backup", label: "归档", hint: "查看远端备份与归档记录" },
-  { key: "updates", label: "更新", hint: "查看受控端版本信息" },
-  { key: "audit", label: "审计", hint: "查看操作日志" },
+  { key: "backup", label: "归档", hint: "远端备份与归档记录" },
+  { key: "updates", label: "更新", hint: "受控端版本信息" },
+  { key: "audit", label: "审计", hint: "操作日志" },
 ];
 
-function PermissionChecks({
-  value,
-  onChange,
-  disabled,
-}: {
+function PermissionChecks({ value, onChange, disabled, label }: {
   value: string[];
   onChange: (next: string[]) => void;
-  disabled?: boolean;
+  disabled: boolean;
+  label: string;
 }) {
-  const toggle = (key: string, checked: boolean) => {
-    const next = checked ? [...value, key] : value.filter((k) => k !== key);
-    onChange(Array.from(new Set(next)));
-  };
   return (
-    <div className="flex flex-wrap gap-2">
-      {FEATURE_OPTIONS.map((opt) => {
-        const checked = value.includes(opt.key);
-        return (
-          <label
-            key={opt.key}
-            title={opt.hint}
-            className={cn(
-              "flex cursor-pointer items-center gap-2 rounded-md border px-2.5 py-1.5 text-xs transition-colors select-none",
-              checked ? "border-primary/40 bg-primary/5 font-medium text-foreground" : "border-border text-muted-foreground hover:bg-muted/50",
-              disabled && "opacity-60",
-            )}
-          >
-            <input
-              type="checkbox"
-              checked={checked}
-              disabled={disabled}
-              onChange={(e) => toggle(opt.key, e.target.checked)}
-              className="size-3.5 accent-[#1d4ed8]"
-            />
-            {opt.label}
-          </label>
-        );
-      })}
-    </div>
+    <FieldSet disabled={disabled} className="gap-2">
+      <FieldLegend className="mb-2">{label} · 已选 {value.length} 项</FieldLegend>
+      <div className="grid min-w-0 grid-cols-2 gap-2 sm:grid-cols-3 xl:grid-cols-6">
+        {FEATURE_OPTIONS.map((opt) => {
+          const checked = value.includes(opt.key);
+          return (
+            <label
+              key={opt.key}
+              title={opt.hint}
+              className={cn(
+                "flex min-h-11 min-w-0 cursor-pointer items-center gap-2 rounded-md border px-2.5 py-1.5 text-sm lg:min-h-9",
+                checked ? "border-border-strong bg-muted font-medium" : "border-border text-muted-foreground hover:bg-muted",
+                disabled && "cursor-not-allowed opacity-60",
+              )}
+            >
+              <input
+                type="checkbox"
+                className="size-4 shrink-0 accent-primary"
+                checked={checked}
+                onChange={(e) => onChange(e.target.checked ? [...value, opt.key] : value.filter((key) => key !== opt.key))}
+              />
+              {opt.label}
+            </label>
+          );
+        })}
+      </div>
+    </FieldSet>
   );
 }
 
 export function UsersPage() {
-  const [users, setUsers] = useState<ConsoleUserItem[]>([]);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState("");
-  const [message, setMessage] = useState("");
-
+  const client = useQueryClient();
+  const query = useQuery({ queryKey: ["users"], queryFn: api.listUsers });
+  const users = query.data?.users ?? [];
+  const [permissionTarget, setPermissionTarget] = useState<number | null>(null);
+  const [showCreate, setShowCreate] = useState(false);
   const [newUsername, setNewUsername] = useState("");
   const [newDisplay, setNewDisplay] = useState("");
   const [newPassword, setNewPassword] = useState("");
   const [newPerms, setNewPerms] = useState<string[]>(["dss"]);
-  const [creating, setCreating] = useState(false);
-
   const [resetTarget, setResetTarget] = useState<number | null>(null);
   const [resetPassword, setResetPassword] = useState("");
-  const [busyId, setBusyId] = useState<number | null>(null);
+  const [pending, setPending] = useState<{ user: ConsoleUserItem; action: "delete" | "disable" } | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const enabled = users.filter((u) => u.enabled).length;
 
-  const load = useCallback(async () => {
+  const closeCreate = () => {
+    setShowCreate(false);
+    setNewUsername("");
+    setNewDisplay("");
+    setNewPassword("");
+    setNewPerms(["dss"]);
+    setError("");
+  };
+  const changeReset = (id: number | null) => {
+    setResetTarget(id);
+    setResetPassword("");
+    setError("");
+  };
+
+  // Serialize writes through the list refresh so a stale row can't undo a newer change.
+  const save = async (run: () => Promise<unknown>, message: string, done?: () => void) => {
+    if (busy) return;
+    setBusy(true);
     setError("");
     try {
-      const data = await api.listUsers();
-      setUsers(data.users || []);
+      await run();
+      done?.();
+      toast.add({ type: "success", title: message });
+      await client.invalidateQueries({ queryKey: ["users"] });
     } catch (failure) {
-      setError(isApiError(failure) ? failure.message : "读取用户列表失败");
+      const detail = isApiError(failure) ? failure.message : "无法保存，请重试";
+      setError(detail);
+      toast.add({ type: "error", title: "操作失败", description: detail });
     } finally {
-      setLoading(false);
+      setBusy(false);
+      setPending(null);
     }
-  }, []);
+  };
 
-  useEffect(() => {
-    void load();
-  }, [load]);
-
-  const submitCreate = async (event: FormEvent) => {
+  const submitCreate = (event: FormEvent) => {
     event.preventDefault();
-    if (creating) return;
-    setError("");
-    setMessage("");
-    if (newPassword.length < 10) {
-      setError("初始密码至少 10 位");
-      return;
-    }
-    setCreating(true);
-    try {
-      await api.createUser({
-        username: newUsername.trim(),
-        display_name: newDisplay.trim() || newUsername.trim(),
-        password: newPassword,
-        permissions: newPerms,
-      });
-      setMessage(`已创建用户 ${newDisplay.trim() || newUsername.trim()}，对方在登录页填写用户名和密码即可登录`);
-      setNewUsername("");
-      setNewDisplay("");
-      setNewPassword("");
-      setNewPerms(["dss"]);
-      await load();
-    } catch (failure) {
-      setError(isApiError(failure) ? failure.message : "创建用户失败");
-    } finally {
-      setCreating(false);
-    }
+    const username = newUsername.trim();
+    if (!username || newPassword.length < 10) return;
+    void save(() => api.createUser({
+      username, display_name: newDisplay.trim() || username, password: newPassword, permissions: newPerms,
+    }), `已创建用户 ${username}`, closeCreate);
   };
-
-  const patchUser = async (u: ConsoleUserItem, body: Parameters<typeof api.updateUser>[1], okText: string) => {
-    setBusyId(u.id);
-    setError("");
-    setMessage("");
-    try {
-      await api.updateUser(u.id, body);
-      setMessage(okText);
-      await load();
-      return true;
-    } catch (failure) {
-      setError(isApiError(failure) ? failure.message : "保存失败");
-      return false;
-    } finally {
-      setBusyId(null);
-    }
-  };
-
-  const removeUser = async (u: ConsoleUserItem) => {
-    if (!window.confirm(`确定删除用户「${u.display_name}」（${u.username}）？其登录将立即失效。`)) return;
-    setBusyId(u.id);
-    try {
-      await api.deleteUser(u.id);
-      setMessage(`已删除用户 ${u.username}`);
-      await load();
-    } catch (failure) {
-      setError(isApiError(failure) ? failure.message : "删除失败");
-    } finally {
-      setBusyId(null);
-    }
+  const confirm = () => {
+    if (!pending) return;
+    const { user, action } = pending;
+    const remove = action === "delete";
+    void save(
+      () => remove ? api.deleteUser(user.id) : api.updateUser(user.id, { enabled: false }),
+      `已${remove ? "删除" : "停用"}用户 ${user.username}`,
+      () => changeReset(null),
+    );
   };
 
   return (
-    <div className="space-y-4">
+    <div className="flex min-w-0 flex-col gap-4">
       <PageHeader
-        eyebrow="ACCESS CONTROL"
         title="用户管理"
-        description="创建子用户并按功能授权（如仅开放「视频监控」给他人观看）。子用户为只读权限：不能执行远程命令、控制设备或修改系统设置；收回权限或停用后立即生效。"
-      />
-
-      {message ? <Banner tone="ok">{message}</Banner> : null}
-      {error ? <Banner tone="error">{error}</Banner> : null}
-
-      <Section
-        title="新建子用户"
-        icon={UserPlus}
-        hint="对方登录时在用户名一栏填写账号；管理员本人留空或填 admin 即可。"
-      >
-        <form onSubmit={submitCreate} className="space-y-3">
-          <div className="grid gap-3 sm:grid-cols-3">
-            <Field>
-              <FieldLabel htmlFor="nu-name" className="text-xs">登录用户名</FieldLabel>
-              <Input
-                id="nu-name"
-                value={newUsername}
-                onChange={(e) => setNewUsername(e.target.value)}
-                placeholder="如 zhangsan"
-                required
-                autoComplete="off"
-              />
-            </Field>
-            <Field>
-              <FieldLabel htmlFor="nu-disp" className="text-xs">显示名称（备注）</FieldLabel>
-              <Input
-                id="nu-disp"
-                value={newDisplay}
-                onChange={(e) => setNewDisplay(e.target.value)}
-                placeholder="如 张老师"
-                autoComplete="off"
-              />
-            </Field>
-            <Field>
-              <FieldLabel htmlFor="nu-pw" className="text-xs">初始密码（至少 10 位）</FieldLabel>
-              <Input
-                id="nu-pw"
-                type="text"
-                value={newPassword}
-                onChange={(e) => setNewPassword(e.target.value)}
-                placeholder="设置初始登录密码"
-                required
-                autoComplete="off"
-              />
-            </Field>
-          </div>
-          <div className="space-y-1.5">
-            <div className="flex items-center gap-2 text-xs text-muted-foreground">
-              <ShieldCheck className="size-3.5" />
-              开放功能（默认只开放视频监控）
-            </div>
-            <PermissionChecks value={newPerms} onChange={setNewPerms} />
-          </div>
-          <div className="flex flex-wrap gap-2">
-            <Button type="submit" disabled={creating || !newUsername.trim() || !newPassword}>
-              {creating ? <Spinner className="size-4" /> : <Plus className="size-4" />}
-              创建用户
+        description={query.data ? `共 ${users.length} 个子用户 · ${enabled} 个启用 · ${users.length - enabled} 个停用` : "管理子用户和只读权限"}
+        actions={
+          <>
+            <Button
+              variant="outline" className="min-h-11 lg:min-h-9" disabled={query.isFetching || busy}
+              onClick={() => void query.refetch()}
+            >
+              <RefreshCw data-icon="inline-start" className={cn(query.isFetching && "animate-spin")} />刷新
             </Button>
             <Button
-              type="button"
-              variant="outline"
-              size="sm"
-              onClick={() => setNewPerms(["dss"])}
+              aria-expanded={showCreate} disabled={busy} className="min-h-11 lg:min-h-9"
+              onClick={() => {
+                if (showCreate) closeCreate();
+                else { changeReset(null); setShowCreate(true); }
+              }}
             >
-              仅监控观看
+              {!showCreate && <Plus data-icon="inline-start" />}{showCreate ? "取消新建" : "新建用户"}
             </Button>
-          </div>
-        </form>
-      </Section>
-
-      <Section title={`已有子用户（${users.length}）`} icon={UsersRound} hint="修改权限后即时保存；停用或删除会让对方已登录的会话立即失效。">
-        {loading ? (
-          <div className="flex items-center gap-2 py-4 text-sm text-muted-foreground">
-            <Spinner className="size-4" /> 正在读取…
-          </div>
-        ) : users.length === 0 ? (
-          <p className="py-4 text-sm text-muted-foreground">还没有子用户。在上方创建一个并把用户名、密码发给需要观看监控的人即可。</p>
-        ) : (
-          <div className="space-y-3">
-            {users.map((u) => (
-              <div key={u.id} className="rounded-lg border border-border bg-background p-3.5">
-                <div className="flex flex-wrap items-center justify-between gap-3">
-                  <div className="min-w-0">
-                    <div className="flex items-center gap-2">
-                      <span className="text-sm font-semibold">{u.display_name}</span>
-                      <span className="font-mono text-xs text-muted-foreground">@{u.username}</span>
-                      <span
-                        className={cn(
-                          "rounded px-1.5 py-0.5 text-[10px] font-medium",
-                          u.enabled ? "bg-primary/10 text-primary" : "bg-muted text-muted-foreground",
-                        )}
-                      >
-                        {u.enabled ? "正常" : "已停用"}
-                      </span>
-                    </div>
+          </>
+        }
+      />
+      {query.isError ? (
+        <ErrorBlock
+          message={isApiError(query.error) ? query.error.message : "读取用户列表失败"}
+          retryable onRetry={() => void query.refetch()}
+        />
+      ) : null}
+      {error ? <Banner tone="error">{error}</Banner> : null}
+      {showCreate ? (
+        <Panel title="新建子用户" hint="子用户仅可访问授权的功能，不能控制设备、执行命令或修改系统设置。">
+          <form onSubmit={submitCreate}>
+            <FieldGroup className="gap-4">
+              <FieldGroup className="grid gap-3 sm:grid-cols-3">
+                <Field>
+                  <FieldLabel htmlFor="nu-name">登录用户名</FieldLabel>
+                  <Input id="nu-name" value={newUsername} disabled={busy} onChange={(e) => setNewUsername(e.target.value)} autoComplete="off" required className="h-11 lg:h-9" />
+                </Field>
+                <Field>
+                  <FieldLabel htmlFor="nu-disp">显示名称（选填）</FieldLabel>
+                  <Input id="nu-disp" value={newDisplay} disabled={busy} onChange={(e) => setNewDisplay(e.target.value)} placeholder="默认使用登录用户名" autoComplete="off" className="h-11 lg:h-9" />
+                </Field>
+                <Field>
+                  <FieldLabel htmlFor="nu-pw">初始密码（至少 10 位）</FieldLabel>
+                  <Input id="nu-pw" type="password" value={newPassword} disabled={busy} onChange={(e) => setNewPassword(e.target.value)} minLength={10} autoComplete="new-password" required className="h-11 lg:h-9" />
+                </Field>
+              </FieldGroup>
+              <PermissionChecks label="开放功能" value={newPerms} disabled={busy} onChange={setNewPerms} />
+              <div className="flex flex-wrap items-center justify-end gap-2">
+                <Button type="button" variant="outline" disabled={busy} onClick={() => setNewPerms(["dss"])} className="min-h-11 lg:min-h-9">仅监控观看</Button>
+                <Button type="submit" disabled={busy || !newUsername.trim() || newPassword.length < 10} className="min-h-11 lg:min-h-9">
+                  {busy ? <Spinner /> : <Plus data-icon="inline-start" />}创建用户
+                </Button>
+              </div>
+            </FieldGroup>
+          </form>
+        </Panel>
+      ) : null}
+      {query.isLoading ? <LoadingBlock label="正在读取用户…" /> : users.length ? (
+        <Panel title="子用户" hint="权限调整立即生效。停用或删除账号会结束现有登录。">
+          <ul className="divide-y divide-border">
+            {users.map((user) => (
+              <li key={user.id} className="flex min-w-0 flex-col gap-3 py-4 last:pb-0">
+                <div className="flex min-w-0 flex-wrap items-center justify-between gap-2">
+                  <div className="flex min-w-0 flex-wrap items-baseline gap-2 break-all">
+                    <span className="text-sm font-semibold">{user.display_name || user.username}</span>
+                    {user.display_name !== user.username && <span className="text-xs text-muted-foreground">@{user.username}</span>}
+                    <Button
+                      variant="ghost" size="sm" disabled={busy} aria-expanded={permissionTarget === user.id}
+                      onClick={() => setPermissionTarget(permissionTarget === user.id ? null : user.id)}
+                    >
+                      {permissionTarget === user.id ? "收起权限" : `权限 ${user.permissions.length} 项`}
+                    </Button>
                   </div>
-                  <div className="flex items-center gap-3">
-                    <label className="flex items-center gap-2 text-xs text-muted-foreground">
+                  <div className="flex min-w-0 flex-wrap items-center gap-2">
+                    <label className="mr-1 flex min-h-11 items-center gap-2 text-sm lg:min-h-9">
                       <Switch
-                        checked={u.enabled}
-                        disabled={busyId === u.id}
-                        onCheckedChange={(checked: boolean) =>
-                          void patchUser(u, { enabled: checked }, checked ? "已启用账号" : "已停用账号")
-                        }
-                      />
-                      启用
+                        aria-label={`启用 ${user.username}`} checked={user.enabled} disabled={busy}
+                        onCheckedChange={(checked) => {
+                          if (!checked) setPending({ user, action: "disable" });
+                          else void save(() => api.updateUser(user.id, { enabled: true }), `已启用 ${user.username}`);
+                        }}
+                      />启用
                     </label>
                     <Button
-                      size="sm"
-                      variant="outline"
-                      disabled={busyId === u.id}
-                      onClick={() => {
-                        setResetTarget(resetTarget === u.id ? null : u.id);
-                        setResetPassword("");
-                      }}
+                      size="sm" variant="outline" disabled={busy} aria-expanded={resetTarget === user.id}
+                      className="min-h-11 lg:min-h-9" onClick={() => changeReset(resetTarget === user.id ? null : user.id)}
                     >
-                      <KeyRound className="size-3.5" />
-                      重置密码
+                      <KeyRound data-icon="inline-start" />{resetTarget === user.id ? "取消重置" : "重置密码"}
                     </Button>
                     <Button
-                      size="sm"
-                      variant="ghost"
-                      className="text-destructive hover:text-destructive"
-                      disabled={busyId === u.id}
-                      onClick={() => void removeUser(u)}
+                      size="sm" variant="ghost" disabled={busy} aria-label={`删除用户 ${user.username}`}
+                      className="min-h-11 lg:min-h-9" onClick={() => setPending({ user, action: "delete" })}
                     >
-                      <Trash2 className="size-3.5" />
-                      删除
+                      <Trash2 data-icon="inline-start" />删除
                     </Button>
                   </div>
                 </div>
-
-                <div className="mt-3">
+                {permissionTarget === user.id ? (
                   <PermissionChecks
-                    value={u.permissions}
-                    disabled={busyId === u.id}
-                    onChange={(perms) => void patchUser(u, { permissions: perms }, `已更新 ${u.display_name} 的开放功能`)}
+                    label={`${user.username} 的开放功能`} value={user.permissions} disabled={busy}
+                    onChange={(permissions) => void save(() => api.updateUser(user.id, { permissions }), `已更新 ${user.username} 的权限`)}
                   />
-                </div>
-
-                {resetTarget === u.id ? (
+                ) : null}
+                {resetTarget === user.id ? (
                   <form
-                    className="mt-3 flex flex-wrap items-end gap-2 border-t border-border pt-3"
-                    onSubmit={async (e) => {
+                    className="flex min-w-0 flex-wrap items-end gap-2"
+                    onSubmit={(e) => {
                       e.preventDefault();
-                      const ok = await patchUser(u, { password: resetPassword }, "密码已重置，旧登录已失效");
-                      if (ok) {
-                        setResetTarget(null);
-                        setResetPassword("");
-                      }
+                      if (resetPassword.length < 10) return;
+                      void save(() => api.updateUser(user.id, { password: resetPassword }), "密码已重置，旧登录已失效", () => changeReset(null));
                     }}
                   >
-                    <div className="min-w-[200px] flex-1">
-                      <FieldLabel htmlFor={`rp-${u.id}`} className="mb-1 text-xs">新密码（至少 10 位）</FieldLabel>
-                      <Input
-                        id={`rp-${u.id}`}
-                        type="text"
-                        value={resetPassword}
-                        onChange={(e) => setResetPassword(e.target.value)}
-                        autoComplete="off"
-                        required
-                      />
-                    </div>
-                    <Button type="submit" size="sm" disabled={resetPassword.length < 10 || busyId === u.id}>
-                      确认重置
-                    </Button>
+                    <Field className="sm:w-80">
+                      <FieldLabel htmlFor={`rp-${user.id}`}>新密码（至少 10 位，重置后旧登录失效）</FieldLabel>
+                      <Input id={`rp-${user.id}`} type="password" minLength={10} disabled={busy} value={resetPassword} onChange={(e) => setResetPassword(e.target.value)} autoComplete="new-password" required className="h-11 lg:h-9" />
+                    </Field>
+                    <Button type="submit" disabled={busy || resetPassword.length < 10} className="min-h-11 lg:min-h-9">确认重置</Button>
                   </form>
                 ) : null}
-              </div>
+              </li>
             ))}
-          </div>
-        )}
-      </Section>
+          </ul>
+        </Panel>
+      ) : query.isError || showCreate ? null : (
+        <EmptyBlock icon={UsersRound} title="还没有子用户" description="使用「新建用户」分配只读权限。" />
+      )}
+      <ConfirmDialog
+        open={Boolean(pending)} onOpenChange={(open) => { if (!open && !busy) setPending(null); }}
+        title={pending?.action === "delete" ? "删除子用户？" : "停用子用户？"}
+        description={`账号「${pending?.user.username ?? ""}」的现有登录会立即失效。${pending?.action === "delete" ? "删除后无法恢复。" : "之后可以重新启用。"}`}
+        confirmLabel={pending?.action === "delete" ? "确认删除" : "确认停用"}
+        onConfirm={confirm} busy={busy}
+      />
     </div>
   );
 }

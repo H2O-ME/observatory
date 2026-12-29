@@ -2,7 +2,7 @@ import { useEffect, useMemo, useState } from "react";
 import { Link } from "react-router-dom";
 import { RotateCcw, Save } from "lucide-react";
 
-import { EmptyBlock } from "@/components/async-state";
+import { Banner, EmptyBlock } from "@/components/async-state";
 import { MetaChip } from "@/components/page-header";
 import { Panel } from "@/components/panel";
 import { Button, buttonVariants } from "@/components/ui/button";
@@ -137,25 +137,28 @@ export function GoFeaturePanel({
   return (
     <Panel
       title="Go 伴生受控端"
-      hint="逐个功能灰度：同一功能同一时刻只有一个执行者；全部留空 = 全部由 Python 版执行"
-      className="min-w-0"
-      actions={
-        <MetaChip tone={online ? "ok" : "default"} className="shrink-0">
-          {online ? "在线" : "离线"} v{companion.agent_version || "?"}
-        </MetaChip>
-      }
+      hint="按功能分别指定执行端。选择会暂存，保存归属后生效。"
+      bodyClassName="px-4 pt-1 pb-4 sm:px-6 sm:pb-6"
+      actions={<MetaChip tone={online ? "ok" : "default"}>{online ? "在线" : "离线"}</MetaChip>}
     >
-      <div className="min-w-0 space-y-4">
-        <p className="text-xs leading-relaxed text-muted-foreground">
-          伴生受控端 <span className="break-all font-mono">{companion.uid}</span>
-          {companion.transport ? ` · ${CARRIER_LABEL[companion.transport] ?? companion.transport}` : ""}
-          。切到 Go 的功能，之后的请求只下发给 Go，失败不会自动重放给 Python；Go 离线或能力未就绪时请求自动留在
-          Python 版。实时控制的归属一变，进行中的控制会话立即结束。
-        </p>
+      <div className="grid min-w-0 grid-cols-1 gap-4">
+        <div className="min-w-0">
+          <p className="tnum flex flex-wrap gap-x-4 gap-y-1 text-sm">
+            <span className="min-w-0 break-all font-mono">{companion.uid}</span>
+            <span>v{companion.agent_version || "?"}</span>
+            {companion.transport && <span>{CARRIER_LABEL[companion.transport] ?? companion.transport}</span>}
+          </p>
+          <p className="mt-2 text-sm leading-relaxed text-muted-foreground">
+            Go 离线或功能未就绪时，请求由 Python 处理。已发给 Go 的请求失败后不会在 Python 上重试。
+          </p>
+        </div>
+        <Banner tone="warn" title="切换实时控制归属会立即结束当前会话">
+          “全部回到 Python 版”会立即生效，不需要再点保存。
+        </Banner>
         {autoTakeover ? (
-          <div className="rounded-md border border-border bg-muted/50 px-3 py-2 text-xs leading-relaxed text-foreground">
-            Python 端当前{companion.python_state === "uninstalled" ? "已卸载" : "未运行（离线或链路中断）"}，Go 已自动接管截图、文件、实时控制、命令、更新与卸载等全部可用功能，整机按 Go 在线显示。如需重启/日志/系统信息也已自动发往 Go。
-          </div>
+          <Banner tone="info" title="Go 正在自动接管">
+            Python 端{companion.python_state === "uninstalled" ? "已卸载" : "未运行"}，当前可用的功能由 Go 端处理。下方显示的是配置归属。
+          </Banner>
         ) : null}
 
         <div className="grid min-w-0">
@@ -165,7 +168,7 @@ export function GoFeaturePanel({
             return (
               <div
                 key={feature.key}
-                className="grid min-w-0 gap-2 border-b border-border py-3 first:pt-0 last:border-b-0 last:pb-0 lg:grid-cols-[minmax(0,1fr)_auto] lg:items-center lg:gap-4"
+                className="grid min-w-0 gap-2 border-b border-border-soft py-4 first:pt-0 last:border-b-0 last:pb-0 sm:grid-cols-[minmax(0,1fr)_auto] sm:items-center sm:gap-4"
               >
                 <div className="min-w-0">
                   <p className="flex flex-wrap items-center gap-2 text-sm leading-snug font-medium text-foreground">
@@ -176,7 +179,8 @@ export function GoFeaturePanel({
                       </MetaChip>
                     ) : null}
                   </p>
-                  {feature.hint ? <p className="mt-0.5 text-xs leading-relaxed text-faint">{feature.hint}</p> : null}
+                  {feature.hint ? <p className="mt-1 text-sm leading-relaxed text-muted-foreground">{feature.hint}</p> : null}
+                  {!canGo && <p className="mt-1 text-xs text-muted-foreground">Go 端尚未就绪，暂不可选。</p>}
                 </div>
                 <OwnerSwitch
                   label={feature.label}
@@ -196,7 +200,7 @@ export function GoFeaturePanel({
           })}
         </div>
 
-        <div className="grid min-w-0 grid-cols-2 gap-2">
+        <div className="grid min-w-0 grid-cols-1 gap-2 sm:flex sm:flex-wrap sm:justify-end [&_button]:h-11 lg:[&_button]:h-9">
           <Button
             size="sm"
             variant="outline"

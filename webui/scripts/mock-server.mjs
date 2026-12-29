@@ -127,18 +127,25 @@ const COMMANDS = [
   { id: "cmd-9015", type: "control.grant", kind: "control.grant", status: "pending", payload: { ttl_s: 300 }, result: null, error: null, error_code: null, deadline_ms: 10_000, attempts: 0, created_at_ms: now() - 30_000, dispatched_at_ms: null, finished_at_ms: null },
 ];
 
-const AUDIT_ACTIONS = ["auth.login", "control.grant", "control.revoke", "device.create_command", "device.patch", "settings.patch", "updates.upload", "backup.retrieve", "install.token_created"];
-const AUDIT = Array.from({ length: 46 }, (_, i) => {
+// The action and device cycles are coprime so combined filters cover different devices.
+const AUDIT_ACTIONS = [
+  "auth.login", "control.grant", "control.revoke", "device.create_command",
+  "device.patch", "settings.patch", "updates.upload", "backup.retrieve",
+  "install.token_created", "settings.update", "device.update", "command.create",
+  "package.upload", "auth.login_failed", "files.op", "auth.login", "device.create_command",
+];
+// Login, device commands and each individual device have more than one 50-row page.
+const AUDIT = Array.from({ length: 457 }, (_, i) => {
   const d = DEVICES[i % DEVICES.length];
   return {
     id: 800 - i,
-    ts_ms: now() - i * 1_500_000 - 120_000,
+    ts_ms: BOOT_MS - i * 1_500_000 - 120_000,
     actor: i % 5 === 0 ? "system" : "operator",
     action: AUDIT_ACTIONS[i % AUDIT_ACTIONS.length],
     device_uid: d.uid,
     device_name: d.name,
-    ip: i % 5 === 0 ? "—" : "203.0.113.7",
-    detail: { via: i % 2 ? "console" : "api", ttl_s: 300 },
+    ip: i % 5 === 0 ? "" : "203.0.113.7",
+    detail: i % 7 === 6 ? {} : { via: i % 2 ? "console" : "api", request_id: `audit-${800 - i}` },
   };
 });
 
@@ -220,40 +227,6 @@ function svgFrame(uid, w, h) {
 </svg>`;
 }
 
-// -------------------------------------------------------------------- files ---
-const FILE_TREE = {
-  "C:\\": [
-    { name: "Users", is_dir: true }, { name: "Program Files", is_dir: true },
-    { name: "Windows", is_dir: true }, { name: "pagefile.sys", is_dir: false, size: 8_589_934_592 },
-    { name: "bootmgr", is_dir: false, size: 408_768 },
-  ],
-  "C:\\Users": [{ name: "operator", is_dir: true }, { name: "Public", is_dir: true }],
-  "C:\\Users\\operator": [
-    { name: "Documents", is_dir: true }, { name: "Downloads", is_dir: true },
-    { name: "report-q3.docx", is_dir: false, size: 1_204_224 }, { name: "notes.txt", is_dir: false, size: 2_410 },
-  ],
-};
-
-function fileListFor(p) {
-  const driveEntries = [
-    { name: "C:", path: "C:\\", is_dir: true, size: 0, device_time_ms: now(), hidden: false, drive: "C:", free: 128_849_018_880, filesystem: "NTFS" },
-    { name: "D:", path: "D:\\", is_dir: true, size: 0, device_time_ms: now(), hidden: false, drive: "D:", free: 51_539_607_552, filesystem: "NTFS" },
-  ];
-  if (!p || p === "" || p === "drives") {
-    return { path: "", parent: null, entries: [], drives: driveEntries, truncated: false, server_time_ms: now() };
-  }
-  const norm = p.endsWith("\\") && p.length > 3 ? p : p;
-  const rows = FILE_TREE[norm] ?? FILE_TREE[`${norm}\\`] ?? [];
-  const entries = rows.map((r) => ({
-    name: r.name,
-    path: norm.endsWith("\\") ? norm + r.name : `${norm}\\${r.name}`,
-    is_dir: r.is_dir, size: r.size ?? 0, device_time_ms: now() - 86_400_000, hidden: false,
-    drive: "", free: 0, filesystem: "",
-  }));
-  const parent = norm.includes("\\") && norm.length > 3 ? norm.replace(/\\[^\\]+\\?$/, "") || null : null;
-  return { path: norm, parent: norm === "C:\\" ? "" : parent, entries, drives: [], truncated: false, server_time_ms: now() };
-}
-
 // -------------------------------------------------------------------- token ---
 const TOKENS = new Set();
 const INSTALL_TOKENS = [
@@ -323,17 +296,6 @@ const routes = [
     json(res, 200, env({ from_ms: from, to_ms: to, bucket_ms: bucket, buckets, total_frames: list.length }));
   }],
 
-  ["GET", /^\/api\/v1\/devices\/([^/]+)\/files$/, (req, res, m) => {
-    const p = new URL(req.url, "http://x").searchParams.get("path") ?? "";
-    json(res, 200, env(fileListFor(p)));
-  }],
-  ["POST", /^\/api\/v1\/devices\/([^/]+)\/files\/op$/, (req, res) => json(res, 200, env({ ok: true, op: "op", data: {}, error: null, elapsed_ms: 42 }))],
-  ["GET", /^\/api\/v1\/devices\/([^/]+)\/files\/raw$/, (req, res) => {
-    res.writeHead(200, { "Content-Type": "application/octet-stream", "X-File-Size": "2410", "X-Chunk-Offset": "0", "X-Eof": "1" });
-    res.end("mock file content: observatory\n");
-  }],
-  ["PUT", /^\/api\/v1\/devices\/([^/]+)\/files\/raw$/, (req, res) => json(res, 200, env({ ok: true, op: "write", data: {}, error: null, elapsed_ms: 88 }))],
-
   ["POST", /^\/api\/v1\/devices\/([^/]+)\/control$/, (req, res, m) => json(res, 200, env({
     token: `ctl-${m[1]}`, expires_at_ms: now() + 300_000, fps: 8, quality: 70, ws_path: `/api/v1/devices/${m[1]}/live`, ws_bases: [], server_time_ms: now(),
   }))],
@@ -371,7 +333,11 @@ const routes = [
   ["GET", /^\/api\/v1\/audit$/, (req, res) => {
     const q = new URL(req.url, "http://x").searchParams;
     const limit = Number(q.get("limit") ?? 20), offset = Number(q.get("offset") ?? 0);
-    json(res, 200, env({ entries: AUDIT.slice(offset, offset + limit), total: AUDIT.length }));
+    const action = q.get("action"), deviceUid = q.get("device_uid");
+    const matches = AUDIT.filter((entry) =>
+      (!action || entry.action === action) && (!deviceUid || entry.device_uid === deviceUid)
+    );
+    json(res, 200, env({ entries: matches.slice(offset, offset + limit), total: matches.length, server_time_ms: now() }));
   }],
 
   ["GET", /^\/api\/v1\/health$/, (req, res) => json(res, 200, { ok: true, product: "observatory", version: VERSION, server_time_ms: now(), uptime_s: Math.floor((now() - BOOT_MS) / 1000), carriers: { ws: 3, poll: 1 } })],
@@ -415,11 +381,28 @@ const routes = [
   }],
 ];
 
+import { previewData } from "./preview-data.mjs";
+import { createPreviewFiles } from "./preview-files.mjs";
+import { createPreviewRecordings } from "./preview-recordings.mjs";
+
+const previewSettings = Object.create(null);
+const recordings = createPreviewRecordings(now);
+const previewFiles = createPreviewFiles({ now, devices: DEVICES, json, env });
+
 http.createServer((req, res) => {
   const url = new URL(req.url, "http://localhost");
   const pathname = url.pathname;
 
   if (pathname.startsWith("/api/")) {
+    // PUT /files/raw is streamed by preview-files: never buffer binary uploads.
+    if (req.method === "PUT" && /^\/api\/v1\/devices\/[^/]+\/files\/raw$/.test(pathname)) {
+      try {
+        if (previewFiles(req, res, url)) return;
+      } catch (error) {
+        console.error(`[mock] raw upload failed for ${pathname}:`, error);
+        return json(res, 500, { code: "INTERNAL", message: "本地预览文件上传失败" });
+      }
+    }
     // Collect JSON bodies so PATCH/POST handlers can read them.
     const chunks = [];
     req.on("data", (c) => chunks.push(c));
@@ -431,24 +414,44 @@ http.createServer((req, res) => {
       if (pathname.endsWith("/ws") || pathname.includes("/live")) {
         return json(res, 400, { code: "UNSUPPORTED", message: "mock: websocket not implemented" });
       }
-      for (const [method, pattern, handler] of routes) {
-        if (req.method !== method) continue;
-        const m = pathname.match(pattern);
-        if (m) {
-          try {
-            return handler(req, res, m);
-          } catch (error) {
-            console.error(`[mock] handler failed for ${req.method} ${pathname}:`, error);
-            return json(res, 500, { code: "INTERNAL", message: `mock handler error: ${error}` });
+      try {
+        // Simulated edits stay in memory; never mirror secrets back into the UI.
+        const patch = pathname === "/api/v1/settings" && req.method === "PATCH";
+        const recordRoute = pathname.startsWith("/api/v1/dss/record/");
+        if (recordRoute && recordings.handle(req, res, url, json, env)) return;
+        if (previewFiles(req, res, url)) return;
+        const previewEnv = (data) => {
+          if (recordRoute && (data.tasks || data.files)) recordings.snapshot(data);
+          if (data.specs && data.values) {
+            if (patch) {
+              for (const [key, value] of Object.entries(body?.values ?? {})) {
+                const spec = data.specs[key];
+                if (Object.hasOwn(data.specs, key) && !spec.secret) previewSettings[key] = value;
+              }
+              data.pushed_to = 0;
+            }
+            Object.assign(data.values, previewSettings);
           }
+          if (data.settings) Object.assign(data.settings, previewSettings);
+          return env(data);
+        };
+        const request = patch ? { method: "GET", url: req.url } : req;
+        if (previewData(request, res, { json, env: previewEnv, now, devices: DEVICES })) return;
+        for (const [method, pattern, handler] of routes) {
+          if (req.method !== method) continue;
+          const match = pathname.match(pattern);
+          if (match) return handler(req, res, match);
         }
+        json(res, 404, { code: "BAD_REQUEST", message: "本地预览仅提供演示数据，不连接实际服务。" });
+      } catch (error) {
+        console.error(`[mock] handler failed for ${req.method} ${pathname}:`, error);
+        json(res, 500, { code: "INTERNAL", message: "演示数据加载失败" });
       }
-      json(res, 404, { code: "BAD_REQUEST", message: `mock: no route for ${req.method} ${pathname}` });
     });
     return;
   }
 
   serveStatic(req, res, pathname === "/" ? "/index.html" : pathname);
-}).listen(PORT, () => {
+}).listen(PORT, "127.0.0.1", () => {
   console.log(`[mock] observatory console on http://127.0.0.1:${PORT}  (dist: ${DIST})`);
 });

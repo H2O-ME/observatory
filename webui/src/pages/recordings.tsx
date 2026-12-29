@@ -1,27 +1,23 @@
-import { Suspense, lazy, useCallback, useEffect, useMemo, useState } from "react";
-import {
-  CalendarClock,
-  Cctv,
-  Circle,
-  Clock3,
-  Download,
-  HardDrive,
-  Play,
-  RefreshCw,
-  Search,
-  Square,
-  Trash2,
-  X,
-} from "lucide-react";
+import { Suspense, lazy, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { ArrowLeft, RefreshCw, X } from "lucide-react";
 
-import { EmptyBlock, ErrorBlock, LoadingBlock } from "@/components/async-state";
+import { Banner, EmptyBlock, ErrorBlock, LoadingBlock, Pager } from "@/components/async-state";
+import { ConfirmDialog } from "@/components/confirm-dialog";
 import { DssCampus2D } from "@/components/dss-campus-2d";
-import { WebDavSettings } from "@/components/dss-record-panel";
+import { DssChannelGrid, DssChannelToolbar, WebDavSettings } from "@/components/dss-record-panel";
 import { PageHeader } from "@/components/page-header";
-import { Button } from "@/components/ui/button";
+import { Panel } from "@/components/panel";
+import { Button, buttonVariants } from "@/components/ui/button";
+import { Field, FieldDescription, FieldError, FieldGroup, FieldLabel, FieldLegend, FieldSet } from "@/components/ui/field";
+import { Input } from "@/components/ui/input";
+import { Separator } from "@/components/ui/separator";
+import { Switch } from "@/components/ui/switch";
+import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import { Select, SelectContent, SelectGroup, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { useViewport } from "@/hooks/use-viewport";
 import { cn } from "@/lib/utils";
-import { FLOOR_LABELS, SEGMENTS, buildFloorGroups, shortCamName, type DssCamLike } from "@/lib/dss-campus";
+import { buildFloorGroups, shortCamName, type DssCamLike } from "@/lib/dss-campus";
 import { useAuth } from "@/store/auth";
 import { serverNow } from "@/store/clock";
 
@@ -99,16 +95,16 @@ interface StorageInfo {
 }
 
 const QUALITY_OPTIONS = [
-  { key: "720p", label: "720p 省空间", hint: "约 0.28 GB/小时" },
-  { key: "1080p", label: "1080p 高清", hint: "约 0.62 GB/小时" },
+  { key: "720p", label: "720p 省空间" },
+  { key: "1080p", label: "1080p 高清" },
 ] as const;
 
 const DURATION_PRESETS: Array<{ key: string; label: string; seconds: number | null }> = [
-  { key: "open", label: "不限时长", seconds: null },
+  { key: "open", label: "不限时", seconds: null },
   { key: "30m", label: "30 分钟", seconds: 1800 },
   { key: "1h", label: "1 小时", seconds: 3600 },
   { key: "2h", label: "2 小时", seconds: 7200 },
-  { key: "custom", label: "自定义…", seconds: null },
+  { key: "custom", label: "自定义", seconds: null },
 ];
 
 function fmtSize(n: number): string {
@@ -157,15 +153,132 @@ function toLocalInputValue(ms: number): string {
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
 }
 
+function scheduleIssue(start: number | null, now: number | null) {
+  if (start === null) return "";
+  if (!Number.isFinite(start)) return "请选择预约时间";
+  if (now === null) return "正在同步服务器时间，请稍后再试";
+  if (start <= now) return "预约时间已过去，请选择之后的时间";
+  if (start > now + 30 * 86400_000) return "最多提前 30 天预约";
+  return "";
+}
+
+function RecordingChoice({ label, options, value, onChange }: {
+  label: string;
+  options: ReadonlyArray<{ key: string; label: string }>;
+  value: string;
+  onChange: (next: string) => void;
+}) {
+  return (
+    <FieldSet className="gap-2">
+      <FieldLegend variant="label">{label}</FieldLegend>
+      <ToggleGroup aria-label={label} value={[value]} onValueChange={([next]) => { if (next) onChange(next); }}>
+        {options.map((option) => (
+          <ToggleGroupItem key={option.key} value={option.key}>{option.label}</ToggleGroupItem>
+        ))}
+      </ToggleGroup>
+    </FieldSet>
+  );
+}
+
+const TASK_FILTERS = [
+  { value: "", label: "全部任务" },
+  { value: "recording", label: "录制中" },
+  { value: "scheduled", label: "预约中" },
+  { value: "synthesizing", label: "合成中" },
+  { value: "done", label: "已完成" },
+  { value: "error", label: "录制失败" },
+];
+const FILE_FILTERS = [
+  { value: "", label: "全部文件" },
+  { value: "complete", label: "已完成" },
+  { value: "recording", label: "录制中" },
+  { value: "uploading", label: "上传中" },
+  { value: "queued", label: "排队上传" },
+  { value: "webdav", label: "WebDAV" },
+];
+const FILE_PAGE_SIZE = 24;
+const fileColumns = "xl:grid xl:grid-cols-[minmax(0,1fr)_10.5rem_6rem_7rem] xl:items-center xl:gap-x-4";
+const fileRow = "content-inset grid min-w-0 grid-cols-1 items-center gap-2 sm:grid-cols-[minmax(0,1fr)_12rem] sm:gap-x-4";
+
+function fileStatus(file: RecordFile) {
+  if (!file.complete) return "录制中";
+  if (file.upload_state === "uploading") return `上传中 ${file.upload_percent ?? 0}%`;
+  if (file.upload_state === "queued") return "排队上传";
+  return file.webdav ? "WebDAV" : "本地";
+}
+
+function FileDownload({ name }: { name: string }) {
+  return (
+    <a href={`/api/v1/dss/record/files/${encodeURIComponent(name)}?download=1`} download={name}
+      className={cn(buttonVariants({ variant: "outline", size: "sm" }), "tap-target no-underline")}>
+      下载
+    </a>
+  );
+}
+
+const panelBody = "grid min-w-0 grid-cols-1 gap-4 p-4";
+const jumpTarget = "min-w-0 scroll-mt-14 outline-none sm:scroll-mt-4";
+
+function jumpTo(id: string) {
+  const target = document.getElementById(id);
+  target?.focus({ preventScroll: true });
+  target?.scrollIntoView({ block: "start" });
+}
+
+function taskStatus(task: RecordTask) {
+  if (task.running) return task.scheduled ? "scheduled" : "recording";
+  if (task.state === "error") return "error";
+  return (task.pending_segments ?? 0) > 0 ? "synthesizing" : "done";
+}
+
+const noFilter = "";
+
+function RecordingFilters({ kind, filter, onChange }: {
+  kind: "任务" | "文件";
+  filter: string;
+  onChange: (filter: string) => void;
+}) {
+  const options = kind === "任务" ? TASK_FILTERS : FILE_FILTERS;
+  return (
+    <Select<string> items={options} value={filter} onValueChange={(status) => onChange(status ?? noFilter)}>
+      <SelectTrigger aria-label={`按${kind}状态筛选`} className="w-32">
+        <SelectValue />
+      </SelectTrigger>
+      <SelectContent align="start" alignItemWithTrigger={false}>
+        <SelectGroup>
+          {options.map((option) => (
+            <SelectItem key={option.value} value={option.value} className="min-h-11 lg:min-h-8">{option.label}</SelectItem>
+          ))}
+        </SelectGroup>
+      </SelectContent>
+    </Select>
+  );
+}
+
+type Workspace = "tasks" | "files" | "create" | "settings";
+
+type RowAction =
+  | { kind: "stop" | "dismiss"; task: RecordTask; name: string }
+  | { kind: "remove"; name: string };
+
 export function RecordingsPage() {
   const isAdmin = useAuth((s) => s.role === "admin");
   const viewport = useViewport();
   const isWatch = viewport === "watch";
+  const [workspace, setWorkspace] = useState<Workspace>("tasks");
+  const [visitedSettings, setVisitedSettings] = useState(false);
   const [cameras, setCameras] = useState<DssCamLike[]>([]);
   const [camError, setCamError] = useState<string | null>(null);
   const [camLoading, setCamLoading] = useState(true);
   const [selected, setSelected] = useState<Set<string>>(new Set());
-  const [query, setQuery] = useState("");
+  const [onlySelected, setOnlySelected] = useState(false);
+  const [step, setStep] = useState<"channels" | "settings">("channels");
+  const changeStep = (next: typeof step) => {
+    setStep(next);
+    setMsg(null);
+    setErrMsg(null);
+    requestAnimationFrame(() => jumpTo("recording-create"));
+  };
   const [viewMode, setViewMode] = useState<RecordViewMode>(() => defaultRecordView(isWatch));
   const [selectedSeg, setSelectedSeg] = useState<number | null>(null);
   const [selectedFloor, setSelectedFloor] = useState<number | null>(null);
@@ -179,91 +292,130 @@ export function RecordingsPage() {
       /* ignore */
     }
   };
-
   useEffect(() => {
     if (isWatch && viewMode === "campus3d") setViewMode("campus2d");
   }, [isWatch, viewMode]);
 
   const handleSelectFloor = useCallback((segIndex: number, floor: number) => {
-    if (segIndex < 0 || floor < 0) {
-      if (segIndex >= 0) {
-        setSelectedSeg(segIndex);
-        setSelectedFloor(null);
-      } else {
-        setSelectedSeg(null);
-        setSelectedFloor(null);
-      }
-      return;
-    }
-    setSelectedSeg(segIndex);
-    setSelectedFloor(floor);
+    setSelectedSeg(segIndex < 0 ? null : segIndex);
+    setSelectedFloor(segIndex < 0 || floor < 0 ? null : floor);
   }, []);
   const [quality, setQuality] = useState<string>("720p");
-  const [withAudio, setWithAudio] = useState(true);
+  const [audioEnabled, setAudioEnabled] = useState(true);
+  const withAudio = !isWatch && audioEnabled;
   const [durationKey, setDurationKey] = useState("open");
   const [customMinutes, setCustomMinutes] = useState("60");
   const [scheduled, setScheduled] = useState(false);
-  const [startAtLocal, setStartAtLocal] = useState(() => toLocalInputValue((serverNow() ?? new Date().getTime()) + 5 * 60 * 1000));
+  const [startAtLocal, setStartAtLocal] = useState("");
+  const chooseStart = (mode: string) => {
+    const now = serverNow();
+    if (mode === "scheduled" && !startAtLocal && now != null) {
+      setStartAtLocal(toLocalInputValue(now + 5 * 60_000));
+    }
+    setScheduled(mode === "scheduled");
+  };
   const [tasks, setTasks] = useState<RecordTask[]>([]);
   const [files, setFiles] = useState<RecordFile[]>([]);
   const [storage, setStorage] = useState<StorageInfo | null>(null);
   const [msg, setMsg] = useState<string | null>(null);
   const [errMsg, setErrMsg] = useState<string | null>(null);
   const [starting, setStarting] = useState(false);
-  const [playSrc, setPlaySrc] = useState<string | null>(null);
-  const [playName, setPlayName] = useState<string>("");
+  const [taskError, setTaskError] = useState<string | null>(null);
+  const [fileError, setFileError] = useState<string | null>(null);
+  const [statusLoading, setStatusLoading] = useState(true);
+  const [refreshing, setRefreshing] = useState(false);
+  const [taskFilter, setTaskFilter] = useState(noFilter);
+  const [fileFilter, setFileFilter] = useState(noFilter);
+  const [expandedTask, setExpandedTask] = useState<string | null>(null);
+  const [expandedFile, setExpandedFile] = useState<string | null>(null);
+  const [fileOffset, setFileOffset] = useState(0);
+  const [playName, setPlayName] = useState("");
+  const [playError, setPlayError] = useState(false);
+  const playOrigin = useRef<{ button: HTMLElement; main: HTMLElement | null; top: number } | null>(null);
+  const fileListRef = useRef<HTMLUListElement | null>(null);
+  const [pageSize, setPageSize] = useState(FILE_PAGE_SIZE);
+  const [action, setAction] = useState<RowAction | null>(null);
+  const [actionBusy, setActionBusy] = useState(false);
+  const [actionError, setActionError] = useState("");
+  const cameraRequest = useRef<AbortController | null>(null);
+  const statusRequest = useRef<AbortController | null>(null);
 
   const loadCameras = useCallback(async () => {
+    cameraRequest.current?.abort();
+    const ctrl = new AbortController();
+    cameraRequest.current = ctrl;
+    const timer = window.setTimeout(() => ctrl.abort(), 15000);
     setCamLoading(true);
+    setCamError(null);
     try {
-      const ctrl = new AbortController();
-      const timer = window.setTimeout(() => ctrl.abort(), 15000);
       const r = await fetch("/api/v1/dss/cameras", { credentials: "include", signal: ctrl.signal });
-      window.clearTimeout(timer);
       const j = await r.json().catch(() => null);
       if (!r.ok || !Array.isArray(j?.data?.cameras)) {
         throw new Error(j?.message || `通道列表获取失败（${r.status}）`);
       }
-      setCameras(j.data.cameras as DssCamLike[]);
-      setCamError(null);
+      if (cameraRequest.current === ctrl) setCameras(j.data.cameras as DssCamLike[]);
     } catch (e) {
-      setCamError(e instanceof Error ? e.message : "通道列表加载失败");
+      if (cameraRequest.current === ctrl) setCamError(ctrl.signal.aborted ? "通道读取超时" : e instanceof Error ? e.message : "通道列表加载失败");
     } finally {
-      setCamLoading(false);
+      window.clearTimeout(timer);
+      if (cameraRequest.current === ctrl) setCamLoading(false);
     }
   }, []);
 
-  const refresh = useCallback(async () => {
-    try {
-      const [rt, rf] = await Promise.all([
-        fetch("/api/v1/dss/record/tasks", { credentials: "include" }),
-        fetch("/api/v1/dss/record/files", { credentials: "include" }),
-      ]);
-      const jt = await rt.json().catch(() => null);
-      const jf = await rf.json().catch(() => null);
-      if (jt?.data) {
-        setTasks(Array.isArray(jt.data.tasks) ? jt.data.tasks : []);
-        if (jt.data.storage) setStorage(jt.data.storage as StorageInfo);
+  // A failed files request must not hide a valid task update (or vice versa).
+  const refresh = useCallback(async (poll = false) => {
+    if (poll && statusRequest.current) return;
+    statusRequest.current?.abort();
+    const ctrl = new AbortController();
+    statusRequest.current = ctrl;
+    const timer = window.setTimeout(() => ctrl.abort(), 15000);
+    if (!poll) setRefreshing(true);
+    const read = async (key: "tasks" | "files") => {
+      const setError = key === "tasks" ? setTaskError : setFileError;
+      const label = key === "tasks" ? "录制任务" : "录像文件";
+      try {
+        const response = await fetch(`/api/v1/dss/record/${key}`, { credentials: "include", signal: ctrl.signal });
+        const body = await response.json().catch(() => null);
+        if (statusRequest.current !== ctrl) return;
+        if (!response.ok || !Array.isArray(body?.data?.[key])) {
+          setError(body?.message || `${label}读取失败（${response.status}）`);
+          return;
+        }
+        if (key === "tasks") {
+          setTasks(body.data.tasks);
+          if (body.data.storage) setStorage(body.data.storage);
+        } else setFiles(body.data.files);
+        setError(null);
+      } catch {
+        if (statusRequest.current === ctrl) setError(`${label}读取${ctrl.signal.aborted ? "超时" : "失败，请检查网络"}`);
       }
-      if (jf?.data) setFiles(Array.isArray(jf.data.files) ? jf.data.files : []);
-    } catch {
-      setErrMsg("读取录制状态失败，请确认网络已连接");
+    };
+    await Promise.all([read("tasks"), read("files")]);
+    window.clearTimeout(timer);
+    if (statusRequest.current === ctrl) {
+      statusRequest.current = null;
+      setRefreshing(false);
+      setStatusLoading(false);
     }
   }, []);
 
   useEffect(() => {
     void loadCameras();
     void refresh();
-    const t = window.setInterval(() => void refresh(), 5000);
-    return () => window.clearInterval(t);
+    const t = window.setInterval(() => void refresh(true), 5000);
+    return () => {
+      window.clearInterval(t);
+      cameraRequest.current?.abort();
+      cameraRequest.current = null;
+      statusRequest.current?.abort();
+      statusRequest.current = null;
+    };
   }, [loadCameras, refresh]);
 
+  const cameraMap = useMemo(() => new Map(cameras.map((cam) => [cam.id, cam])), [cameras]);
   const runningMap = useMemo(() => new Map(tasks.filter((t) => t.running).map((t) => [t.cid, t])), [tasks]);
-
+  const busyCams = useMemo(() => new Set(runningMap.keys()), [runningMap]);
   const { groups: floorGroups, unmapped } = useMemo(() => buildFloorGroups(cameras), [cameras]);
-  const floorGroup = (seg: number, floor: number) => floorGroups.get(`${SEGMENTS[seg].prefix}${FLOOR_LABELS[floor - 1]}`);
-  const activeFloorGroup = selectedSeg !== null && selectedFloor !== null ? floorGroup(selectedSeg, selectedFloor) : undefined;
-  const busyCams = useMemo(() => new Set(tasks.filter((t) => t.running).map((t) => t.cid)), [tasks]);
 
   const toggleCam = useCallback((id: string) => {
     setSelected((prev) => {
@@ -273,7 +425,6 @@ export function RecordingsPage() {
       return next;
     });
   }, []);
-
   const toggleMany = useCallback((ids: string[]) => {
     setSelected((prev) => {
       const next = new Set(prev);
@@ -286,35 +437,40 @@ export function RecordingsPage() {
     });
   }, []);
 
-  const searchHits = useMemo(() => {
-    const q = query.trim();
-    if (!q) return null;
-    return cameras.filter((c) => shortCamName(c).includes(q) || c.id.includes(q) || (c.org || "").includes(q));
-  }, [cameras, query]);
-
-  const durationS: number | null = useMemo(() => {
+  const selectedCameras = useMemo(() => cameras.filter((cam) => selected.has(cam.id)), [cameras, selected]);
+  const chosen = useMemo(() => [...selected].map((id) => {
+    const cam = cameraMap.get(id);
+    return { id, name: cam ? shortCamName(cam) : "已失效的机位", missing: !cam };
+  }), [selected, cameraMap]);
+  const conflicts = chosen.filter((cam) => cam.missing || busyCams.has(cam.id));
+  const removeConflicts = () => {
+    setSelected(new Set(chosen.filter((cam) => !cam.missing && !busyCams.has(cam.id)).map((cam) => cam.id)));
+  };
+  const durationS = useMemo(() => {
     if (durationKey === "custom") {
       const m = Number(customMinutes);
-      return Number.isFinite(m) && m > 0 ? Math.round(m * 60) : null;
+      return Number.isInteger(m) && m >= 1 && m <= 10080 ? m * 60 : null;
     }
     return DURATION_PRESETS.find((p) => p.key === durationKey)?.seconds ?? null;
   }, [durationKey, customMinutes]);
-
-  const estimate = estimateBytes(quality, durationS, withAudio, storage?.profiles);
-  const freeBytes = storage?.free_bytes ?? 0;
-  const diskWarn = estimate != null && freeBytes > 0 && estimate > freeBytes;
-
-  const startAtMs = useMemo(() => {
-    if (!scheduled) return null;
-    const t = new Date(startAtLocal).getTime();
-    return Number.isFinite(t) ? t : null;
-  }, [scheduled, startAtLocal]);
-
+  const invalidDuration = durationKey === "custom" && durationS == null;
+  const estimate = estimateBytes(quality, durationS ?? 3600, withAudio, storage?.profiles);
+  const totalEstimate = estimate != null ? estimate * selected.size : null;
+  const diskWarn = !invalidDuration && durationS != null && totalEstimate != null && storage && totalEstimate > storage.free_bytes;
+  const startAtMs = scheduled ? new Date(startAtLocal).getTime() : null;
   const nowMs = serverNow();
-  const canStart = selected.size > 0 && !starting && (!scheduled || (startAtMs != null && nowMs != null && startAtMs > nowMs - 60_000));
+  const scheduleError = scheduleIssue(startAtMs, nowMs);
+  const startTime = startAtMs ?? nowMs;
+  const endTime = startTime != null && !scheduleError && durationS ? startTime + durationS * 1000 : null;
+  const canStart = selected.size > 0 && !conflicts.length && !starting && !invalidDuration && !scheduleError;
 
   const start = async () => {
     if (!canStart) return;
+    const issue = scheduleIssue(startAtMs, serverNow());
+    if (issue) {
+      setErrMsg(issue);
+      return;
+    }
     setStarting(true);
     setMsg(null);
     setErrMsg(null);
@@ -333,717 +489,608 @@ export function RecordingsPage() {
         body: JSON.stringify(body),
       });
       const j = await r.json().catch(() => null);
-      if (!r.ok) {
+      if (!r.ok || !j?.data) {
         setErrMsg(j?.message || `启动失败（${r.status}）`);
         return;
       }
-      const started = (j?.data?.tasks || []) as RecordTask[];
-      const errors = (j?.data?.errors || []) as Array<{ label: string; message: string }>;
-      const when = scheduled ? `将于 ${fmtTime(startAtMs ?? serverNow() ?? new Date().getTime())} 开始` : "已开始";
-      let text = `已提交 ${started.length} 路录制（${when}），关闭网页仍继续。`;
-      if (errors.length) text += ` ${errors.length} 路失败：${errors.map((e) => `${e.label}：${e.message}`).join("；")}`;
-      setMsg(text);
-      if (errors.length && started.length === 0) setErrMsg(errors.map((e) => e.message).join("；"));
+      const started = (j.data.tasks || []) as RecordTask[];
+      const errors = (j.data.errors || []) as Array<{ label: string; message: string }>;
+      if (started.length) {
+        const accepted = new Set(started.map((task) => task.cid));
+        setSelected((prior) => new Set([...prior].filter((id) => !accepted.has(id))));
+        setMsg(scheduled ? `${started.length} 路已预约，${fmtTime(startAtMs ?? 0)} 开始。` : `已提交 ${started.length} 路录制。`);
+      }
+      if (errors.length) {
+        setErrMsg(`${errors.length} 路未提交：${errors.map((e) => `${e.label}：${e.message}`).join("；")}`);
+      } else if (started.length === selected.size) {
+        setStep("channels");
+        setOnlySelected(false);
+        setScheduled(false);
+        setStartAtLocal("");
+        setTaskFilter(noFilter);
+        setWorkspace((current) => current === "create" ? "tasks" : current);
+        requestAnimationFrame(() => jumpTo("recording-tasks"));
+      } else {
+        setErrMsg("未收到完整的录制结果，请先刷新任务列表确认状态。");
+      }
       void refresh();
     } catch {
-      setErrMsg("启动录制请求失败，请检查网络后重试");
+      setErrMsg("提交结果未知，请先刷新任务列表确认状态。");
     } finally {
       setStarting(false);
     }
   };
 
-  const stop = async (cid: string) => {
-    try {
-      await fetch(`/api/v1/dss/record/stop?cid=${encodeURIComponent(cid)}`, { method: "POST", credentials: "include" });
-    } catch {
-      setErrMsg("停止录制请求失败");
+  const activeWorkspace = !isAdmin && workspace === "settings" ? "tasks" : workspace;
+  const switchWorkspace = (next: unknown) => {
+    if (next !== "tasks" && next !== "files" && next !== "create" && next !== "settings") return;
+    if (next === "settings") {
+      if (!isAdmin) return;
+      setVisitedSettings(true);
     }
-    void refresh();
+    if (next === activeWorkspace) return;
+    if (next === "create" && step === "channels") {
+      setMsg(null);
+      setErrMsg(null);
+    }
+    setPlayName("");
+    playOrigin.current = null;
+    setWorkspace(next);
   };
 
-  const dismiss = async (cid: string) => {
-    try {
-      await fetch(`/api/v1/dss/record/dismiss?cid=${encodeURIComponent(cid)}`, { method: "POST", credentials: "include" });
-    } catch {
-      setErrMsg("清除已完成记录失败");
-    }
-    void refresh();
+  const openTasks = () => {
+    setTaskFilter(noFilter);
+    switchWorkspace("tasks");
+    requestAnimationFrame(() => jumpTo("recording-tasks"));
   };
 
-  const remove = async (name: string) => {
-    try {
-      await fetch(`/api/v1/dss/record/files/${encodeURIComponent(name)}`, { method: "DELETE", credentials: "include" });
-    } catch {
-      setErrMsg("删除录像请求失败");
-    }
-    if (playSrc && playSrc.includes(name)) {
-      setPlaySrc(null);
-      setPlayName("");
-    }
-    void refresh();
+  const play = (name: string, button: HTMLElement) => {
+    const main = isWatch ? null : button.closest("main");
+    playOrigin.current = { button, main, top: main?.scrollTop ?? window.scrollY };
+    setPlayError(false);
+    setPlayName(name);
+    requestAnimationFrame(() => jumpTo("recording-player"));
+  };
+  const closePlayer = () => {
+    setPlayName("");
+    const origin = playOrigin.current;
+    playOrigin.current = null;
+    requestAnimationFrame(() => {
+      if (!origin?.button.isConnected) {
+        jumpTo(activeWorkspace === "files" ? "recording-files" : "recording-tasks");
+        return;
+      }
+      origin.button.focus({ preventScroll: true });
+      if (origin.main) origin.main.scrollTop = origin.top;
+      else window.scrollTo(0, origin.top);
+    });
   };
 
-  const activeTasks = tasks.filter((t) => t.running);
-  const doneTasks = tasks.filter((t) => !t.running && (t.state === "done" || t.state === "error"));
-  const totalLocal = files.reduce((s, f) => s + (f.size_bytes || 0), 0);
-  const selectedNames = useMemo(
-    () =>
-      [...selected]
-        .map((id) => cameras.find((c) => c.id === id))
-        .filter((c): c is DssCamLike => Boolean(c))
-        .map((c) => shortCamName(c)),
-    [selected, cameras],
+  const actionLabel = action?.kind === "remove" ? "删除录像" : action?.kind === "dismiss" ? "清除记录"
+    : action?.task.scheduled ? "取消预约" : "停止录制";
+  const confirmAction = async () => {
+    if (!action || actionBusy) return;
+    setActionBusy(true);
+    setActionError("");
+    try {
+      const response = action.kind === "remove"
+        ? await fetch(`/api/v1/dss/record/files/${encodeURIComponent(action.name)}`, { method: "DELETE", credentials: "include" })
+        : await fetch(`/api/v1/dss/record/${action.kind}?cid=${encodeURIComponent(action.task.cid)}`, { method: "POST", credentials: "include" });
+      const body = await response.json().catch(() => null);
+      if (!response.ok || body?.data?.ok === false) {
+        setActionError(body?.message || `${actionLabel}失败（${response.status}）`);
+        return;
+      }
+      if (action.kind === "remove") {
+        if (playName === action.name) setPlayName("");
+        setExpandedFile(null);
+      }
+      setAction(null);
+    } catch {
+      setActionError("未收到操作结果，请先关闭对话框并确认最新状态。");
+    } finally {
+      setActionBusy(false);
+      void refresh();
+    }
+  };
+
+  const allTasks = tasks.filter((t) => t.running || t.state === "done" || t.state === "error");
+  const matchingTasks = taskFilter ? allTasks.filter((task) => taskStatus(task) === taskFilter) : allTasks;
+  const activeTasks = matchingTasks.filter((t) => t.running);
+  const doneTasks = matchingTasks.filter((t) => !t.running);
+  const fileMap = useMemo(() => new Map(files.map((f) => [f.name, f])), [files]);
+  const totalLocal = files.reduce((s, f) => s + (f.webdav ? 0 : f.size_bytes || 0), 0);
+  const matchingFiles = useMemo(() => {
+    if (!fileFilter) return files;
+    return files.filter((f) => {
+      if (fileFilter === "webdav") return f.webdav;
+      if (fileFilter === "complete") return f.complete;
+      if (fileFilter === "recording") return !f.complete;
+      return f.upload_state === fileFilter;
+    });
+  }, [files, fileFilter]);
+  // Size desktop pages from a collapsed row. Expanded details must not move a file to another page.
+  useLayoutEffect(() => {
+    const list = fileListRef.current;
+    const main = list?.closest("main");
+    if (activeWorkspace !== "files" || playName || !list || !main) return;
+    const fit = () => {
+      if (window.innerWidth < 1024) {
+        setPageSize(FILE_PAGE_SIZE);
+        return;
+      }
+      const row = list.querySelector<HTMLElement>("li:not([data-expanded])");
+      if (!row?.offsetHeight) return;
+      const start = list.getBoundingClientRect().top - main.getBoundingClientRect().top + main.scrollTop;
+      const available = main.clientHeight - start - 28;
+      const height = row.offsetHeight + 1;
+      const perPage = matchingFiles.length <= FILE_PAGE_SIZE && matchingFiles.length * height <= available
+        ? FILE_PAGE_SIZE : Math.floor((available - 64) / height);
+      setPageSize(Math.max(3, Math.min(FILE_PAGE_SIZE, perPage)));
+    };
+    fit();
+    const observer = new ResizeObserver(fit);
+    observer.observe(main);
+    return () => observer.disconnect();
+  }, [activeWorkspace, playName, matchingFiles.length, fileFilter]);
+  const offset = Math.min(Math.floor(fileOffset / pageSize), Math.max(0, Math.ceil(matchingFiles.length / pageSize) - 1)) * pageSize;
+  const changeFileFilter = (value: string) => {
+    setFileFilter(value);
+    setFileOffset(0);
+    setExpandedFile(null);
+  };
+  const webdav = storage?.webdav_status;
+
+  function channelGroup(label: string, list: DssCamLike[], scope?: "本组") {
+    const count = list.filter((cam) => selected.has(cam.id)).length;
+    return (
+      <section className="grid min-w-0 grid-cols-1 gap-2" key={label}>
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <h3 className="text-sm font-semibold">{label}</h3>
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="tnum text-xs text-muted-foreground">已选 {count} / {list.length} 路</span>
+            {scope ? (
+              <Button variant="outline" size="sm" className="min-h-11 lg:min-h-8" onClick={() => toggleMany(list.map((cam) => cam.id))}>
+                {count === list.length ? "取消" : "全选"}{scope}
+              </Button>
+            ) : null}
+          </div>
+        </div>
+        <DssChannelGrid cameras={list} selected={selected} running={runningMap} onChoose={toggleCam} showGroup={!scope} />
+      </section>
+    );
+  }
+
+  function renderTask(t: RecordTask) {
+    const cam = cameraMap.get(t.cid);
+    const name = cam ? shortCamName(cam) : t.label || t.cid;
+    const status = taskStatus(t);
+    const outs = t.output_files || [];
+    const ready = outs.filter((file) => fileMap.get(file)?.complete);
+    const lastFile = fileMap.get(outs[outs.length - 1]);
+    const pending = t.pending_segments ?? 0;
+    const detail = t.running
+      ? t.scheduled ? `${fmtTime(t.start_at_ms)} 开始` : `已录 ${fmtDur(t.elapsed_s)} · ${fmtRemain(t.remaining_s)}`
+      : `${fmtTime(t.record_started_at_ms || t.start_at_ms)} · ${fmtDur(t.duration_s)}`;
+    return (
+      <li key={t.cid} className="grid min-w-0 grid-cols-1 items-center gap-2 py-3 sm:grid-cols-[minmax(0,1fr)_auto] sm:gap-x-4">
+        <div className="grid min-w-0 gap-1">
+          <div className="flex flex-wrap items-baseline gap-2">
+            <h4 className="min-w-0 text-base font-medium [overflow-wrap:anywhere]">{name}</h4>
+            <span className={cn("text-sm", status === "error" ? "text-destructive" : "text-muted-foreground")}>
+              {TASK_FILTERS.find((option) => option.value === status)?.label}
+              {pending > 0 ? ` · ${pending} 段待合成` : null}
+              {!t.running && ready.length > 0 ? ` · ${ready.length} 段可看` : null}
+            </span>
+          </div>
+          <p className="tnum text-sm text-muted-foreground">
+            {detail}
+            {lastFile?.upload_state === "uploading" ? ` · 上传中 ${lastFile.upload_percent ?? 0}%` : lastFile?.upload_state === "queued" ? " · 排队上传" : null}
+          </p>
+          {t.last_error ? <p className="text-sm text-destructive [overflow-wrap:anywhere]">{t.last_error}</p> : null}
+        </div>
+        <div className="flex flex-wrap items-center gap-2">
+          {t.running ? (
+            <Button variant="outline" size="sm" className="min-h-11 lg:min-h-9" onClick={() => setAction({ kind: "stop", task: t, name })}>
+              {t.scheduled ? "取消预约" : "停止录制"}
+            </Button>
+          ) : ready.length > 0 ? (
+            <Button variant="outline" size="sm" className="min-h-11 lg:min-h-9" onClick={(ev) => play(ready[ready.length - 1], ev.currentTarget)}>
+              {ready.length > 1 ? "回放最新一段" : "回放"}
+            </Button>
+          ) : null}
+          <Button variant="ghost" size="sm" className="min-h-11 lg:min-h-9" aria-expanded={expandedTask === t.cid}
+            onClick={() => setExpandedTask(expandedTask === t.cid ? null : t.cid)}>
+            {expandedTask === t.cid ? "收起" : "详情"}
+          </Button>
+        </div>
+        {expandedTask === t.cid ? (
+          <div className="grid min-w-0 grid-cols-1 gap-2 text-sm leading-relaxed text-muted-foreground [overflow-wrap:anywhere] sm:col-span-2">
+            <p className="tnum">
+              {t.quality_label || t.quality}{t.with_audio ? " · 含音频" : " · 无音频"} · 时长 {fmtDur(t.duration_s)}
+              {t.estimated_bytes ? ` · 预估约 ${fmtSize(t.estimated_bytes)}` : null}
+              {t.segments_done > 0 ? ` · 已合成 ${t.segments_done} 段` : null}
+            </p>
+            {lastFile?.upload_state === "uploading" ? (
+              <p className="tnum">正在传 WebDAV：{fmtSize(lastFile.upload_sent_bytes ?? 0)} / {fmtSize(lastFile.size_bytes)}，上传成功后删除服务器本地副本。</p>
+            ) : null}
+            {!t.running && !ready.length && status !== "error" ? (
+              <p>{pending > 0 ? "合成完成后自动显示回放按钮。" : "暂无可回放的合成文件。"}</p>
+            ) : null}
+            {!t.running ? (
+              <div className="flex flex-wrap items-center gap-2">
+                <Button variant="outline" size="sm" className="min-h-11 lg:min-h-9" onClick={() => setAction({ kind: "dismiss", task: t, name })}>清除记录</Button>
+                <span>只清除任务记录，不删除录像文件。</span>
+              </div>
+            ) : null}
+          </div>
+        ) : null}
+      </li>
+    );
+  }
+
+  const refreshButton = (
+    <Button size="sm" variant="outline" className="min-h-11 lg:min-h-8" disabled={refreshing} onClick={() => void refresh()}>
+      <RefreshCw data-icon="inline-start" className={cn(refreshing && "animate-spin")} />{refreshing ? "刷新中…" : "刷新状态"}
+    </Button>
   );
 
+  const playing = fileMap.get(playName);
+  const playTitle = playing?.label ? `${playing.label} · ${fmtTime(playing.started_at_ms)}` : playName;
+
   return (
-    <div className="space-y-4">
-      <PageHeader
-        title="录制中心"
-        eyebrow="服务器后台录制"
-        description="三步新建录制：① 在下方点选要录的监控（可多选、整层全选）→ ② 设画质/时长/音频（可预约）→ ③ 点底部按钮开始。录制在服务器后台进行，关掉网页也继续；WebDAV 配置在本页底部（仅管理员）。"
-        actions={
-          <>
-            <div className="flex rounded-lg border border-border bg-card p-1">
-              {(
-                (isWatch
-                  ? [["campus2d", "楼层平面"], ["groups", "分组卡片"]]
-                  : [["campus2d", "楼层平面"], ["campus3d", "3D 导览"], ["groups", "分组卡片"]]) as Array<[RecordViewMode, string]>
-              ).map(([key, label]) => (
-                <button
-                  key={key}
-                  type="button"
-                  aria-pressed={viewMode === key}
-                  onClick={() => switchViewMode(key)}
-                  className={cn(
-                    "rounded-md px-2.5 py-1 text-xs font-medium transition-colors",
-                    viewMode === key ? "bg-primary text-primary-foreground" : "text-muted-foreground hover:bg-muted",
-                  )}
-                >
-                  {label}
-                </button>
-              ))}
-            </div>
-            <Button variant="outline" size="sm" onClick={() => void loadCameras()} disabled={camLoading}>
-              <RefreshCw className={cn("size-4", camLoading && "animate-spin")} /> 刷新通道
-            </Button>
-            <Button variant="outline" size="sm" onClick={() => void refresh()}>
-              <RefreshCw className="size-4" /> 刷新状态
-            </Button>
-          </>
-        }
-        meta={
-          storage ? (
-            <>
-              <span className="inline-flex items-center gap-1 text-xs text-muted-foreground">
-                <HardDrive className="size-3.5" />
-                磁盘剩余 {fmtSize(storage.free_bytes)} / 共 {fmtSize(storage.total_bytes)}
-              </span>
-              <span className="text-xs text-muted-foreground">本地录像约 {fmtSize(storage.local_recordings_bytes || totalLocal)}</span>
-              {storage.webdav_enabled ? <span className="text-xs" style={{ color: "#059669" }}>WebDAV 上传中</span> : null}
-            </>
-          ) : undefined
-        }
-      />
-
-      {camError ? <ErrorBlock message={camError} onRetry={() => void loadCameras()} /> : null}
-      {errMsg ? <p className="text-xs" style={{ color: "#dc2626" }} role="alert">{errMsg}</p> : null}
-      {msg ? <p className="text-xs text-muted-foreground" role="status">{msg}</p> : null}
-
-      {/* 新建录制：① 选通道 → ② 参数 → ③ 确认开始 */}
-      <section className="rounded-xl border border-border bg-card p-3 sm:p-4 space-y-4">
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <h2 className="text-sm font-semibold">新建录制任务</h2>
-          <span className="text-xs text-muted-foreground">
-            第一步：选监控（点房间/卡片即选中，再点取消）· 已选 {selected.size} 路
-          </span>
-        </div>
-        {selected.size === 0 ? (
-          <p className="rounded-md border border-dashed border-border px-3 py-2 text-xs text-muted-foreground">
-            还没选通道：先在下面点至少一路监控（可多选），选好后到「第二步」设画质时长，最后点底部按钮开始。
-          </p>
-        ) : null}
-
-        <div className="relative">
-          <Search className="pointer-events-none absolute left-2.5 top-1/2 size-4 [transform:translateY(-50%)] text-muted-foreground" />
-          <input
-            value={query}
-            onChange={(e) => setQuery(e.target.value)}
-            placeholder="搜索教室，如 301"
-            className="h-9 w-full rounded-md border border-border bg-background pl-9 pr-2 text-sm"
-            aria-label="搜索监控通道"
-          />
-        </div>
-
-        {camLoading && cameras.length === 0 ? <LoadingBlock label="正在读取监控通道…" /> : null}
-        {!camLoading && cameras.length === 0 && !camError ? (
-          <EmptyBlock title="暂未读取到监控通道，请点「刷新通道」重试" />
-        ) : null}
-
-        {searchHits ? (
-          <div className="space-y-2">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <span className="text-xs text-muted-foreground">搜索「{query.trim()}」命中 {searchHits.length} 路</span>
-              <button type="button" className="text-xs underline text-muted-foreground" onClick={() => toggleMany(searchHits.map((c) => c.id))}>
-                {searchHits.length > 0 && searchHits.every((c) => selected.has(c.id)) ? "取消命中" : "全选命中"}
-              </button>
-            </div>
-            {searchHits.length === 0 ? (
-              <p className="text-xs text-muted-foreground">没有匹配的通道。</p>
+    <div className="flex min-w-0 flex-col gap-4 lg:flex-1">
+      <Tabs value={activeWorkspace} onValueChange={switchWorkspace} className="min-w-0 gap-4 lg:flex-1">
+        <PageHeader
+          title="录制中心"
+          toolbar={
+            <TabsList aria-label="录制工作区" className="w-full flex-wrap lg:w-fit">
+              <TabsTrigger value="tasks" className="px-2 lg:px-3">任务</TabsTrigger>
+              <TabsTrigger value="files" className="px-2 lg:px-3">录像</TabsTrigger>
+              <TabsTrigger value="create" className="px-2 lg:px-3">新建{selected.size && activeWorkspace !== "create" ? ` (${selected.size})` : ""}</TabsTrigger>
+              {isAdmin ? <TabsTrigger value="settings" className="px-2 lg:px-3">配置</TabsTrigger> : null}
+            </TabsList>
+          }
+          actions={!playName && (activeWorkspace === "tasks" || activeWorkspace === "files") ? refreshButton : undefined}
+          inlineAction
+        />
+        <TabsContent value="create" className={cn("min-w-0", activeWorkspace === "create" && "lg:flex lg:flex-col")}>
+          <section id="recording-create" tabIndex={-1} className={cn(jumpTarget, "flex flex-col gap-4 lg:flex-1")}>
+            {step === "channels" ? (
+              <>
+                <div className="flex min-w-0 flex-wrap items-center gap-x-4 gap-y-2 bg-background sm:sticky sm:top-0 sm:z-10 sm:py-1">
+                  <h2 className="text-base font-semibold">1. 选择机位</h2>
+                  {!onlySelected && cameras.length > 0 ? (
+                    <DssChannelToolbar isWatch={isWatch} view={viewMode} onViewChange={switchViewMode} />
+                  ) : null}
+                  <div className="flex min-w-0 flex-wrap items-center gap-2 sm:ml-auto">
+                    <Button variant="ghost" size="icon" aria-label="刷新通道" title="刷新通道" onClick={() => void loadCameras()} disabled={camLoading}>
+                      <RefreshCw className={cn(camLoading && "animate-spin")} />
+                    </Button>
+                    <Button variant={onlySelected ? "secondary" : "outline"} size="sm" aria-pressed={onlySelected}
+                      disabled={!onlySelected && !selected.size} title={onlySelected ? "显示全部机位" : "只看已选机位"} onClick={() => setOnlySelected(!onlySelected)}>
+                      {onlySelected ? "显示全部" : `已选 ${selected.size} 路`}
+                    </Button>
+                    <Button size="sm" disabled={!selected.size || starting} onClick={() => changeStep("settings")}><span className="hidden sm:inline">下一步：</span>设置参数</Button>
+                  </div>
+                </div>
+                {camError ? <ErrorBlock message={cameras.length ? `已保留上次读取的通道。${camError}` : camError} retryable onRetry={() => void loadCameras()} /> : null}
+                {camLoading && !cameras.length ? <LoadingBlock label="正在读取监控通道…" /> : null}
+                {!camLoading && !cameras.length && !camError ? (
+                  <EmptyBlock title="暂未读取到监控通道" action={<Button variant="outline" onClick={() => void loadCameras()}>重新读取</Button>} />
+                ) : null}
+                {cameras.length > 0 ? (
+                  onlySelected ? (
+                    selectedCameras.length ? (
+                      <Panel>{channelGroup("已选机位", selectedCameras)}</Panel>
+                    ) : (
+                      <EmptyBlock title="当前没有可用的已选机位" action={<Button variant="outline" onClick={() => setOnlySelected(false)}>返回全部机位</Button>} />
+                    )
+                  ) : (
+                    <>
+                      {viewMode === "campus3d" && !isWatch ? (
+                        <Suspense fallback={<LoadingBlock label="正在加载 3D 模型…" />}>
+                          <DssCampus3D
+                            floorGroups={floorGroups}
+                            selectedSeg={selectedSeg}
+                            selectedFloor={selectedFloor}
+                            onSelectFloor={handleSelectFloor}
+                            onOpenCamera={toggleCam}
+                            selectedCams={selected}
+                            onToggleCamera={toggleCam}
+                            onToggleFloor={toggleMany}
+                            running={runningMap}
+                            pickMode
+                          />
+                        </Suspense>
+                      ) : null}
+                      {viewMode === "campus2d" ? (
+                        <DssCampus2D
+                          floorGroups={floorGroups}
+                          selectedSeg={selectedSeg}
+                          selectedFloor={selectedFloor}
+                          onSelectFloor={handleSelectFloor}
+                          onOpenCamera={toggleCam}
+                          compact={viewport !== "desktop"}
+                          selectedCams={selected}
+                          onToggleFloor={toggleMany}
+                          busyCams={busyCams}
+                        />
+                      ) : null}
+                      {viewMode === "groups" && floorGroups.size > 0 ? (
+                        <Panel bodyClassName="grid grid-cols-1 gap-4">
+                          {[...floorGroups.values()].map((g) => channelGroup(g.label, g.cameras, "本组"))}
+                        </Panel>
+                      ) : null}
+                      {unmapped.length > 0 ? <Panel>{channelGroup("未定位机位", unmapped)}</Panel> : null}
+                    </>
+                  )
+                ) : null}
+              </>
             ) : (
-              <div className="flex flex-wrap gap-1.5">
-                {searchHits.map((cam) => {
-                  const checked = selected.has(cam.id);
-                  const task = runningMap.get(cam.id);
-                  return (
-                    <button
-                      key={cam.id}
-                      type="button"
-                      aria-pressed={checked}
-                      onClick={() => toggleCam(cam.id)}
-                      className={cn(
-                        "inline-flex items-center gap-1.5 rounded-md border px-2 py-1 text-xs",
-                        checked ? "border-primary bg-primary/10 text-foreground" : "border-border text-muted-foreground hover:bg-accent",
+              <div className="grid min-w-0 grid-cols-1 items-start gap-4 lg:grid-cols-[minmax(0,1.35fr)_minmax(19rem,1fr)]">
+                <Panel title="2. 设置录制参数" actions={
+                  <Button variant="ghost" size="sm" disabled={starting} onClick={() => changeStep("channels")}>
+                    <ArrowLeft data-icon="inline-start" />调整机位
+                  </Button>
+                }>
+                  <fieldset className="min-w-0" disabled={starting}>
+                    <FieldGroup className="gap-4">
+                      <RecordingChoice label="开始时间" value={scheduled ? "scheduled" : "now"} onChange={chooseStart}
+                        options={[{ key: "now", label: "立即开始" }, { key: "scheduled", label: "预约开始" }]} />
+                      {scheduled ? (
+                        <Field data-invalid={Boolean(scheduleError)}>
+                          <FieldLabel htmlFor="record-start">预约时间</FieldLabel>
+                          <Input id="record-start" type="datetime-local" className="tnum min-w-0 max-w-full"
+                            min={nowMs != null ? toLocalInputValue(nowMs + 60_000) : undefined}
+                            max={nowMs != null ? toLocalInputValue(nowMs + 30 * 86400_000) : undefined}
+                            value={startAtLocal} onChange={(e) => setStartAtLocal(e.target.value)}
+                            aria-invalid={Boolean(scheduleError)} aria-describedby="record-start-note" />
+                          {scheduleError ? <FieldError id="record-start-note">{scheduleError}</FieldError> : (
+                            <FieldDescription id="record-start-note">按本地时间显示，最多提前 30 天。</FieldDescription>
+                          )}
+                        </Field>
+                      ) : null}
+                      <RecordingChoice label="录制时长" options={DURATION_PRESETS} value={durationKey} onChange={setDurationKey} />
+                      {durationKey === "custom" ? (
+                        <Field data-invalid={invalidDuration}>
+                          <FieldLabel htmlFor="record-minutes">自定义时长（分钟）</FieldLabel>
+                          <Input id="record-minutes" type="number" min={1} max={10080} step={1} inputMode="numeric"
+                            value={customMinutes} onChange={(e) => setCustomMinutes(e.target.value)}
+                            aria-invalid={invalidDuration} aria-describedby="record-minutes-note" />
+                          {invalidDuration ? <FieldError id="record-minutes-note">请输入 1 至 10080 的整数分钟。</FieldError> : (
+                            <FieldDescription id="record-minutes-note">最长 7 天。</FieldDescription>
+                          )}
+                        </Field>
+                      ) : null}
+                      <Separator />
+                      <RecordingChoice label="画质" options={QUALITY_OPTIONS} value={quality} onChange={setQuality} />
+                      {isWatch ? <FieldDescription>手表仅录制画面。</FieldDescription> : (
+                        <Field orientation="horizontal" className="min-h-10 justify-between">
+                          <FieldLabel htmlFor="record-audio">录制现场声音</FieldLabel>
+                          <Switch id="record-audio" checked={withAudio} onCheckedChange={setAudioEnabled} disabled={starting} />
+                        </Field>
                       )}
-                    >
-                      <span>{shortCamName(cam)}</span>
-                      {task ? <span style={{ color: "#dc2626" }}>{task.scheduled ? "已预约" : "录制中"}</span> : null}
-                    </button>
-                  );
-                })}
+                    </FieldGroup>
+                  </fieldset>
+                </Panel>
+
+                <Panel title={`确认录制 · ${selected.size} 路`} bodyClassName="flex flex-col gap-4">
+                  {chosen.length > 0 ? (
+                    <div className="flex min-w-0 flex-wrap gap-1.5 lg:max-h-40 lg:overflow-y-auto">
+                      {chosen.map(({ id, name, missing }) => {
+                        const task = runningMap.get(id);
+                        const reason = missing ? "不可用" : task?.scheduled ? "已预约" : task ? "录制中" : "";
+                        return (
+                          <Button key={id} size="sm" variant="outline" disabled={starting} className="h-auto min-h-[var(--control-height)] max-w-full whitespace-normal"
+                            aria-label={`移除 ${name}${reason ? `，${reason}` : ""}`} onClick={() => toggleCam(id)}>
+                            <span className="min-w-0 [overflow-wrap:anywhere]">{name}{reason ? ` · ${reason}` : ""}</span><X data-icon="inline-end" />
+                          </Button>
+                        );
+                      })}
+                    </div>
+                  ) : <p className="text-sm text-muted-foreground">请先选择至少一路机位。</p>}
+                  {conflicts.length ? (
+                    <div className="flex flex-wrap items-center justify-between gap-2" role="status">
+                      <p className="text-sm text-warning">{conflicts.length} 路已占用或不可用</p>
+                      <Button variant="outline" size="sm" onClick={removeConflicts} disabled={starting}>移除这 {conflicts.length} 路</Button>
+                    </div>
+                  ) : null}
+                  <Separator />
+                  <dl className="tnum grid min-w-0 grid-cols-[auto_minmax(0,1fr)] gap-x-3 gap-y-2 text-right text-sm [overflow-wrap:anywhere]">
+                    <dt className="text-left text-muted-foreground">开始</dt>
+                    <dd>{scheduled ? scheduleError ? "时间待确认" : fmtTime(startAtMs ?? 0).slice(0, 16) : "立即开始"}</dd>
+                    <dt className="text-left text-muted-foreground">结束</dt>
+                    <dd>{invalidDuration ? "时长待确认" : !durationS ? "手动停止" : endTime ? `约 ${fmtTime(endTime).slice(0, 16)}` : fmtDur(durationS)}</dd>
+                    <dt className="text-left text-muted-foreground">内容</dt>
+                    <dd>{quality} · {withAudio ? "含声音" : "仅画面"}</dd>
+                    <dt className="text-left text-muted-foreground">预计占用</dt>
+                    <dd className="font-medium">{invalidDuration || !selected.size || totalEstimate == null ? "—" : `约 ${fmtSize(totalEstimate)}${durationS == null ? "/小时" : ""}`}</dd>
+                    {storage ? <><dt className="text-left text-muted-foreground">磁盘剩余</dt><dd>{fmtSize(storage.free_bytes)}</dd></> : null}
+                  </dl>
+                  {diskWarn ? <Banner tone="warn">预计占用超过磁盘剩余空间，请缩短时长或降低画质。</Banner> : null}
+                  {selected.size ? (
+                    <Button disabled={!canStart} onClick={() => void start()}>
+                      {starting ? "提交中…" : scheduled ? `预约 ${selected.size} 路录制` : `开始录制 ${selected.size} 路`}
+                    </Button>
+                  ) : <Button onClick={() => changeStep("channels")}>选择机位</Button>}
+                  {msg ? <Banner tone="ok">{msg}</Banner> : null}
+                  {errMsg ? <ErrorBlock message={errMsg} /> : null}
+                  {msg || errMsg ? <Button variant="outline" onClick={openTasks}>查看任务</Button> : null}
+                </Panel>
               </div>
             )}
-          </div>
-        ) : null}
+          </section>
+        </TabsContent>
 
-        {!searchHits && cameras.length > 0 ? (
-          <div className="space-y-4">
-            {viewMode === "campus3d" && !isWatch ? (
-              <Suspense fallback={<LoadingBlock label="正在加载 3D 模型…" />}>
-                <DssCampus3D
-                  floorGroups={floorGroups}
-                  selectedSeg={selectedSeg}
-                  selectedFloor={selectedFloor}
-                  onSelectFloor={handleSelectFloor}
-                  onOpenCamera={toggleCam}
-                  selectedCams={selected}
-                  onToggleCamera={toggleCam}
-                  pickMode
-                />
-              </Suspense>
-            ) : null}
-            {viewMode === "campus2d" ? (
-              <DssCampus2D
-                floorGroups={floorGroups}
-                selectedSeg={selectedSeg}
-                selectedFloor={selectedFloor}
-                onSelectFloor={handleSelectFloor}
-                onOpenCamera={toggleCam}
-                selectedCams={selected}
-                onToggleCamera={toggleCam}
-                busyCams={busyCams}
-              />
-            ) : null}
-
-            {activeFloorGroup && viewMode === "campus3d" && !isWatch ? (
-              <section className="space-y-2.5 rounded-lg border border-border bg-card p-3 sm:p-4">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <h2 className="text-sm font-semibold">
-                    {activeFloorGroup.label} · {activeFloorGroup.cameras.length} 路监控
-                  </h2>
-                  <div className="flex items-center gap-2">
-                    <button
-                      type="button"
-                      className="text-xs underline text-muted-foreground"
-                      onClick={() => toggleMany(activeFloorGroup.cameras.map((c) => c.id))}
-                    >
-                      {activeFloorGroup.cameras.length > 0 && activeFloorGroup.cameras.every((c) => selected.has(c.id)) ? "取消本层" : "全选本层"}
-                    </button>
-                    <Button
-                      size="sm"
-                      variant="ghost"
-                      onClick={() => {
-                        setSelectedSeg(null);
-                        setSelectedFloor(null);
-                      }}
-                    >
-                      取消选中
-                    </Button>
-                  </div>
-                </div>
-                <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-3 lg:grid-cols-5">
-                  {activeFloorGroup.cameras.map((cam) => {
-                    const picked = selected.has(cam.id);
-                    const task = runningMap.get(cam.id);
-                    return (
-                      <button
-                        key={cam.id}
-                        type="button"
-                        aria-pressed={picked}
-                        onClick={() => toggleCam(cam.id)}
-                        className={cn(
-                          "group flex flex-col items-start rounded-lg border p-3 text-left transition-colors",
-                          picked ? "border-primary bg-primary/10" : "border-border bg-background hover:border-foreground/40 active:bg-muted",
-                        )}
-                      >
-                        <div className="flex w-full items-center justify-between text-muted-foreground">
-                          <Cctv className="size-4" />
-                          <span className="text-xs">{picked ? "已选" : "选择"}</span>
-                        </div>
-                        <span className="mt-2 text-sm font-semibold text-foreground">{shortCamName(cam)}</span>
-                        <span className="font-mono text-[10px] text-muted-foreground">
-                          {cam.id.split("$")[0]}
-                          {task ? <span style={{ color: "#dc2626" }}> · {task.scheduled ? "已预约" : "录制中"}</span> : null}
-                        </span>
-                      </button>
-                    );
-                  })}
-                </div>
-              </section>
-            ) : null}
-
-            {viewMode !== "groups" && unmapped.length > 0 ? (
-              <section className="space-y-2 rounded-lg border border-border bg-card p-3 sm:p-4">
-                <h2 className="text-sm font-semibold">其他未定位通道（{unmapped.length}）</h2>
-                <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
-                  {unmapped.map((cam) => {
-                    const picked = selected.has(cam.id);
-                    const task = runningMap.get(cam.id);
-                    return (
-                      <Button
-                        key={cam.id}
-                        size="sm"
-                        variant={picked ? "default" : "outline"}
-                        aria-pressed={picked}
-                        onClick={() => toggleCam(cam.id)}
-                      >
-                        {shortCamName(cam)}
-                        {task ? <span style={{ color: picked ? "#fff" : "#dc2626" }}> · {task.scheduled ? "已预约" : "录制中"}</span> : null}
-                      </Button>
-                    );
-                  })}
-                </div>
-              </section>
-            ) : null}
-
-            {viewMode === "groups" ? (
-              <div className="space-y-5">
-                {[...floorGroups.values()].map((g) => (
-                  <section key={g.key} className="min-w-0 space-y-2.5">
-                    <div className="flex flex-wrap items-baseline justify-between gap-2">
-                      <h2 className="text-sm font-semibold text-foreground">{g.label}</h2>
-                      <span className="flex items-center gap-3 text-xs text-muted-foreground">
-                        <span>{g.cameras.length} 路监控</span>
-                        <button
-                          type="button"
-                          className="underline"
-                          onClick={() => toggleMany(g.cameras.map((c) => c.id))}
-                        >
-                          {g.cameras.length > 0 && g.cameras.every((c) => selected.has(c.id)) ? "取消本组" : "全选本组"}
-                        </button>
-                      </span>
-                    </div>
-                    <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
-                      {g.cameras.map((cam) => {
-                        const picked = selected.has(cam.id);
-                        const task = runningMap.get(cam.id);
-                        return (
-                          <button
-                            key={cam.id}
-                            type="button"
-                            aria-pressed={picked}
-                            onClick={() => toggleCam(cam.id)}
-                            className={cn(
-                              "group flex min-w-0 items-center gap-3 rounded-lg border p-3 text-left transition-colors",
-                              picked ? "border-primary bg-primary/10" : "border-border bg-card hover:bg-accent",
-                            )}
-                          >
-                            <Cctv className="size-4 shrink-0 text-muted-foreground" />
-                            <span className="min-w-0 flex-1 truncate text-sm font-medium">{shortCamName(cam)}</span>
-                            {task ? (
-                              <span className="shrink-0 text-xs" style={{ color: "#dc2626" }}>{task.scheduled ? "已预约" : "录制中"}</span>
-                            ) : null}
-                            <span className={cn("size-4 shrink-0 rounded border", picked ? "border-primary bg-primary" : "border-border bg-background")} aria-hidden />
-                          </button>
-                        );
-                      })}
-                    </div>
-                  </section>
-                ))}
-                {unmapped.length > 0 ? (
-                  <section className="min-w-0 space-y-2.5">
-                    <h2 className="text-sm font-semibold text-foreground">其他未定位通道</h2>
-                    <div className="flex flex-wrap gap-1.5">
-                      {unmapped.map((cam) => {
-                        const picked = selected.has(cam.id);
-                        const task = runningMap.get(cam.id);
-                        return (
-                          <button
-                            key={cam.id}
-                            type="button"
-                            aria-pressed={picked}
-                            onClick={() => toggleCam(cam.id)}
-                            className={cn(
-                              "inline-flex items-center gap-1.5 rounded-md border px-2 py-1 text-xs",
-                              picked ? "border-primary bg-primary/10 text-foreground" : "border-border text-muted-foreground hover:bg-accent",
-                            )}
-                          >
-                            <span>{shortCamName(cam)}</span>
-                            {task ? <span style={{ color: "#dc2626" }}>{task.scheduled ? "已预约" : "录制中"}</span> : null}
-                          </button>
-                        );
-                      })}
-                    </div>
-                  </section>
-                ) : null}
-              </div>
-            ) : null}
-          </div>
-        ) : null}
-
-        <div className="border-t border-border pt-3">
-          <h3 className="mb-3 text-sm font-semibold">第二步：设画质、时长与音频（可预约）</h3>
-          <div className="grid items-start gap-x-6 gap-y-4 sm:grid-cols-2 xl:grid-cols-4">
-          <fieldset className="min-w-0 space-y-1.5">
-            <legend className="text-xs font-medium text-muted-foreground">画质</legend>
-            <div className="flex gap-1.5">
-              {QUALITY_OPTIONS.map((o) => (
-                <button
-                  key={o.key}
-                  type="button"
-                  aria-pressed={quality === o.key}
-                  onClick={() => setQuality(o.key)}
-                  className={cn(
-                    "rounded-md border px-2.5 py-1.5 text-xs",
-                    quality === o.key ? "border-primary bg-primary text-primary-foreground" : "border-border text-muted-foreground hover:bg-accent",
-                  )}
-                  title={o.hint}
-                >
-                  {o.label}
-                </button>
-              ))}
+        {playName ? (
+          <section
+            id="recording-player"
+            tabIndex={-1}
+            aria-labelledby="recording-player-title"
+            className={cn(jumpTarget, "flex flex-col gap-2 lg:min-h-[220px] lg:flex-1")}
+          >
+            <div className="flex min-w-0 flex-wrap items-center gap-2">
+              <Button variant="outline" size="sm" onClick={closePlayer}>
+                <ArrowLeft data-icon="inline-start" />{activeWorkspace === "files" ? "返回录像" : "返回任务"}
+              </Button>
+              <h2 id="recording-player-title" className="order-last w-full min-w-0 text-sm font-medium [overflow-wrap:anywhere] sm:order-none sm:w-auto sm:flex-1" title={playName}>
+                {playTitle}
+              </h2>
+              <div className="ml-auto"><FileDownload name={playName} /></div>
             </div>
-          </fieldset>
-
-          <fieldset className="min-w-0 space-y-1.5">
-            <legend className="text-xs font-medium text-muted-foreground">录制时长</legend>
-            <div className="flex flex-wrap items-center gap-1.5">
-              {DURATION_PRESETS.map((p) => (
-                <button
-                  key={p.key}
-                  type="button"
-                  aria-pressed={durationKey === p.key}
-                  onClick={() => setDurationKey(p.key)}
-                  className={cn(
-                    "rounded-md border px-2.5 py-1.5 text-xs",
-                    durationKey === p.key ? "border-primary bg-primary text-primary-foreground" : "border-border text-muted-foreground hover:bg-accent",
-                  )}
-                >
-                  {p.label}
-                </button>
-              ))}
-            </div>
-            {durationKey === "custom" ? (
-              <label className="flex items-center gap-1.5 text-xs text-muted-foreground">
-                <input
-                  type="number"
-                  min={1}
-                  max={10080}
-                  value={customMinutes}
-                  onChange={(e) => setCustomMinutes(e.target.value)}
-                  className="h-8 w-20 rounded-md border border-border bg-background px-2 text-foreground"
-                  aria-label="自定义分钟数"
-                />
-                分钟（最长 7 天）
-              </label>
-            ) : null}
-          </fieldset>
-
-          <div className="min-w-0 space-y-1.5">
-            <p className="text-xs font-medium text-muted-foreground">音频</p>
-            <label className="flex items-start gap-2 text-sm">
-              <input type="checkbox" checked={withAudio} onChange={(e) => setWithAudio(e.target.checked)} className="mt-0.5 size-4" />
-              <span>
-                含现场音频
-                <span className="block text-[11px] text-muted-foreground">关闭后只有画面，文件更小</span>
-              </span>
-            </label>
-          </div>
-
-          <div className="min-w-0 space-y-1.5">
-            <p className="text-xs font-medium text-muted-foreground">开始时间</p>
-            <label className="flex items-center gap-2 text-sm">
-              <input type="checkbox" checked={scheduled} onChange={(e) => setScheduled(e.target.checked)} className="size-4" />
-              <CalendarClock className="size-4 shrink-0" /> 预约开始
-            </label>
-            {scheduled ? (
-              <input
-                type="datetime-local"
-                value={startAtLocal}
-                onChange={(e) => setStartAtLocal(e.target.value)}
-                className="h-9 w-full rounded-md border border-border bg-background px-2 text-sm"
-                aria-label="预约开始时间"
-              />
+            {playError ? (
+              <ErrorBlock message="无法播放此录像，请重试或下载后查看。" retryable onRetry={() => setPlayError(false)} />
             ) : (
-              <p className="text-[11px] text-muted-foreground">勾选后到点自动开录，最多提前 30 天</p>
-            )}
-          </div>
-          </div>
-        </div>
-
-        <div className="border-t border-border pt-3">
-          <h3 className="text-sm font-semibold">第三步：确认开始</h3>
-          <div className="mt-2 flex flex-wrap items-center gap-3">
-            <div className="min-w-0 flex-1">
-              <p className="truncate text-xs text-muted-foreground" title={selected.size === 0 ? undefined : selectedNames.join("、")}>
-                {selected.size === 0
-                  ? "还没选通道，点上面任意一路监控即可（可多选/整层全选）。"
-                  : `${selectedNames.length > 0 ? selectedNames.join("、") : `${selected.size} 路监控`} · ${quality === "1080p" ? "1080p 高清" : "720p"} · ${fmtDur(durationS)} · ${withAudio ? "含音频" : "无音频"}${scheduled && startAtMs != null ? ` · ${fmtTime(startAtMs)} 预约` : ""}`}
-              </p>
-              <p className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-0.5 text-xs text-muted-foreground">
-                <span className="inline-flex items-center gap-1.5">
-                  <Clock3 className="size-3.5" />
-                  预估大小：
-                  <strong className="text-foreground">{estimate != null ? fmtSize(estimate) : "不限时长（约 " + fmtSize(estimateBytes(quality, 3600, withAudio, storage?.profiles) ?? 0) + "/小时）"}</strong>
-                  {selected.size > 1 ? <span>× {selected.size} 路 ≈ {estimate != null ? fmtSize(estimate * selected.size) : "…"}</span> : null}
-                </span>
-                {diskWarn ? (
-                  <span style={{ color: "#dc2626" }}>预估超过磁盘剩余，请缩短时长或选 720p</span>
-                ) : storage ? (
-                  <span>磁盘剩余 {fmtSize(storage.free_bytes)}</span>
-                ) : null}
-                {scheduled && startAtMs != null && nowMs != null && startAtMs <= nowMs - 60_000 ? (
-                  <span style={{ color: "#dc2626" }}>预约时间已过去，请改晚一点</span>
-                ) : null}
-                <span>录制在服务器后台进行，关掉网页也继续。</span>
-              </p>
-            </div>
-            <Button onClick={() => void start()} disabled={!canStart}>
-              {scheduled ? <CalendarClock className="size-4" /> : <Circle className="size-4 fill-current" />}
-              {starting ? "提交中…" : scheduled ? `预约 ${selected.size} 路录制` : `开始录制 ${selected.size} 路`}
-            </Button>
-          </div>
-        </div>
-      </section>
-
-      {/* 进行中 / 预约中 */}
-      <section className="rounded-xl border border-border bg-card p-3 sm:p-4 space-y-2">
-        <h2 className="text-sm font-semibold">进行中 / 预约中（{activeTasks.length}）</h2>
-        {activeTasks.length === 0 ? (
-          <p className="text-xs text-muted-foreground">暂无正在录制或预约的任务。</p>
-        ) : (
-          <div className="grid gap-2 sm:grid-cols-2">
-            {activeTasks.map((t) => {
-              const cam = cameras.find((c) => c.id === t.cid);
-              const name = cam ? shortCamName(cam) : t.label || t.cid;
-              return (
-                <div key={t.cid} className="space-y-1.5 rounded-lg border border-border bg-background px-3 py-2.5 text-xs">
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    <span className={cn("size-2 shrink-0 rounded-full", !t.scheduled && "animate-pulse")} style={{ backgroundColor: t.scheduled ? "#d97706" : "#ef4444" }} />
-                    <span className="font-medium text-sm">{name}</span>
-                    <span className="rounded border border-border px-1.5 py-0.5 text-[11px] text-muted-foreground">
-                      {t.scheduled ? "预约中" : "录制中"}
-                    </span>
-                    <span className="text-muted-foreground">{t.quality_label || t.quality}{t.with_audio ? " · 含音频" : " · 无音频"}</span>
-                  </div>
-                  <div className="text-muted-foreground">
-                    {t.scheduled ? (
-                      <>计划 {fmtTime(t.start_at_ms)} 开始 · 时长 {fmtDur(t.duration_s)}</>
-                    ) : (
-                      <>
-                        已录 {fmtDur(t.elapsed_s)} · {fmtRemain(t.remaining_s)} · 时长 {fmtDur(t.duration_s)}
-                      </>
-                    )}
-                    {t.estimated_bytes ? <> · 预估约 {fmtSize(t.estimated_bytes)}</> : null}
-                    {t.segments_done > 0 ? <> · 已合成 {t.segments_done} 段</> : null}
-                    {t.last_error ? <span style={{ color: "#dc2626" }}> · {t.last_error}</span> : null}
-                  </div>
-                  <Button variant="outline" size="sm" style={{ borderColor: "#ef4444", color: "#dc2626" }} onClick={() => void stop(t.cid)}>
-                    <Square className="size-3.5" /> {t.scheduled ? "取消预约" : "停止"}
-                  </Button>
-                </div>
-              );
-            })}
-          </div>
-        )}
-      </section>
-
-      {/* 已完成（录完保留可见直到清除；合成中/可回放/上传中状态直接标在卡上） */}
-      {doneTasks.length > 0 ? (
-        <section className="rounded-xl border border-border bg-card p-3 sm:p-4 space-y-2">
-          <h2 className="text-sm font-semibold">已完成（{doneTasks.length}）</h2>
-          <p className="text-xs text-muted-foreground">录完先合成文件、再传 WebDAV，这个过程直接显示在卡上；合成好就能点「回放」马上看，不用等上传完。点「清除」只移除这条记录，不删录像文件。</p>
-          <div className="grid gap-2 sm:grid-cols-2">
-            {doneTasks.map((t) => {
-              const cam = cameras.find((c) => c.id === t.cid);
-              const name = cam ? shortCamName(cam) : t.label || t.cid;
-              const isError = t.state === "error";
-              const outs = t.output_files || [];
-              const ready = outs.filter((n) => files.some((f) => f.name === n));
-              const synthesizing = (t.pending_segments ?? 0) > 0;
-              const lastOut = outs.length ? outs[outs.length - 1] : null;
-              const lastFile = lastOut ? files.find((f) => f.name === lastOut) : undefined;
-              return (
-                <div key={t.cid} className="space-y-1.5 rounded-lg border border-border bg-background px-3 py-2.5 text-xs">
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    <span className="size-2 shrink-0 rounded-full" style={{ backgroundColor: isError ? "#dc2626" : "#059669" }} />
-                    <span className="font-medium text-sm">{name}</span>
-                    <span className="rounded border border-border px-1.5 py-0.5 text-[11px] text-muted-foreground">
-                      {isError ? "录制失败" : synthesizing ? "合成中…" : "已完成"}
-                    </span>
-                    <span className="text-muted-foreground">{t.quality_label || t.quality}{t.with_audio ? " · 含音频" : " · 无音频"}</span>
-                  </div>
-                  <div className="text-muted-foreground">
-                    {fmtTime(t.record_started_at_ms || t.start_at_ms)} 开始 · 时长 {fmtDur(t.duration_s)}
-                    {t.segments_done > 0 ? <> · 已合成 {t.segments_done} 段</> : null}
-                    {synthesizing ? <span style={{ color: "#d97706" }}> · 还有 {t.pending_segments} 段在合成（约十几秒一段）</span> : null}
-                    {ready.length > 0 ? <> · {ready.length} 段可看</> : null}
-                    {t.last_error ? <span style={{ color: "#dc2626" }}> · {t.last_error}</span> : null}
-                  </div>
-                  {lastFile?.upload_state === "uploading" ? (
-                    <div className="space-y-1">
-                      <div className="h-1.5 w-full overflow-hidden rounded bg-muted">
-                        <div className="h-full rounded bg-[#2563eb] transition-all" style={{ width: `${Math.min(100, Math.max(0, lastFile.upload_percent ?? 0))}%` }} />
-                      </div>
-                      <p className="text-[11px] text-muted-foreground">正在传 WebDAV {lastFile.upload_percent ?? 0}%（{fmtSize(lastFile.upload_sent_bytes ?? 0)} / {fmtSize(lastFile.size_bytes)}），传完自动删服务器本地副本</p>
-                    </div>
-                  ) : lastFile?.upload_state === "queued" ? (
-                    <p className="text-[11px]" style={{ color: "#d97706" }}>已合成，排队传 WebDAV…</p>
-                  ) : null}
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    {ready.length > 0 ? (
-                      <Button
-                        variant="outline"
-                        size="sm"
-                        onClick={() => {
-                          setPlaySrc(`/api/v1/dss/record/files/${encodeURIComponent(ready[ready.length - 1])}/play`);
-                          setPlayName(ready[ready.length - 1]);
-                        }}
-                      >
-                        <Play className="size-3.5" /> 回放{ready.length > 1 ? `（最新一段）` : ""}
-                      </Button>
-                    ) : synthesizing ? (
-                      <span className="text-[11px] text-muted-foreground">合成完成后这里会出现回放按钮，不用刷新页面。</span>
-                    ) : outs.length === 0 && !isError ? (
-                      <span className="text-[11px] text-muted-foreground">暂无合成文件（录制时间太短或未产出片段）。</span>
-                    ) : null}
-                    <Button variant="outline" size="sm" onClick={() => void dismiss(t.cid)}>
-                      <X className="size-3.5" /> 清除
-                    </Button>
-                  </div>
-                  {ready.length > 1 ? (
-                    <p className="truncate text-[11px] text-muted-foreground">共 {ready.length} 段，全部在下方录像文件列表里。</p>
-                  ) : null}
-                </div>
-              );
-            })}
-          </div>
-        </section>
-      ) : null}
-
-      {/* 回放 */}
-      {playSrc ? (
-        <section className="rounded-xl border border-border bg-card p-3 space-y-2">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <span className="text-xs font-medium">回放：{playName}</span>
-            <Button variant="ghost" size="sm" onClick={() => { setPlaySrc(null); setPlayName(""); }}>
-              <X className="size-4" /> 关闭回放
-            </Button>
-          </div>
-          <video key={playSrc} src={playSrc} controls autoPlay playsInline className="w-full max-h-[460px] rounded bg-black" />
-        </section>
-      ) : null}
-
-      {/* 历史录像 */}
-      <section className="rounded-xl border border-border bg-card p-3 sm:p-4 space-y-2">
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <h2 className="text-sm font-semibold">录像文件（{files.length}）</h2>
-          <span className="text-xs text-muted-foreground">
-            按时间倒序 · 合计约 {fmtSize(totalLocal)}
-            {storage?.webdav_status?.running && storage.webdav_status.upload_file
-              ? ` · 正在传 WebDAV ${storage.webdav_status.upload_percent}%`
-              : storage?.webdav_status && storage.webdav_status.pending > 0
-                ? ` · WebDAV 待传 ${storage.webdav_status.pending} 个`
-                : ""}
-          </span>
-        </div>
-        {storage?.webdav_status?.running && storage.webdav_status.upload_file ? (
-          <div className="space-y-1">
-            <div className="h-1.5 w-full overflow-hidden rounded bg-muted">
-              <div className="h-full rounded bg-[#2563eb] transition-all" style={{ width: `${Math.min(100, Math.max(0, storage.webdav_status.upload_percent))}%` }} />
-            </div>
-            <p className="truncate text-[11px] text-muted-foreground">
-              上传中：{storage.webdav_status.upload_file} · {fmtSize(storage.webdav_status.upload_sent_bytes)} / {fmtSize(storage.webdav_status.upload_total_bytes)}（{storage.webdav_status.upload_percent}%）
-            </p>
-          </div>
-        ) : null}
-        {files.length === 0 ? (
-          <p className="text-xs text-muted-foreground">暂无录像文件。新建录制后，每 10 分钟合成一段会在这里出现。</p>
-        ) : (
-          <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-3">
-            {files.map((f) => (
-              <div key={f.name} className="flex flex-col gap-2 rounded-lg border border-border bg-background px-3 py-2.5 text-xs">
-                <div className="min-w-0">
-                  <div className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5">
-                    <span className="font-medium text-sm">{f.label || f.cid}</span>
-                    <span className="text-muted-foreground">{fmtTime(f.started_at_ms)}</span>
-                    {!f.complete ? (
-                      <span className="rounded border border-border px-1.5 py-0.5 text-[11px]" style={{ color: "#d97706" }}>录制中</span>
-                    ) : null}
-                    {f.has_audio ? (
-                      <span className="rounded border border-border px-1.5 py-0.5 text-[11px]" style={{ color: "#059669" }}>含声音</span>
-                    ) : (
-                      <span className="rounded border border-border px-1.5 py-0.5 text-[11px]" style={{ color: "#dc2626" }}>无声音</span>
-                    )}
-                    {f.webdav ? (
-                      <span className="rounded border border-border px-1.5 py-0.5 text-[11px]" style={{ color: "#2563eb" }}>WebDAV</span>
-                    ) : null}
-                    {f.upload_state === "uploading" ? (
-                      <span className="rounded border border-border px-1.5 py-0.5 text-[11px]" style={{ color: "#d97706" }}>上传中 {f.upload_percent ?? 0}%</span>
-                    ) : f.upload_state === "queued" ? (
-                      <span className="rounded border border-border px-1.5 py-0.5 text-[11px]" style={{ color: "#d97706" }}>排队上传</span>
-                    ) : null}
-                  </div>
-                  <div className="mt-0.5 truncate text-muted-foreground" title={f.name}>{fmtSize(f.size_bytes)} · {f.name}</div>
-                  {f.upload_state === "uploading" ? (
-                    <div className="h-1.5 w-full overflow-hidden rounded bg-muted">
-                      <div className="h-full rounded bg-[#2563eb] transition-all" style={{ width: `${Math.min(100, Math.max(0, f.upload_percent ?? 0))}%` }} />
-                    </div>
-                  ) : null}
-                </div>
-                <div className="mt-auto flex items-center gap-1.5">
-                  <Button
-                    variant="outline"
-                    size="sm"
-                    disabled={!f.complete}
-                    onClick={() => {
-                      setPlaySrc(`/api/v1/dss/record/files/${encodeURIComponent(f.name)}/play`);
-                      setPlayName(f.name);
-                    }}
-                  >
-                    <Play className="size-3.5" /> 回放
-                  </Button>
-                  <a
-                    href={`/api/v1/dss/record/files/${encodeURIComponent(f.name)}?download=1`}
-                    download={f.name}
-                    className="inline-flex h-8 items-center gap-1 rounded-md border border-border px-2.5 hover:bg-accent"
-                  >
-                    <Download className="size-3.5" /> 下载
-                  </a>
-                  <Button variant="ghost" size="icon-sm" aria-label={`删除 ${f.name}`} onClick={() => void remove(f.name)}>
-                    <Trash2 className="size-3.5 text-muted-foreground" />
-                  </Button>
-                </div>
+              <div className="relative min-w-0 overflow-hidden rounded-xl bg-black lg:min-h-0 lg:flex-1">
+                <video
+                  key={playName}
+                  src={`/api/v1/dss/record/files/${encodeURIComponent(playName)}/play`}
+                  controls autoPlay playsInline muted={isWatch} onError={() => setPlayError(true)}
+                  aria-label={playTitle}
+                  className="block max-h-[60vh] w-full object-contain lg:absolute lg:inset-0 lg:h-full lg:max-h-none"
+                />
               </div>
-            ))}
-          </div>
-        )}
-      </section>
+            )}
+          </section>
+        ) : null}
 
-      {isAdmin ? <WebDavSettings /> : (
-        <p className="text-xs text-muted-foreground">
-          WebDAV 存储配置仅管理员可见；你拥有「视频监控」权限即可新建、停止录制和删除录像。
-        </p>
-      )}
+        <TabsContent value="tasks" className={cn("min-w-0", playName && "lg:hidden")}>
+          <section id="recording-tasks" tabIndex={-1} className={jumpTarget}>
+            <Panel bodyClassName={panelBody}>
+              {msg && !errMsg ? <Banner tone="ok">{msg}</Banner> : null}
+              <div className="flex min-w-0 flex-wrap items-center justify-between gap-2">
+                <h2 className="text-base font-semibold">录制任务（{matchingTasks.length}）</h2>
+                {allTasks.length || taskFilter ? <RecordingFilters kind="任务" filter={taskFilter} onChange={setTaskFilter} /> : null}
+              </div>
+              {taskError ? <ErrorBlock message={tasks.length ? `保留上次任务状态。${taskError}` : taskError} retryable={!refreshing} onRetry={() => void refresh()} /> : null}
+              {statusLoading && !tasks.length ? <LoadingBlock label="正在读取录制任务…" rows={1} /> : null}
+              {!statusLoading && !matchingTasks.length && (!taskError || allTasks.length > 0) ? (
+                <EmptyBlock title={allTasks.length ? "没有匹配的任务" : "暂无录制任务"}
+                  action={allTasks.length ? <Button variant="outline" onClick={() => setTaskFilter(noFilter)}>清空筛选</Button> : <Button onClick={() => switchWorkspace("create")}>新建录制</Button>} />
+              ) : null}
+              {activeTasks.length > 0 ? (
+                <div className="min-w-0">
+                  <h3 className="text-sm font-medium text-muted-foreground">进行中 / 预约中（{activeTasks.length}）</h3>
+                  <ul className="divide-y divide-border">{activeTasks.map(renderTask)}</ul>
+                </div>
+              ) : null}
+              {doneTasks.length > 0 ? (
+                <div className="min-w-0">
+                  <h3 className="text-sm font-medium text-muted-foreground">已结束（{doneTasks.length}）</h3>
+                  {fileError ? <ErrorBlock message="录像文件状态更新失败，回放信息可能不完整。" retryable={!refreshing} onRetry={() => void refresh()} /> : null}
+                  <ul className="divide-y divide-border">{doneTasks.map(renderTask)}</ul>
+                </div>
+              ) : null}
+            </Panel>
+          </section>
+        </TabsContent>
+
+        <TabsContent value="files" className={cn("min-w-0", playName && "lg:hidden")}>
+          <section id="recording-files" tabIndex={-1} className={jumpTarget}>
+            <Panel title="录像文件" flush actions={
+              files.length || fileFilter ? <RecordingFilters kind="文件" filter={fileFilter} onChange={changeFileFilter} /> : null
+            }>
+              {storage ? (
+                <details className="content-inset min-w-0 pb-3 text-sm text-muted-foreground">
+                  <summary className="tnum cursor-pointer">
+                    磁盘剩余 {fmtSize(storage.free_bytes)}
+                    {webdav?.running && webdav.upload_file ? ` · WebDAV 上传中 ${webdav.upload_percent}%` : webdav?.pending ? ` · ${webdav.pending} 个待上传` : ""}
+                  </summary>
+                  <p className="tnum mt-2">本地录像 {fmtSize(storage.local_recordings_bytes ?? totalLocal)} · 磁盘共 {fmtSize(storage.total_bytes)} · WebDAV {storage.webdav_enabled ? "已启用" : "未启用"}</p>
+                  {webdav?.running && webdav.upload_file ? (
+                    <p className="tnum mt-1 [overflow-wrap:anywhere]">{webdav.upload_file} · {fmtSize(webdav.upload_sent_bytes)} / {fmtSize(webdav.upload_total_bytes)}</p>
+                  ) : null}
+                  {webdav?.last_error ? <p className="mt-1 text-destructive [overflow-wrap:anywhere]">{webdav.last_error}</p> : null}
+                </details>
+              ) : null}
+              {fileError ? <div className="content-inset pb-3"><ErrorBlock message={files.length ? `保留上次文件列表。${fileError}` : fileError} retryable={!refreshing} onRetry={() => void refresh()} /></div> : null}
+              {statusLoading && !files.length ? <LoadingBlock label="正在读取录像文件…" rows={1} /> : null}
+              {!statusLoading && !matchingFiles.length && (!fileError || files.length > 0) ? (
+                <EmptyBlock title={files.length ? "没有匹配的录像文件" : "暂无录像文件"}
+                  description={files.length ? undefined : "开始录制后，每 10 分钟合成一段。"}
+                  action={files.length ? <Button variant="outline" onClick={() => changeFileFilter(noFilter)}>显示全部</Button> : <Button onClick={() => switchWorkspace("create")}>新建录制</Button>} />
+              ) : null}
+              {matchingFiles.length > 0 ? (
+                <>
+                  <div className={cn(fileRow, "hidden border-y border-border bg-muted py-2 text-xs text-muted-foreground xl:grid")} aria-hidden>
+                    <div className={fileColumns}><span>机位</span><span>开始时间</span><span>大小</span><span>存储状态</span></div>
+                    <span className="text-right">操作</span>
+                  </div>
+                  <ul ref={fileListRef} className="min-w-0 divide-y divide-border border-t border-border xl:border-t-0">
+                    {matchingFiles.slice(offset, offset + pageSize).map((file) => {
+                      const expanded = expandedFile === file.name;
+                      const camera = cameraMap.get(file.cid);
+                      const label = file.label || (camera ? shortCamName(camera) : file.name);
+                      const timestamp = fmtTime(file.started_at_ms);
+                      return (
+                        <li key={file.name} data-expanded={expanded || undefined} className={cn(fileRow, "py-3 xl:py-2")}>
+                          <div className={cn(fileColumns, "tnum flex min-w-0 flex-wrap items-baseline gap-x-2 gap-y-0.5 text-sm text-muted-foreground")}>
+                            <h3 className="w-full min-w-0 font-medium text-foreground [overflow-wrap:anywhere] xl:truncate" title={label}>{label}</h3>
+                            <span>{timestamp}</span>
+                            <span>{fmtSize(file.size_bytes)}</span>
+                            <span>{file.name === playName ? "当前回放" : fileStatus(file)}</span>
+                          </div>
+                          <div className="flex flex-wrap items-center gap-1.5 sm:justify-end">
+                            <Button variant="secondary" size="sm" disabled={!file.complete} aria-label={`回放 ${label} ${timestamp}`}
+                              onClick={(ev) => play(file.name, ev.currentTarget)}>回放</Button>
+                            <FileDownload name={file.name} />
+                            <Button variant="ghost" size="sm" aria-expanded={expanded} aria-label={`${expanded ? "收起" : "查看"} ${label} ${timestamp} 详情`}
+                              onClick={() => setExpandedFile(expanded ? null : file.name)}>
+                              {expanded ? "收起" : "详情"}
+                            </Button>
+                          </div>
+                          {expanded ? (
+                            <div className="flex min-w-0 flex-wrap items-center justify-between gap-2 pb-1 text-sm text-muted-foreground sm:col-span-2">
+                              <div className="grid min-w-0 gap-1 [overflow-wrap:anywhere]">
+                                <p>{file.name}</p>
+                                <p>{file.has_audio ? "含声音" : "仅画面"} · {file.webdav ? "已存至 WebDAV" : "服务器本地"}
+                                  {file.upload_state === "uploading" ? ` · 已上传 ${fmtSize(file.upload_sent_bytes ?? 0)} / ${fmtSize(file.size_bytes)}` : null}
+                                </p>
+                              </div>
+                              <Button variant="outline" size="sm" aria-label={`删除 ${file.name}`} onClick={() => setAction({ kind: "remove", name: file.name })}>删除录像</Button>
+                            </div>
+                          ) : null}
+                        </li>
+                      );
+                    })}
+                  </ul>
+                </>
+              ) : null}
+              {matchingFiles.length > pageSize ? (
+                <div className="content-inset border-t border-border py-3">
+                  <Pager total={matchingFiles.length} limit={pageSize} offset={offset} onChange={(next) => {
+                    setFileOffset(next);
+                    setExpandedFile(null);
+                    jumpTo("recording-files");
+                  }} />
+                </div>
+              ) : null}
+            </Panel>
+          </section>
+        </TabsContent>
+        {isAdmin ? (
+          <TabsContent value="settings" keepMounted className="min-w-0">
+            {visitedSettings ? <WebDavSettings /> : null}
+          </TabsContent>
+        ) : null}
+      </Tabs>
+      {action ? (
+        <ConfirmDialog
+          open
+          title={`确认${actionLabel}？`}
+          description={`${action.name.replace(/(.{18})/g, "$1\u200b")}。${action.kind === "remove" ? (fileMap.get(action.name)?.webdav ? "将同时请求删除 WebDAV 上的录像，无法恢复。" : "删除后无法恢复。") : action.kind === "dismiss" ? "只清除任务记录，不删除录像文件。" : "仅影响此通道的当前任务。"}${actionError}`}
+          busy={actionBusy}
+          confirmLabel={actionLabel}
+          onOpenChange={(open) => {
+            if (!open && !actionBusy) {
+              setAction(null);
+              setActionError("");
+            }
+          }}
+          onConfirm={() => void confirmAction()}
+        />
+      ) : null}
     </div>
   );
 }

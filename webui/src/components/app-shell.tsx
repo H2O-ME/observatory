@@ -557,8 +557,14 @@ export function AppShell() {
                 watch
                   ? "max-w-none px-2.5 pt-3 pb-4"
                   : desktop
-                    ? "max-w-[1360px] px-8 pt-7 pb-10 xl:px-10"
-                    : "max-w-3xl px-4 pt-5 pb-8",
+                    ? pathname === "/dss" || pathname === "/dss/"
+                      ? "h-full p-4"
+                      : cn(
+                          "max-w-[1440px] px-6 py-5 xl:px-8 xl:py-6",
+                          /^\/devices?\/[^/]+\/files\/?$/.test(pathname) && "h-full",
+                          (pathname === "/recordings" || pathname === "/recordings/") && "flex min-h-full flex-col",
+                        )
+                    : "max-w-3xl px-4 pt-4 pb-6",
               )}
             >
               <Outlet />

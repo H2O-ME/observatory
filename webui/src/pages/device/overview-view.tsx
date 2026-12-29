@@ -13,19 +13,28 @@ import {
   Unplug,
 } from "lucide-react";
 
-import { Meter, RingMeter } from "@/components/meter";
-import { Panel, PanelRow } from "@/components/panel";
+import { captureCardValue } from "@/lib/presence";
+import { Panel } from "@/components/panel";
 import { Banner } from "@/components/async-state";
 import { ConfirmDialog } from "@/components/confirm-dialog";
+import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import { Field, FieldLabel } from "@/components/ui/field";
+import { Field, FieldGroup, FieldLabel } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
 import { api, isApiError } from "@/lib/api";
 import type { Device } from "@/lib/types";
 import { formatBytes, formatDateTime, formatDuration, formatAge } from "@/lib/format";
 import { capabilitiesOf, captureStatusBanner, selfUpdateBlockedReason, transportOf } from "@/lib/presence";
-import { useViewport } from "@/hooks/use-viewport";
 import { cn } from "@/lib/utils";
+
+function InfoRow({ label, value }: { label: string; value: string }) {
+  return (
+    <div className="grid min-w-0 grid-cols-[5rem_minmax(0,1fr)] items-baseline gap-2 text-sm sm:grid-cols-[6rem_minmax(0,1fr)]">
+      <dt className="break-words text-muted-foreground">{label}</dt>
+      <dd className="tnum min-w-0 [overflow-wrap:anywhere]">{value}</dd>
+    </div>
+  );
+}
 
 function num(source: Record<string, unknown>, key: string): number | null {
   const value = source[key];
@@ -60,33 +69,8 @@ interface Props {
   onRefresh: () => void;
 }
 
-/** Ring plus the percentage beside it: the chart carries shape, the number carries weight. */
-function UsageGauge({
-  label,
-  value,
-  size,
-}: {
-  label: string;
-  value: number | null;
-  size: number;
-}) {
-  return (
-    <div className="flex min-w-0 flex-col items-center">
-      <RingMeter
-        label={label}
-        value={value}
-        showValue={false}
-        showLabel={false}
-        size={size}
-        stroke={6}
-      />
-      <span className="tnum mt-2 text-2xl leading-8 font-semibold tracking-[-0.02em] text-foreground">
-        {value === null ? "—" : `${Math.round(value)}%`}
-      </span>
-      <span className="mt-1 text-xs text-muted-foreground">{label}</span>
-    </div>
-  );
-}
+const rowClass = "flex min-w-0 items-center justify-between gap-3 border-b border-border-soft px-4 py-4 last:border-0 sm:px-6";
+const bodyClass = "px-4 pt-1 pb-4 sm:px-6 sm:pb-6";
 
 /**
  * Rename form.
@@ -116,18 +100,17 @@ function RenamePanel({ device, onSaved }: { device: Device; onSaved: () => void 
 
   return (
     <Panel
-      title="重命名"
-      hint="显示名称与备注只影响控制台，不会下发到设备。"
-      actions={dirty ? <span className="text-xs text-warning">未保存</span> : null}
-      className="min-w-0"
-      bodyClassName="px-6 pt-1 pb-4"
+      title="名称与备注"
+      hint="只在控制台显示，不会更改设备的主机名。"
+      actions={dirty ? <Badge variant="warning">未保存</Badge> : null}
+      bodyClassName={bodyClass}
     >
-      <div className="space-y-4">
+      <FieldGroup className="gap-4">
         <Field>
           <FieldLabel htmlFor="device-name">显示名称</FieldLabel>
           <Input
             id="device-name"
-            className="w-full border-transparent bg-muted focus-visible:ring-1 focus-visible:ring-ring"
+            className="h-11 w-full lg:h-9"
             value={name}
             onChange={(event) => {
               setDirty(true);
@@ -139,7 +122,7 @@ function RenamePanel({ device, onSaved }: { device: Device; onSaved: () => void 
           <FieldLabel htmlFor="device-note">备注</FieldLabel>
           <Input
             id="device-note"
-            className="w-full border-transparent bg-muted focus-visible:ring-1 focus-visible:ring-ring"
+            className="h-11 w-full lg:h-9"
             value={note}
             onChange={(event) => {
               setDirty(true);
@@ -148,16 +131,16 @@ function RenamePanel({ device, onSaved }: { device: Device; onSaved: () => void 
           />
         </Field>
         <Button
-          className="h-9 w-24 rounded-md"
+          className="h-11 w-full sm:w-auto sm:self-end lg:h-9"
           onClick={() => save.mutate()}
           disabled={save.isPending}
         >
-          保存
+          {save.isPending ? "保存中…" : "保存名称与备注"}
         </Button>
         {save.isError ? (
-          <span className="text-xs text-destructive">{errorText(save.error, "保存失败")}</span>
+          <span role="alert" className="text-xs text-destructive">{errorText(save.error, "保存失败")}</span>
         ) : null}
-      </div>
+      </FieldGroup>
     </Panel>
   );
 }
@@ -172,8 +155,6 @@ function RenamePanel({ device, onSaved }: { device: Device; onSaved: () => void 
 export function OverviewView({ device, onRefresh }: Props) {
   const queryClient = useQueryClient();
   const navigate = useNavigate();
-  const viewport = useViewport();
-  const watch = viewport === "watch";
   const [message, setMessage] = useState("");
   const [error, setError] = useState("");
   /** One dialog for all destructive actions; `null` = closed. */
@@ -264,11 +245,31 @@ export function OverviewView({ device, onRefresh }: Props) {
   const sessions = Array.isArray(device.sysinfo.sessions) ? (device.sysinfo.sessions as SessionRow[]) : [];
   const canDeleteRecord = device.presence.state === "offline" || device.presence.state === "uninstalled";
 
-  const bodyText = watch ? "text-xs" : "text-xs";
-  const metaText = watch ? "text-xs" : "text-xs";
+  const pythonOffline = Boolean(device.presence.python_offline) || device.go?.python_state === "offline" || device.go?.python_state === "uninstalled";
+  const agent = device.go
+    ? pythonOffline ? "Go 独立接管" : "Python + Go 并存"
+    : device.agent_impl?.toLowerCase() === "go" ? "Go" : "Python";
+  const resources = [
+    ["CPU 占用", cpu == null ? "—" : `${cpu.toFixed(0)}%`],
+    ["内存占用", memory == null ? "—" : `${memory.toFixed(0)}%`],
+    ["内存总量", formatBytes(memTotal)],
+    ["处理器", text(device.sysinfo, "cpu_model") || "—"],
+    ["运行时长", formatDuration(num(device.sysinfo, "uptime_s"))],
+    ["当前用户", text(device.sysinfo, "username") || "—"],
+  ];
+  const identity = [
+    ["主机名", device.hostname || "—"],
+    ["设备标识", device.uid],
+    ["系统", `${device.os_name} ${device.os_version}`.trim() || "—"],
+    ["架构", device.arch || "—"],
+    ["受控端", `${agent} · v${device.agent_version || "?"}${device.protocol ? ` · 协议 ${device.protocol}` : ""}`],
+    ["通道", transport === "ws" ? "WebSocket（实时）" : transport === "poll" ? "HTTP 轮询（无实时控制）" : "无活动通道"],
+    ["注册时间", formatDateTime(device.enrolled_at_ms)],
+    ["最近上报", `${formatDateTime(device.last_seen_ms)}（${formatAge(device.presence.age_ms)}）`],
+  ];
 
   return (
-    <div className={cn("min-w-0 pb-10", watch ? "space-y-3" : "space-y-4")}>
+    <div className="grid min-w-0 grid-cols-1 gap-4">
       {message ? (
         <Banner tone="ok" icon={CheckCircle2}>
           {message}
@@ -282,207 +283,88 @@ export function OverviewView({ device, onRefresh }: Props) {
 
       {captureBanner ? (
         <Banner tone={captureBanner.tone} icon={captureBannerIcon} title={captureBanner.title}>
-          <p className={cn("text-muted-foreground", metaText)}>{captureBanner.detail}</p>
+          <p className="text-xs leading-relaxed text-muted-foreground">{captureBanner.detail}</p>
         </Banner>
       ) : null}
 
-      {/* 0.3.25 重排：放弃「每行 2+1」的行式网格——磁盘块数不受控，行内
-          左右高度永远对不齐，矮的那格下面就是洞。改成两列瀑布：左列
-          （2/3）= 资源占用 + 设备信息，右列（1/3）= 磁盘 + 登录会话，
-          两列总高天然接近。 */}
-      <div className="grid min-w-0 grid-cols-1 items-start gap-6 lg:grid-cols-3">
-        <div
-          className={cn(
-            "flex min-w-0 flex-col gap-6",
-            disks.length > 0 || sessions.length > 0 ? "lg:col-span-2" : "lg:col-span-3",
-          )}
-        >
-          <Panel title="资源占用" className="min-w-0">
-          <div className="flex min-w-0 flex-col items-center gap-6 sm:flex-row sm:gap-10">
-            <div className="flex w-full shrink-0 items-center justify-center gap-6 sm:w-[200px]">
-              <UsageGauge label="CPU" value={cpu} size={watch ? 68 : 80} />
-              <UsageGauge label="内存" value={memory} size={watch ? 68 : 80} />
-            </div>
-            <dl className="grid w-full min-w-0 flex-1 grid-cols-2 gap-x-4 gap-y-6 sm:w-auto">
-              <div className="min-w-0">
-                <dt className="text-sm text-muted-foreground">内存总量</dt>
-                <dd
-                  className="tnum mt-1 truncate text-sm font-medium text-foreground"
-                  title={formatBytes(memTotal)}
-                >
-                  {formatBytes(memTotal)}
-                </dd>
-              </div>
-              <div className="min-w-0">
-                <dt className="text-sm text-muted-foreground">运行时长</dt>
-                <dd
-                  className="mt-1 truncate text-sm font-medium text-foreground"
-                  title={formatDuration(num(device.sysinfo, "uptime_s"))}
-                >
-                  {formatDuration(num(device.sysinfo, "uptime_s"))}
-                </dd>
-              </div>
-              <div className="min-w-0">
-                <dt className="text-sm text-muted-foreground">处理器</dt>
-                <dd
-                  className="mt-1 truncate text-sm font-medium text-foreground"
-                  title={text(device.sysinfo, "cpu_model") || "—"}
-                >
-                  {text(device.sysinfo, "cpu_model") || "—"}
-                </dd>
-              </div>
-              <div className="min-w-0">
-                <dt className="text-sm text-muted-foreground">当前用户</dt>
-                <dd
-                  className="mt-1 truncate text-sm font-medium text-foreground"
-                  title={text(device.sysinfo, "username") || "—"}
-                >
-                  {text(device.sysinfo, "username") || "—"}
-                </dd>
-              </div>
-            </dl>
-          </div>
-          </Panel>
-
-          <Panel title="设备信息">
-            <dl className="grid min-w-0 grid-cols-1 gap-x-12 gap-y-4 sm:grid-cols-2">
-              <div className="min-w-0 sm:col-span-2">
-                <PanelRow label="设备标识">
-                  <span className="tnum truncate font-mono text-xs" title={device.uid}>
-                    {device.uid}
+      <Panel bodyClassName="grid min-w-0 grid-cols-1 items-start gap-4 lg:grid-cols-2">
+        <section className="min-w-0">
+          <h2 className="mb-3">设备信息</h2>
+          <dl className="grid min-w-0 gap-3">
+            {identity.map(([label, value]) => (
+              <InfoRow key={label} label={label} value={value} />
+            ))}
+            {device.go ? <InfoRow label="Go 端" value={`v${device.go.agent_version || "?"} · ${device.go.state}`} /> : null}
+          </dl>
+        </section>
+        <section className="min-w-0 border-t border-border pt-4 lg:border-t-0 lg:border-l lg:pt-0 lg:pl-6">
+          <h2 className="mb-3">资源与存储</h2>
+          <dl className="grid min-w-0 gap-3">
+            {resources.map(([label, value]) => (
+              <InfoRow key={label} label={label} value={value} />
+            ))}
+            <InfoRow label="截屏状态" value={captureCardValue(capture)} />
+            {disks.map((disk, index) => {
+              const total = disk.total ?? 0;
+              const used = total > 0 && typeof disk.free === "number" ? Math.max(0, total - disk.free) : null;
+              const percent = used === null ? disk.percent : (used / total) * 100;
+              const usage = percent == null ? "" : `已用 ${Math.round(percent)}% · `;
+              return (
+                <InfoRow
+                  key={disk.mount ?? index}
+                  label={`磁盘 ${disk.mount ?? index + 1}`}
+                  value={`${usage}可用 ${formatBytes(disk.free)} / ${formatBytes(disk.total)}`}
+                />
+              );
+            })}
+          </dl>
+        </section>
+        {sessions.length > 0 ? (
+          <section className="min-w-0 border-t border-border pt-4 lg:col-span-2">
+            <h2 className="mb-3">登录会话</h2>
+            <ul className="grid min-w-0 gap-2 sm:grid-cols-2">
+              {sessions.map((session) => (
+                <li key={session.session_id} className="flex min-w-0 flex-wrap items-baseline gap-x-3 gap-y-1 text-sm">
+                  <span className="break-all">{session.username || "未登录"}</span>
+                  <span className="tnum text-muted-foreground">
+                    会话 {session.session_id ?? "—"}{session.is_console ? " · 控制台" : ""} · {session.state || "—"}
                   </span>
-                </PanelRow>
-              </div>
-              <div className="min-w-0">
-                <PanelRow label="系统">
-                  <span className="truncate" title={`${device.os_name} ${device.os_version}`}>
-                    {device.os_name} {device.os_version}
-                  </span>
-                </PanelRow>
-              </div>
-              <div className="min-w-0">
-                <PanelRow label="架构">
-                  <span className="truncate">{device.arch}</span>
-                </PanelRow>
-              </div>
-              <div className="min-w-0">
-                <PanelRow label="受控端">
-                  <span className="tnum truncate">
-                    v{device.agent_version || "?"}
-                    {device.protocol ? ` · 协议 ${device.protocol}` : ""}
-                  </span>
-                </PanelRow>
-              </div>
-              <div className="min-w-0">
-                <PanelRow label="通道">
-                  <span className="truncate">
-                    {transport === "ws"
-                      ? "WebSocket（实时）"
-                      : transport === "poll"
-                        ? "HTTP 轮询（无实时控制）"
-                        : "无活动通道"}
-                  </span>
-                </PanelRow>
-              </div>
-              <div className="min-w-0">
-                <PanelRow label="注册时间">
-                  <span className="truncate">{formatDateTime(device.enrolled_at_ms)}</span>
-                </PanelRow>
-              </div>
-              <div className="min-w-0">
-                <PanelRow label="最近上报">
-                  <span className="truncate">
-                    {formatDateTime(device.last_seen_ms)}（{formatAge(device.presence.age_ms)}）
-                  </span>
-                </PanelRow>
-              </div>
-            </dl>
-          </Panel>
-        </div>
-
-        {(disks.length > 0 || sessions.length > 0) && (
-          <div className="flex min-w-0 flex-col gap-6">
-            {disks.length > 0 ? (
-              <Panel title="磁盘" className="min-w-0">
-            <div className="space-y-3">
-              {disks.map((disk, index) => {
-                // Bar length = 已用占比, derived from the server's total/free
-                // pair (fall back to the agent's own percent when totals are
-                // missing). High fill therefore reads as "almost full".
-                const total = disk.total ?? 0;
-                const used = total > 0 ? Math.max(0, total - (disk.free ?? 0)) : 0;
-                const usedPercent =
-                  total > 0
-                    ? (used / total) * 100
-                    : typeof disk.percent === "number"
-                      ? disk.percent
-                      : null;
-                return (
-                  <div key={`${disk.mount ?? index}`} className="min-w-0">
-                    <Meter
-                      label={`${disk.mount ?? "?"} · 已用 ${formatBytes(used)}`}
-                      value={usedPercent}
-                      hint={`共 ${formatBytes(total)} · 剩余 ${formatBytes(disk.free ?? 0)}`}
-                    />
-                  </div>
-                );
-              })}
-            </div>
-              </Panel>
-            ) : null}
-
-            {sessions.length > 0 ? (
-              <Panel title="登录会话" className="min-w-0">
-                <ul className="space-y-2">
-                  {sessions.map((session) => (
-                    <li
-                      key={session.session_id}
-                      className={cn(
-                        "grid min-w-0 grid-cols-[minmax(0,1fr)_auto] items-center gap-2 text-foreground",
-                        bodyText,
-                      )}
-                    >
-                      <span className="min-w-0 truncate">
-                        会话 {session.session_id} · {session.username || "（未登录）"}
-                      </span>
-                      <span className={cn("shrink-0 text-muted-foreground", metaText)}>
-                        {session.state}
-                      </span>
-                    </li>
-                  ))}
-                </ul>
-              </Panel>
-            ) : null}
-          </div>
-        )}
-      </div>
+                </li>
+              ))}
+            </ul>
+          </section>
+        ) : null}
+      </Panel>
 
       {selfUpdateBlocked ? (
         <Banner tone="warn" icon={TriangleAlert} title="无法自动升级">
           <p>{selfUpdateBlocked}</p>
-          <p className={cn("mt-1 text-muted-foreground", metaText)}>
+          <p className="mt-1 text-xs leading-relaxed text-muted-foreground">
             该版本不在自动更新路径上，服务器不会向它推送新版本。请在目标机器上重新运行最新的安装脚本（覆盖安装，设备标识与历史记录都会保留）。
           </p>
         </Banner>
       ) : null}
 
-      <div className="grid min-w-0 grid-cols-1 items-start gap-6 lg:grid-cols-2">
+      <div className="grid min-w-0 grid-cols-1 items-start gap-4 lg:grid-cols-2">
+        <div className="grid min-w-0 grid-cols-1 gap-4">
+          <RenamePanel device={device} onSaved={onRefresh} />
           <Panel
             title="远程操作"
-            hint="命令通道可用时才能下发；重启只影响受控端服务。"
+            hint={commandBusAvailable ? "请先核对设备和操作范围。" : "命令通道不可用，当前无法重载配置或重启服务。"}
             flush
-            className="min-w-0"
           >
             <ul className="flex flex-col">
-              <li className="flex items-center justify-between gap-3 border-b border-border-soft px-6 py-4 last:border-0">
+              <li className={rowClass}>
                 <div className="min-w-0">
                   <p className="text-sm font-medium text-foreground">立即截图</p>
-                  <p className="mt-1 text-xs text-muted-foreground">让受控端立即截一张图</p>
+                  <p className={cn("mt-1 text-xs", capabilities.screenshot ? "text-muted-foreground" : "text-warning")}>
+                    {capabilities.screenshot ? "仅限经授权的设备与桌面会话" : "设备当前未提供截图能力"}
+                  </p>
                 </div>
                 <Button
                   variant="outline"
                   size="sm"
-                  className="h-8"
+                  className="h-11 lg:h-9"
                   disabled={!capabilities.screenshot || act.isPending}
                   title={capabilities.screenshot ? "让受控端立即截一张图" : "受控端当前无法截图"}
                   onClick={() => act.mutate({ type: "screenshot" })}
@@ -491,7 +373,7 @@ export function OverviewView({ device, onRefresh }: Props) {
                   截图
                 </Button>
               </li>
-              <li className="flex items-center justify-between gap-3 border-b border-border-soft px-6 py-4 last:border-0">
+              <li className={rowClass}>
                 <div className="min-w-0">
                   <p className="text-sm font-medium text-foreground">重新加载配置</p>
                   <p className="mt-1 text-xs text-muted-foreground">不重启服务，重新读取服务端设置</p>
@@ -499,7 +381,7 @@ export function OverviewView({ device, onRefresh }: Props) {
                 <Button
                   size="sm"
                   variant="outline"
-                  className="h-8"
+                  className="h-11 lg:h-9"
                   disabled={!commandBusAvailable || act.isPending}
                   title={commandBusAvailable ? "重新加载受控端配置" : "没有可用的命令通道"}
                   onClick={() => act.mutate({ type: "reload_config" })}
@@ -508,7 +390,7 @@ export function OverviewView({ device, onRefresh }: Props) {
                   重载
                 </Button>
               </li>
-              <li className="flex items-center justify-between gap-3 border-b border-border-soft px-6 py-4 last:border-0">
+              <li className={rowClass}>
                 <div className="min-w-0">
                   <p className="text-sm font-medium text-foreground">重启受控端</p>
                   <p className="mt-1 text-xs text-muted-foreground">只重启服务，不会重启机器</p>
@@ -516,7 +398,7 @@ export function OverviewView({ device, onRefresh }: Props) {
                 <Button
                   size="sm"
                   variant="outline"
-                  className="h-8"
+                  className="h-11 lg:h-9"
                   disabled={!commandBusAvailable || act.isPending}
                   title={commandBusAvailable ? "重启受控端服务（不会重启机器）" : "没有可用的命令通道"}
                   onClick={() => setPending("restart")}
@@ -525,19 +407,26 @@ export function OverviewView({ device, onRefresh }: Props) {
                   重启
                 </Button>
               </li>
-              <li className="flex items-center justify-between gap-3 border-b border-border-soft px-6 py-4 last:border-0">
+            </ul>
+          </Panel>
+        </div>
+
+        <div className="grid min-w-0 grid-cols-1 gap-4">
+          <Panel title="卸载受控端" tone="danger" hint="卸载将停止服务并移除程序，设备记录仍会保留。" flush>
+            <ul>
+              <li className={rowClass}>
                 <div className="min-w-0">
                   <p className="text-sm font-medium text-foreground">远程卸载</p>
                   <p className={cn("mt-1 text-xs", capabilities.uninstall ? "text-muted-foreground" : "text-warning")}>
                     {capabilities.uninstall
-                      ? "以 SYSTEM 权限自我清理，不弹 UAC"
-                      : `当前不可卸载（${device.presence.reason}）`}
+                      ? "会中断现有连接，设备端不会弹出确认。"
+                      : device.presence.reason || "设备当前未提供卸载能力"}
                   </p>
                 </div>
                 <Button
                   size="sm"
                   variant="outline"
-                  className="h-8 text-destructive"
+                  className="h-11 text-destructive lg:h-9"
                   disabled={!capabilities.uninstall || uninstall.isPending}
                   title={capabilities.uninstall ? "以 SYSTEM 权限自我清理，不弹 UAC" : "设备当前不可下发卸载指令"}
                   onClick={() => setPending("uninstall")}
@@ -548,19 +437,15 @@ export function OverviewView({ device, onRefresh }: Props) {
               </li>
             </ul>
           </Panel>
-
-        <div className="flex min-w-0 flex-col gap-6">
-          <RenamePanel device={device} onSaved={onRefresh} />
-
           <Panel
             title="数据清理"
             tone="danger"
-            hint="删除记录会同时清除本地画面与归档仓库中的文件。"
+            hint="以下操作无法撤销。清空画面与删除设备记录的影响范围不同。"
             flush
             className="min-w-0"
           >
             <ul className="flex flex-col">
-              <li className="flex items-center justify-between gap-3 border-b border-border-soft px-6 py-4 last:border-0">
+              <li className={rowClass}>
                 <div className="min-w-0">
                   <p className="text-sm font-medium text-foreground">清空历史画面</p>
                   <p className="mt-1 text-xs text-muted-foreground">保留设备与归档远端副本</p>
@@ -568,7 +453,7 @@ export function OverviewView({ device, onRefresh }: Props) {
                 <Button
                   size="sm"
                   variant="outline"
-                  className="h-8"
+                  className="h-11 text-destructive lg:h-9"
                   disabled={purgeFrames.isPending}
                   onClick={() => setPending("purge")}
                 >
@@ -576,7 +461,7 @@ export function OverviewView({ device, onRefresh }: Props) {
                   清空
                 </Button>
               </li>
-              <li className="flex items-center justify-between gap-3 border-b border-border-soft px-6 py-4 last:border-0">
+              <li className={rowClass}>
                 <div className="min-w-0">
                   <p className="text-sm font-medium text-foreground">删除设备记录</p>
                   <p className="mt-1 text-xs text-muted-foreground">
@@ -586,7 +471,7 @@ export function OverviewView({ device, onRefresh }: Props) {
                 <Button
                   size="sm"
                   variant="outline"
-                  className="h-8 text-destructive"
+                  className="h-11 text-destructive lg:h-9"
                   disabled={remove.isPending || !canDeleteRecord}
                   title={canDeleteRecord ? "删除这台设备的历史记录" : "设备仍有活动通道，请先远程卸载"}
                   onClick={() => setPending("delete")}
@@ -614,16 +499,16 @@ export function OverviewView({ device, onRefresh }: Props) {
                 ? "清空历史画面"
                 : "删除设备记录"
         }
-        description={
+        description={`目标设备：${device.name || device.uid}（${device.hostname || device.uid}）。${
           pending === "restart"
-            ? "受控端服务会立即重启，机器不会重启；重启期间实时控制与文件操作会短暂中断。"
+            ? "只重启受控端服务，不重启机器。实时控制与文件操作会短暂中断。"
             : pending === "uninstall"
-              ? "受控端服务以 SYSTEM 权限自我清理：停止服务、删除程序与自启动，不会弹出 UAC。设备记录随后标记为已卸载。"
+              ? "将以 SYSTEM 权限停止服务、删除程序与自启动，设备端不会弹出 UAC 确认。设备记录随后标记为已卸载。"
               : pending === "purge"
-                ? "删除该设备在本地的全部历史画面与缩略图，不可恢复；归档仓库中的远端副本不受影响。"
-                : "删除设备记录并清理本地数据；设备必须已离线或已卸载。此操作不可撤销。"
-        }
-        confirmLabel={pending === "delete" ? "删除记录" : pending === "uninstall" ? "卸载" : "继续"}
+                ? "将删除本地全部历史画面与缩略图，无法恢复。归档仓库中的远端副本不受影响。"
+                : "将删除设备记录、本地画面和归档仓库中的文件。此操作不可撤销。"
+        }`}
+        confirmLabel={pending === "restart" ? "重启服务" : pending === "uninstall" ? "确认卸载" : pending === "purge" ? "清空画面" : "删除记录"}
         busy={act.isPending || uninstall.isPending || purgeFrames.isPending || remove.isPending}
         onConfirm={() => {
           if (pending === "restart") act.mutate({ type: "restart_agent", confirm: true });
