@@ -33,6 +33,8 @@ function str(v: unknown): string {
 }
 
 export function routeBadgesOf(device: Device): RouteBadges {
+  const goR = parseRoute(rec(device.go?.sysinfo));
+  if (goR.mainEdge || goR.uploadEdge) return goR;
   return parseRoute((device.sysinfo || {}) as Record<string, unknown>);
 }
 
