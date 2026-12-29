@@ -11,6 +11,7 @@ import {
 } from "@/components/async-state";
 import { FrameView } from "@/components/frame-view";
 import { Panel } from "@/components/panel";
+import { FeatureRouteBadge } from "@/components/route-badges";
 import { Badge } from "@/components/ui/badge";
 import { Field, FieldLabel } from "@/components/ui/field";
 import { Button, buttonVariants } from "@/components/ui/button";
@@ -20,7 +21,7 @@ import { useViewport } from "@/hooks/use-viewport";
 import { api, isApiError } from "@/lib/api";
 import { formatBytes, formatDateTime, frameTimeMs } from "@/lib/format";
 import { dayWindow, formatWindow, parseDateTimeLocal, toDateTimeLocal } from "@/lib/time-window";
-import type { Frame } from "@/lib/types";
+import type { Device, Frame } from "@/lib/types";
 import { useServerNow } from "@/store/clock";
 import { cn } from "@/lib/utils";
 
@@ -35,6 +36,9 @@ const DAY_OPTIONS = [
 
 interface DeviceLike {
   uid: string;
+  agent_impl?: string;
+  sysinfo?: Record<string, unknown>;
+  go?: Device["go"];
 }
 
 interface HourGroup {
@@ -358,6 +362,7 @@ export function TimelineView({ device }: { device: DeviceLike }) {
             })}
           </div>
           <div className="flex flex-wrap items-center justify-between gap-2">
+            <FeatureRouteBadge device={device as Device} feature="timeline" />
             <Button size="sm" variant="ghost" className="h-11 lg:h-9" onClick={() => void feedQuery.refetch()} disabled={feedQuery.isFetching || !timeWindow}>
               <RefreshCw className={cn(feedQuery.isFetching && "animate-spin")} aria-hidden />
               刷新

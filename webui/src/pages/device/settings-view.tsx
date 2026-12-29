@@ -6,6 +6,7 @@ import { Lock, RotateCcw, Save, TriangleAlert } from "lucide-react";
 import { Banner, EmptyBlock, ErrorBlock, LoadingBlock } from "@/components/async-state";
 import { MetaChip } from "@/components/page-header";
 import { Panel } from "@/components/panel";
+import { FeatureRouteBadge } from "@/components/route-badges";
 import { Section } from "@/components/section";
 import { Badge } from "@/components/ui/badge";
 import { Button, buttonVariants } from "@/components/ui/button";
@@ -180,7 +181,10 @@ export function DeviceSettingsView({ device }: { device: Device }) {
     <div className="w-full min-w-0">
       <div className="grid min-w-0 grid-cols-1 gap-4 sm:grid-cols-[minmax(0,1fr)_auto] sm:items-center">
         <div className="min-w-0">
-          <h2 className="text-base font-semibold">设备设置</h2>
+          <h2 className="text-base font-semibold">
+            设备设置
+            <FeatureRouteBadge device={device} feature="settings" className="font-normal" />
+          </h2>
           <p className="mt-1 text-sm leading-relaxed text-muted-foreground">
             仅影响 <span className="break-all font-medium text-foreground">{device.name || uid}</span>。其他设备请查看
             <Link to="/settings" className="ml-1 text-primary underline underline-offset-4">全局设置</Link>。

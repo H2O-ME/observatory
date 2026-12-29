@@ -4,6 +4,7 @@ import { Expand, Keyboard, Lock, MousePointer2, Power, RefreshCw, Shrink, WifiOf
 
 import { FrameStage } from "@/components/frame-view";
 import { Panel } from "@/components/panel";
+import { FeatureRouteBadge } from "@/components/route-badges";
 import { StatStrip } from "@/components/stat-card";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
@@ -1964,7 +1965,7 @@ export function LiveView({ device }: Props) {
       <div className="grid min-w-0 gap-2 sm:grid-cols-[minmax(0,1fr)_auto] sm:items-center">
         <p
           className={cn(
-            "grid min-w-0 grid-cols-[auto_minmax(0,1fr)] items-center gap-2 text-sm font-medium",
+            "grid min-w-0 grid-cols-[auto_minmax(0,1fr)_auto] items-center gap-2 text-sm font-medium",
             STATUS_TONE[status],
           )}
           title={statusText}
@@ -1973,6 +1974,7 @@ export function LiveView({ device }: Props) {
           <span className="min-w-0 leading-relaxed [overflow-wrap:anywhere]" role="status" aria-live="polite">
             {statusText}
           </span>
+          <FeatureRouteBadge device={device} feature="live" className="font-sans text-[10px] font-normal" />
         </p>
         <div className="grid grid-cols-2 gap-2 sm:flex sm:flex-wrap sm:items-center sm:gap-2">
           {session ? (

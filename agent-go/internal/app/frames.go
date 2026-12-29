@@ -3,6 +3,7 @@ package app
 
 import (
 	"context"
+	"fmt"
 	"log"
 	"time"
 
@@ -48,7 +49,7 @@ func (a *App) heartbeatPayload() map[string]any {
 		"control_active": a.controlActive.Load(),
 	}
 	// 线路徽标只上报真实证据：
-	//   - 主链路：当前活动 socket 真实连接的域名经服务端下发 edge_map 查出服务商，DoH 为对端 IP 命中 DoH 结果集；
+	//   - 主链路：当前活动连接握手/响应头真实识别出的服务商（ESA/Cloudflare），DoH 为对端 IP 命中本机 DoH 结果集；
 	//   - 上传：最近一次真实成功（2xx）上传所用的连接证据（从未成功上传过则不上报上传徽标）。
 	mf := a.client.MainRouteFactsOf(a.Link.Carrier())
 	routePayload := map[string]any{
@@ -68,6 +69,30 @@ func (a *App) heartbeatPayload() map[string]any {
 	}
 	payload["state"] = statePayload
 	return payload
+}
+
+// routeWatchLoop 监测真实链路证据变化（主链路切换/ECH/DoH 变化、上传落点或加密证据变化），
+// 一旦变化立即触发一次心跳上报，使控制台各功能页徽标秒级跟上真实链路。
+func (a *App) routeWatchLoop(ctx context.Context) {
+	var last string
+	ticker := time.NewTicker(2 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			mf := a.client.MainRouteFactsOf(a.Link.Carrier())
+			cur := fmt.Sprintf("%s|%s|%t|%t", a.Link.Carrier(), mf.Edge, mf.Doh, mf.ECH)
+			if upEdge, upDoh, upECH, ok := a.client.LastUploadFacts(); ok {
+				cur += fmt.Sprintf("|%s|%t|%t", upEdge, upDoh, upECH)
+			}
+			if last != "" && cur != last {
+				a.Link.RequestHeartbeat()
+			}
+			last = cur
+		}
+	}
 }
 
 // wakeCapture 唤醒周期采集循环：配置变更、控制会话结束后立即重新评估，

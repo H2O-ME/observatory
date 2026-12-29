@@ -103,13 +103,8 @@ def _merge_sysinfo_report(device: Device, body: AgentReport) -> None:
     state = body.get("state")
     route = state.get("route") if isinstance(state, dict) else None
     if isinstance(route, dict) and (route.get("main_edge") or route.get("upload_edge")):
-        prev_route = (device.sysinfo or {}).get("route")
-        prev_route = prev_route if isinstance(prev_route, dict) else {}
-        upload_edge = str(route.get("upload_edge") or "")[:16]
-        upload_mode = str(route.get("upload_mode") or "")[:24]
-        if not upload_edge and "upload_edge" in prev_route and not route.get("upload_edge"):
-            # 保持最近一次真实成功上传的证据，除非本次明确上报了新的上传证据
-            upload_edge = str(prev_route.get("upload_edge") or "")[:16]
+        # 只登记本次真实上报的事实：重启后还没成功上传时不携带 upload_edge，
+        # 绝不把上一次进程的旧上传徽标残留冒充当前链路。
         device.sysinfo = {
             **(device.sysinfo or {}),
             "route": {
@@ -117,10 +112,10 @@ def _merge_sysinfo_report(device: Device, body: AgentReport) -> None:
                 "main_transport": str(route.get("main_transport") or "")[:16],
                 "main_doh": bool(route.get("main_doh")),
                 "main_ech": bool(route.get("main_ech")),
-                "upload_edge": upload_edge,
-                "upload_mode": upload_mode,
-                "upload_doh": bool(route.get("upload_doh")) if route.get("upload_edge") else bool(prev_route.get("upload_doh")),
-                "upload_ech": bool(route.get("upload_ech")) if route.get("upload_edge") else bool(prev_route.get("upload_ech")),
+                "upload_edge": str(route.get("upload_edge") or "")[:16],
+                "upload_mode": str(route.get("upload_mode") or "")[:24],
+                "upload_doh": bool(route.get("upload_doh")),
+                "upload_ech": bool(route.get("upload_ech")),
                 "updated_ms": now_ms(),
             },
         }
@@ -167,17 +162,32 @@ async def record_agent_report(
             log_event(log, logging.WARNING, "agent.report_unknown_device", device_id=device_id)
             return {}
         previous_seen = int(getattr(device, "last_seen_ms", 0) or 0)
+        prev_route = (device.sysinfo or {}).get("route")
+        prev_route_cmp = {k: v for k, v in (prev_route or {}).items() if k != "updated_ms"} if isinstance(prev_route, dict) else None
         changed = apply_agent_report(device, body, protocol=protocol, now=now)
+        new_route = (device.sysinfo or {}).get("route")
+        new_route_cmp = {k: v for k, v in (new_route or {}).items() if k != "updated_ms"} if isinstance(new_route, dict) else None
+        route_changed = new_route_cmp != prev_route_cmp and new_route_cmp is not None
         if not changed:
             return {}
         if (
             set(changed) == {"last_seen_ms"}
+            and not route_changed
             and now is None  # 只对真实心跳路径生效（测试显式传 now 时保持精确）
             and int(changed["last_seen_ms"]) - previous_seen < _LAST_SEEN_WRITE_MIN_MS
         ):
             await session.rollback()
             return {}
+        uid = str(device.uid or "")
+        host_uid = str(getattr(device, "host_uid", "") or "")
         await session.commit()
+    if route_changed and uid:
+        # 链路事实变化立即推给控制台事件 WS，浏览器无需等下一次轮询即可刷新徽标。
+        from ..console import events as console_events  # noqa: PLC0415
+
+        await console_events.emit(console_events.EVENT_DEVICE_UPDATED, device_uid=uid, data={"route": True})
+        if host_uid and host_uid != uid:
+            await console_events.emit(console_events.EVENT_DEVICE_UPDATED, device_uid=host_uid, data={"route": True})
     return changed
 
 

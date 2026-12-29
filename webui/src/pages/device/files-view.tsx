@@ -22,6 +22,7 @@ import {
 } from "lucide-react";
 
 import { Banner, EmptyBlock, ErrorBlock, LoadingBlock } from "@/components/async-state";
+import { FeatureRouteBadge } from "@/components/route-badges";
 import { ConfirmDialog } from "@/components/confirm-dialog";
 import {
   Breadcrumb,
@@ -590,6 +591,7 @@ export function FilesView({ device }: { device: Device }) {
 
             {/* Primary actions */}
             <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+              <FeatureRouteBadge device={device} feature="files" />
               {canWrite ? (
                 <>
                   <Button

@@ -314,7 +314,7 @@ func (c *Client) ipInDohForHost(host, ip string) bool {
 	c.dohMu.Lock()
 	defer c.dohMu.Unlock()
 	for h, ent := range c.dohCache {
-		if !strings.EqualFold(h, host) {
+		if !strings.EqualFold(h, host) || time.Since(ent.at) >= 60*time.Second {
 			continue
 		}
 		for _, known := range ent.ips {

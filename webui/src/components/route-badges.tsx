@@ -1,74 +1,70 @@
-import { Badge } from "@/components/ui/badge";
-import type { RouteBadges } from "@/lib/route";
+import type { Device } from "@/lib/types";
+import { featureRouteOf, type FeatureRouteKind, type RouteBadges } from "@/lib/route";
 import { cn } from "@/lib/utils";
 
-function edgeVariant(edge: string): "neutral" | "secondary" {
-  return edge === "Cloudflare" ? "secondary" : "neutral";
+/** 功能页工具栏内嵌的真实链路指示（按该功能实际执行端与通道取证据）。 */
+export function FeatureRouteBadge({
+  device,
+  feature,
+  className,
+}: {
+  device: Device;
+  feature: FeatureRouteKind;
+  className?: string;
+}) {
+  const r = featureRouteOf(device, feature);
+  return <QuietRouteBadge edge={r.edge} doh={r.doh} ech={r.ech} title={r.title} className={className} />;
 }
 
-/** 紧凑线路徽标组：ESA / Cloudflare + DoH + ECH（按受控端实际连接渲染）。 */
-export function RouteBadgeRow({
+/**
+ * 极低调线路徽标：无边框、无底色、10px 浅灰纯小字，紧跟在工具栏/标题行末尾。
+ * 只渲染真实证据（edge 为空即不渲染），组合完全自由（如 `ESA DoH` / `Cloudflare DoH ECH`）。
+ */
+export function QuietRouteBadge({
   edge,
   doh,
   ech,
-  extra,
+  title,
   className,
 }: {
   edge: string;
   doh?: boolean;
   ech?: boolean;
-  extra?: string;
+  title?: string;
   className?: string;
 }) {
   if (!edge) return null;
   return (
-    <span className={cn("inline-flex flex-wrap items-center gap-1", className)}>
-      <Badge variant={edgeVariant(edge)} className="h-5 px-1.5 text-[11px] font-medium">
-        {edge}
-      </Badge>
-      {doh ? (
-        <Badge variant="outline" className="h-5 px-1.5 text-[11px]">
-          DoH
-        </Badge>
-      ) : null}
-      {ech ? (
-        <Badge variant="outline" className="h-5 px-1.5 text-[11px]">
-          ECH
-        </Badge>
-      ) : null}
-      {extra ? <span className="text-xs text-muted-foreground">{extra}</span> : null}
+    <span
+      title={title || `当前连接：${edge}`}
+      aria-label={`当前链路 ${edge}${doh ? " DoH" : ""}${ech ? " ECH" : ""}`}
+      className={cn("ml-1.5 inline-flex shrink-0 items-center gap-1 font-mono text-[10px] leading-none text-faint select-none", className)}
+    >
+      <span>{edge}</span>
+      {doh ? <span>DoH</span> : null}
+      {ech ? <span>ECH</span> : null}
     </span>
   );
 }
 
-/** 卡片底部一行展示：主链路徽标 + 上传徽标。 */
+/** 设备卡片底部一行低调摘要：主链路 + 上传链路（全是无底色小灰字）。 */
 export function CompactRouteBadges({ badges }: { badges: RouteBadges }) {
   if (!badges.mainEdge && !badges.uploadEdge) return null;
-  const mainLabel = badges.mainEdge || "—";
-  const uploadLabel = badges.uploadEdge || "—";
   return (
-    <span className="inline-flex min-w-0 flex-wrap items-center gap-1">
-      <Badge variant={edgeVariant(badges.mainEdge)} className="h-4.5 px-1.5 text-[10px] font-medium">
-        {mainLabel}
-      </Badge>
-      {badges.mainDoh ? (
-        <Badge variant="outline" className="h-4.5 px-1 text-[10px]">
-          DoH
-        </Badge>
+    <span className="inline-flex min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5 font-mono text-[10px] leading-none text-faint">
+      {badges.mainEdge ? (
+        <span title={`主连接：${badges.mainEdge}`}>
+          {badges.mainEdge}
+          {badges.mainDoh ? " DoH" : ""}
+          {badges.mainEch ? " ECH" : ""}
+        </span>
       ) : null}
-      <span className="text-[10px] text-muted-foreground">/</span>
-      <Badge variant={edgeVariant(badges.uploadEdge)} className="h-4.5 px-1.5 text-[10px] font-medium">
-        {uploadLabel}
-      </Badge>
-      {badges.uploadDoh ? (
-        <Badge variant="outline" className="h-4.5 px-1 text-[10px]">
-          DoH
-        </Badge>
-      ) : null}
-      {badges.uploadEch ? (
-        <Badge variant="outline" className="h-4.5 px-1 text-[10px]">
-          ECH
-        </Badge>
+      {badges.uploadEdge ? (
+        <span title={`上传连接：${badges.uploadEdge}`}>
+          {badges.uploadEdge}
+          {badges.uploadDoh ? " DoH" : ""}
+          {badges.uploadEch ? " ECH" : ""}
+        </span>
       ) : null}
     </span>
   );

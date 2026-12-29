@@ -4,6 +4,7 @@ import { ChevronDown, RefreshCw } from "lucide-react";
 
 import { Banner, EmptyBlock, ErrorBlock, LoadingBlock } from "@/components/async-state";
 import { Panel } from "@/components/panel";
+import { FeatureRouteBadge } from "@/components/route-badges";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { useViewport } from "@/hooks/use-viewport";
@@ -129,7 +130,10 @@ export function CommandsView({ device }: { device: Device }) {
     <div className="grid min-w-0 grid-cols-1 gap-4">
       <div className="grid min-w-0 grid-cols-[minmax(0,1fr)_auto] items-center gap-4">
         <div className="min-w-0">
-          <h2 className="text-base font-semibold">命令记录</h2>
+          <h2 className="text-base font-semibold">
+            命令记录
+            <FeatureRouteBadge device={device} feature="commands" className="font-normal" />
+          </h2>
           <p className="tnum mt-1 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted-foreground">
             <span>第 {page} 页 · 本页 {commands.length} 条</span>
             {activeCount > 0 && <span>进行中 {activeCount}</span>}

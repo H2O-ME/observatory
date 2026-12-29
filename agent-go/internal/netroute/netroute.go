@@ -125,6 +125,9 @@ type Manager struct {
 	cfStatus RouteStatus
 
 	cachedIPs   []string
+	// dohIPs 只登记本机 DoH A 查询真实返回的候选 IP；系统 DNS 兜底补的 IP 不算 DoH，
+	// 否则 DoH 已挂但系统 DNS 能解时会把明文 DNS 结果误标成 DoH 徽标（mr R4 铁案）。
+	dohIPs      map[string]bool
 	cachedECH   []byte
 	resolvedAt  time.Time
 	lastTryAt   time.Time
@@ -194,6 +197,7 @@ func (m *Manager) UpdateConfig(cfg Config) {
 		old.CFBaseURL != next.CFBaseURL
 	if changed {
 		m.cachedIPs = nil
+		m.dohIPs = nil
 		m.cachedECH = nil
 		m.resolvedAt = time.Time{}
 		m.lastTryAt = time.Time{}
@@ -393,21 +397,29 @@ func (m *Manager) resolveCandidateIPs(ctx context.Context) []string {
 	m.mu.Unlock()
 
 	var all []string
+	dohSet := map[string]bool{}
 	for _, domain := range domains {
 		before := len(all)
 		resp, err := m.dohQuery(ctx, domain, 1)
 		if err == nil && resp != nil {
 			for _, ans := range resp.Answer {
 				if ans.Type == 1 {
-					all = append(all, strings.TrimSpace(ans.Data))
+					ip := strings.TrimSpace(ans.Data)
+					if isIPv4(ip) {
+						all = append(all, ip)
+						dohSet[ip] = true
+					}
 				}
 			}
 		}
 		if len(all)-before < 3 {
-			// 该优选域名 DoH 失败或结果不足时，系统 DNS 解析该优选域名补候选。
+			// 该优选域名 DoH 失败或结果不足时，系统 DNS 解析该优选域名补候选（不标记为 DoH）。
 			all = append(all, m.lookupFallbackIPs(ctx, domain)...)
 		}
 	}
+	m.mu.Lock()
+	m.dohIPs = dohSet
+	m.mu.Unlock()
 	return dedup(all)
 }
 
@@ -741,18 +753,19 @@ func (m *Manager) UploadFrameCF(ctx context.Context, path string, body []byte, h
 				}, true
 			}
 		}
-		if echMode == ECHModeRequire {
-			// require 模式绝不上发明文 SNI 的 ClientHello，直接回 ESA。
-			m.mu.Lock()
-			m.setStatusLocked(RouteStatus{
-				UploadMode:   "esa",
-				UploadLabel:  "ESA",
-				UploadDetail: truncateStr(lastDetail, 160),
-			})
-			m.mu.Unlock()
-			m.invalidatePoolSoon()
-			return nil, false
-		}
+	}
+	if echMode == ECHModeRequire {
+		// require 模式绝不上发明文 SNI 的 ClientHello，直接回 ESA。
+		// 注意必须放在 ECH 循环块外面：DoH 挂掉拿不到 echCfg 时同样严禁回落普通 TLS。
+		m.mu.Lock()
+		m.setStatusLocked(RouteStatus{
+			UploadMode:   "esa",
+			UploadLabel:  "ESA",
+			UploadDetail: truncateStr(lastDetail, 160),
+		})
+		m.mu.Unlock()
+		m.invalidatePoolSoon()
+		return nil, false
 	}
 
 	// 2) ECH 关闭或 auto 模式 ECH 不可用：对所有候选 IP 逐个尝试普通 TLS + 原 SNI。
@@ -838,8 +851,11 @@ func (m *Manager) doPost(
 	if readErr != nil {
 		return nil, nil, connIP, false, readErr
 	}
-	// 真实 socket 对端 IP 与本次优选 IP（DoH 结果集成员）一致才算 DoH 验证通过。
-	dohOK := connIP != "" && connIP == expectIP
+	// 真实 socket 对端 IP 同时命中“本次拨号目标”与“本机 DoH A 结果集”才算 DoH 验证通过。
+	m.mu.Lock()
+	inDoh := m.dohIPs[connIP]
+	m.mu.Unlock()
+	dohOK := connIP != "" && connIP == expectIP && inDoh
 	return resp, raw, connIP, dohOK, nil
 }
 
