@@ -335,6 +335,9 @@ class CommandJournal:
                 Command.device_id == int(device_id),
                 Command.status.in_(("pending", "dispatched")),
                 or_(Command.expires_at_ms == 0, Command.expires_at_ms > now),
+                # restart_agent 非幂等自退：一旦已进入过重连补投（attempts>=1），
+                # 进程重启即代表目标已达成，禁止再次重放引发自杀循环（0.3.62 铁案）。
+                or_(Command.type != "restart_agent", Command.attempts == 0),
             )
             .order_by(Command.created_at_ms.asc())
             .limit(max(1, limit))
