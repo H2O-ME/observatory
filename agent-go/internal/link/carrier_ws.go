@@ -88,98 +88,48 @@ func wsURL(base string) string {
 	}
 }
 
-// openWS 并发连接所有候选线路，首个成功者胜出（0.3.43）。
-// 旧实现串行等每条线路 12s：一条 DNS 立即失败后，另一条校网不可达还要再等
-// 12s，加上快速重试/降级 HTTP 恢复可拖到 47s。并发后总耗时降到最快成功/最慢
-// 单线路超时；鉴权/终态错误不轮换。
+// openWS 按优先级串行快速拨号（每条线路独立 3s 超时），连上一条即返回。
+// 严禁多条线路并发拨号：服务端在返回 101 前就会 registry.register 顶掉旧连接，
+// 一旦两条线路同时连上，落选连接迟到完成握手会把胜者顶成 4000 replaced，
+// 形成“自己踢自己→进程重连→再互踢”的死循环（0.3.62 mr 真机铁案）。
 func (l *Link) openWS(ctx context.Context) (*websocket.Conn, error) {
 	bases := l.client.BaseURLs()
 	if len(bases) == 0 {
 		return nil, Unavailable("没有配置服务器线路，无法连接 WS")
 	}
 	l.mu.Lock()
-	hb := l.heartbeatS
 	token := l.client.Token()
 	l.mu.Unlock()
-	if hb < 10 {
-		hb = 10
-	}
-	dialCtx, cancel := context.WithCancel(ctx)
-	defer cancel()
-	type dialResult struct {
-		ws   *websocket.Conn
-		err  error
-		base string
-	}
-	results := make(chan dialResult, len(bases))
-	for _, base := range bases {
-		base := base
-		url := wsURL(base)
-		go func() {
-			dialer := websocket.Dialer{
-				HandshakeTimeout:  WSOpenTimeS,
-				ReadBufferSize:    4096,
-				EnableCompression: false,
-				TLSClientConfig:   tlsConfigFromEnv(),
-			}
-			log.Printf("连接 WebSocket 载体（并发）: %s", url)
-			hdr := http.Header{DeviceTokenHeader: []string{token}}
-			ws, resp, err := dialer.DialContext(dialCtx, url, hdr)
-			if err != nil {
-				if resp != nil {
-					mapped := mapWSHandshake(resp.StatusCode, err)
-					if mapped.Kind != KindUnavailable {
-						results <- dialResult{err: mapped, base: base}
-						return
-					}
-				}
-				results <- dialResult{err: err, base: base}
-				return
-			}
-			results <- dialResult{ws: ws, base: base}
-		}()
-	}
-	// drainLosers 取消剩余拨号并后台排空尚未消费的结果：
-	// 对任何已完成/迟到的落选 ws 立即 Close——否则第二条连接若在胜者之后
-	// 才在服务端完成握手，会把正主顶成 "replaced by newer connection"（code=4000），
-	// 造成自踢/重连环（真机 0.3.52 mr 实测 6 秒内 6 次 registry.replaced）。
-	drainLosers := func(consumed int) {
-		remaining := len(bases) - consumed
-		if remaining <= 0 {
-			return
-		}
-		go func() {
-			for range remaining {
-				r := <-results
-				if r.ws != nil {
-					_ = r.ws.Close()
-				}
-			}
-		}()
-	}
 	var lastErr error
-	var fatal error
-	consumed := 0
-	for range bases {
-		result := <-results
-		consumed++
-		if result.ws != nil {
-			cancel()
-			drainLosers(consumed)
-			l.client.preferBase(result.base)
-			return result.ws, nil
+	for _, base := range bases {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
 		}
-		if mapped, ok := result.err.(*Error); ok && mapped.Kind != KindUnavailable {
-			fatal = mapped
-			cancel()
-			drainLosers(consumed)
-			break
+		url := wsURL(base)
+		dialCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+		dialer := websocket.Dialer{
+			HandshakeTimeout:  3 * time.Second,
+			ReadBufferSize:    4096,
+			EnableCompression: false,
+			TLSClientConfig:   tlsConfigFromEnv(),
 		}
-		lastErr = result.err
-	}
-	cancel()
-	if fatal != nil {
-		return nil, fatal
+		log.Printf("连接 WebSocket 载体: %s", url)
+		hdr := http.Header{DeviceTokenHeader: []string{token}}
+		ws, resp, err := dialer.DialContext(dialCtx, url, hdr)
+		cancel()
+		if err == nil && ws != nil {
+			l.client.preferBase(base)
+			return ws, nil
+		}
+		if resp != nil {
+			mapped := mapWSHandshake(resp.StatusCode, err)
+			if mapped.Kind != KindUnavailable {
+				return nil, mapped
+			}
+			lastErr = mapped
+			continue
+		}
+		lastErr = err
 	}
 	return nil, Unavailable("WS 全部线路不可达: %v", lastErr)
 }

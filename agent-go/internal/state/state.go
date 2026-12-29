@@ -44,8 +44,9 @@ type PendingCommand struct {
 	Type       string          `json:"type"`
 	Payload    json.RawMessage `json:"payload"`
 	DeadlineMS int64           `json:"deadline_ms"` // 0 = 无预算
-	// ReceivedAtMS 不持久化：重启恢复时按"重新接收"处理（重新起算预算，
-	// 对齐 Python with_receipt 的换时钟语义）。
+	// CreatedAtMS 是首次收到命令的墙钟毫秒时间戳（持久化）。重启重放时必须用它
+	// 起算过期预算，绝不能每次重启重新起算——否则过期自杀命令会在每次拉起后重跑。
+	CreatedAtMS int64 `json:"created_at_ms,omitempty"`
 }
 
 // State 状态文件结构。
@@ -177,6 +178,9 @@ func (s *Store) ReceiveCommand(pc PendingCommand, newCursor string) error {
 			}
 		}
 		if !duplicate {
+			if pc.CreatedAtMS <= 0 {
+				pc.CreatedAtMS = time.Now().UnixMilli()
+			}
 			st.PendingCommands = append(st.PendingCommands, pc)
 		}
 		st.DownCursor = newCursor

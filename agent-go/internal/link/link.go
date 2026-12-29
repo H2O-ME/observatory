@@ -642,10 +642,12 @@ func (l *Link) onDownlink(env *envelope.Envelope) error {
 	l.mu.Unlock()
 	payload, _ := json.Marshal(env.Body)
 	pc := state.PendingCommand{
-		EnvelopeID: env.ID,
-		CommandID:  commandID(env),
-		Type:       env.Type,
-		Payload:    payload,
+		EnvelopeID:  env.ID,
+		CommandID:   commandID(env),
+		Type:        env.Type,
+		Payload:     payload,
+		DeadlineMS:  parseEnvDeadlineMS(env.Body),
+		CreatedAtMS: time.Now().UnixMilli(),
 	}
 	if err := l.store.ReceiveCommand(pc, env.ID); err != nil {
 		l.mu.Lock()
@@ -694,6 +696,10 @@ func (l *Link) advanceTransient(msgID string) error {
 	}
 	l.mu.Unlock()
 	return nil
+}
+
+func parseEnvDeadlineMS(body map[string]any) int64 {
+	return intFromAny(body["deadline_ms"])
 }
 
 // commandID 提取命令 id；缺 id 时用信封 id 兜底（幂等锚点不能为空）。

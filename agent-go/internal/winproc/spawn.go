@@ -371,7 +371,12 @@ func runCaptured(exe string, args []string, timeout time.Duration) (string, stri
 	case <-time.After(timeout):
 		timedOut = true
 		_ = windows.TerminateJobObject(job, 1)
-		<-waitDone
+		_ = windows.TerminateProcess(pi.Process, 1)
+		// 杀子进程后最多再等 5s；内核句柄/驱动阻塞导致进程退不掉时绝不永久挂死更新流程。
+		select {
+		case <-waitDone:
+		case <-time.After(5 * time.Second):
+		}
 	}
 	select {
 	case <-doneReading:

@@ -49,29 +49,47 @@ func NewWorker(store *state.Store, disp *Dispatcher, wake Waker, agentVersion st
 	return &Worker{store: store, disp: disp, wake: wake, agentVersion: agentVersion}
 }
 
-// Run 阻塞循环；ctx 取消即退出。
+// terminalReplayTypes 是“执行后进程主动退出/换包”的非幂等命令：进程重启即代表它们
+// 已经执行过，重启后从本地 pending 再跑一遍会造成无限重启自杀（0.3.62 mr 铁案）。
+func isNonReplayOnBootType(typ string) bool {
+	switch typ {
+	case "restart_agent", "update", "uninstall", "reboot", "poweroff":
+		return true
+	}
+	return false
+}
+
+// Run 阻塞循环；ctx 取消即退出。启动第一轮只做清理与结算，不重放未执行过的
+// 重启/换包/关机命令，且过期命令用首次接收时间判定（绝不重新起算预算）。
 func (w *Worker) Run(ctx context.Context) {
+	bootReplay := true
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-time.After(PollInterval):
 		}
-		if !w.executePendingCtx(ctx) {
+		if !w.executePendingWithFlags(ctx, bootReplay) {
+			bootReplay = false
 			continue
 		}
+		bootReplay = false
 	}
 }
 
 // executePending 执行全部 pending；返回是否有命令被处理（单测入口）。
 func (w *Worker) executePending() bool {
-	return w.executePendingCtx(context.Background())
+	return w.executePendingWithFlags(context.Background(), false)
 }
 
 // executePendingCtx 执行当前 pending 快照（最多 workerConcurrency 个并发）；
 // ctx 取消时停止派发新命令并立即返回（当前未完成的命令保留 pending，下次
 // 启动重放——已接受边界）。
 func (w *Worker) executePendingCtx(ctx context.Context) bool {
+	return w.executePendingWithFlags(ctx, false)
+}
+
+func (w *Worker) executePendingWithFlags(ctx context.Context, bootReplay bool) bool {
 	snap := w.store.Snapshot()
 	if len(snap.PendingCommands) == 0 {
 		return false
@@ -99,7 +117,7 @@ dispatchLoop:
 		go func(pc state.PendingCommand) {
 			defer wg.Done()
 			defer func() { <-sem }()
-			if w.processPending(ctx, pc) {
+			if w.processPendingFlags(ctx, pc, bootReplay) {
 				handled.Store(true)
 			}
 		}(pc)
@@ -111,13 +129,32 @@ dispatchLoop:
 // processPending 处理单条 pending 命令；返回是否已产出并提交回执（ctx 取消
 // 未完成返回 false，pending 保留待重放）。
 func (w *Worker) processPending(ctx context.Context, pc state.PendingCommand) bool {
+	return w.processPendingFlags(ctx, pc, false)
+}
+
+func (w *Worker) processPendingFlags(ctx context.Context, pc state.PendingCommand, bootReplay bool) bool {
+	if bootReplay && isNonReplayOnBootType(pc.Type) {
+		log.Printf("重启恢复：命令 %s（type=%s）属进程自退/换包类，不重复执行，回执已重启", pc.CommandID, pc.Type)
+		w.finishBody(pc, (&Result{
+			OK:     true,
+			Result: map[string]any{"skipped_replay": true, "note": "进程重启已执行该命令，重启后不再重放"},
+		}).ToBody(pc.CommandID, time.Now().UnixMilli(), 0))
+		return true
+	}
 	body, err := parsePendingBody(pc)
 	if err != nil {
 		log.Printf("pending %s 解析失败（%v），按 BAD_REQUEST 消化", pc.EnvelopeID, err)
 		w.finishBody(pc, (&Result{OK: false, Error: err.Error(), ErrorCode: ERROR_BAD_REQUEST}).ToBody(pc.CommandID, time.Now().UnixMilli(), 0))
 		return true
 	}
-	cmd, err := ParseCommand(body, time.Now().UnixMilli())
+	receivedAt := time.Now().UnixMilli()
+	if pc.CreatedAtMS > 0 {
+		receivedAt = pc.CreatedAtMS
+	}
+	if pc.DeadlineMS > 0 {
+		body["deadline_ms"] = pc.DeadlineMS
+	}
+	cmd, err := ParseCommand(body, receivedAt)
 	if err != nil {
 		log.Printf("pending %s 命令解析失败（%v）", pc.EnvelopeID, err)
 		w.finishBody(pc, (&Result{OK: false, Error: err.Error(), ErrorCode: ERROR_BAD_REQUEST}).ToBody(pc.CommandID, time.Now().UnixMilli(), 0))

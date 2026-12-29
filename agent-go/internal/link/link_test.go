@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -725,39 +726,30 @@ func TestProbeWSOnceAuthTriggersReauth(t *testing.T) {
 	}
 }
 
-func TestOpenWSClosesLateLoserConnections(t *testing.T) {
+func TestOpenWSDoesNotDialSecondaryWhenPrimaryConnects(t *testing.T) {
 	upgrader := websocket.Upgrader{}
-	newWSServer := func(handshakeDelay time.Duration) (*httptest.Server, chan string) {
-		closedCh := make(chan string, 4)
-		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if handshakeDelay > 0 {
-				time.Sleep(handshakeDelay)
-			}
-			conn, err := upgrader.Upgrade(w, r, nil)
-			if err != nil {
-				return
-			}
-			go func() {
-				defer conn.Close()
-				_ = conn.SetReadDeadline(time.Now().Add(3 * time.Second))
-				_, _, err := conn.ReadMessage()
-				if err != nil {
-					closedCh <- "closed"
-				}
-			}()
-		}))
-		return srv, closedCh
-	}
-	fastSrv, _ := newWSServer(0)
-	defer fastSrv.Close()
-	slowSrv, slowClosed := newWSServer(120 * time.Millisecond)
-	defer slowSrv.Close()
+	var secondHits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		_ = conn.SetReadDeadline(time.Now().Add(3 * time.Second))
+		_, _, _ = conn.ReadMessage()
+	}))
+	defer srv.Close()
+	srv2 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		secondHits.Add(1)
+		w.WriteHeader(http.StatusBadGateway)
+	}))
+	defer srv2.Close()
 
 	store, err := state.Open(filepath.Join(t.TempDir(), "st.json"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	client := NewClient([]string{fastSrv.URL, slowSrv.URL}, "tok-0", "test")
+	client := NewClient([]string{srv.URL, srv2.URL}, "tok-0", "test")
 	link := New(Options{
 		Client: client, Store: store, DeviceUID: "OBS-AAAAAAAAAAAA",
 		AgentVersion: "test", BootID: "b1", HeartbeatS: 20, PollIntervalS: 1,
@@ -770,11 +762,8 @@ func TestOpenWSClosesLateLoserConnections(t *testing.T) {
 	}
 	defer ws.Close()
 
-	// 慢线路即便 120ms 后才完成握手，也必须被 drainLosers 主动关闭，
-	// 不能在服务端挂成孤儿把胜者顶成 replaced。
-	select {
-	case <-slowClosed:
-	case <-time.After(2 * time.Second):
-		t.Fatal("慢线路落选 WS 未被关闭（会在服务端残留并互踢正主）")
+	time.Sleep(300 * time.Millisecond)
+	if secondHits.Load() != 0 {
+		t.Fatalf("首选线路已连通时不应对备选线路发起 WS 握手（会触发 4000 互踢），实际握手 %d 次", secondHits.Load())
 	}
 }

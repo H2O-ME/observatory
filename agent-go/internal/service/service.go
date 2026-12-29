@@ -29,8 +29,17 @@ const (
 	Description = "Observatory Go 受控端：与现有受控端并存，按授权接受控制台指令。"
 )
 
-// 失败恢复参数（service.py:84-85）：A2 主机制。
-var RecoveryDelays = []time.Duration{5 * time.Second, 15 * time.Second, 60 * time.Second}
+// 失败恢复参数（service.py:84-85 + 连续兜底）：A2 主机制。
+// Windows SCM 只按数组下标依次执行恢复动作、用完后若超过 ResetPeriod(24h) 才复位——
+// 只配 3 次会在连续第 4 次异常退出后让服务彻底躺平 24 小时（0.3.62 mr 铁案），
+// 因此前三次 5s/15s/60s 之后追加多组 60s 动作保证持续自救。
+var RecoveryDelays = func() []time.Duration {
+	d := []time.Duration{5 * time.Second, 15 * time.Second}
+	for i := 0; i < 18; i++ {
+		d = append(d, 60*time.Second)
+	}
+	return d
+}()
 
 const recoveryResetPeriodS = 86400
 
