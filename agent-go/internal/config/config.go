@@ -76,7 +76,6 @@ func DefaultSettings() map[string]any {
 		"route_cf_preferred_domains": "cn.cf.findping.net,cn-all-v4.cf.findping.net",
 		"route_doh_urls":             "https://dns.alidns.com/resolve",
 		"route_ech_mode":             "auto",
-		"route_edge_map":             "control.tianhw.top=ESA,observatory.123423.xyz=Cloudflare",
 	}
 }
 

@@ -29,7 +29,7 @@ const GROUPS = [
   ] },
   { id: "transport", title: "连接与传输", keys: [
     "ws_enabled", "poll_interval_s", "transport_reprobe_s", "heartbeat_interval_s",
-    "route_upload_cf_enabled", "route_ech_mode", "route_cf_preferred_domains", "route_doh_urls", "route_edge_map",
+    "route_upload_cf_enabled", "route_ech_mode", "route_cf_preferred_domains", "route_doh_urls",
   ] },
   { id: "control", title: "实时控制", keys: ["control_enabled", "control_fps", "control_quality", "control_max_width"] },
   { id: "exec", title: "远程命令", keys: ["exec_enabled"] },

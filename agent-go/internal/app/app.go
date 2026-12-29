@@ -36,7 +36,7 @@ import (
 )
 
 // FALLBACK_VERSION 与 Python version.py 保持一致；正常取 exe 旁的 VERSION 文件。
-const FALLBACK_VERSION = "0.3.65"
+const FALLBACK_VERSION = "0.3.66"
 
 var versionRE = regexp.MustCompile(`^\d+\.\d+\.\d+$`)
 
@@ -180,7 +180,6 @@ func Build(console bool) (*App, error) {
 		Enabled: true,
 		DoHURLs: netroute.ParseList(cfg.StrSetting("route_doh_urls", netroute.DefaultDoHURL)),
 	}, link.TLSConfigFromEnv()))
-	client.SetEdgeMap(parseEdgeMap(cfg.StrSetting("route_edge_map", "")))
 
 	a := &App{
 		Logger:      logger,
@@ -707,20 +706,6 @@ func (a *App) configFlushLoop(ctx context.Context) {
 	}
 }
 
-// parseEdgeMap 解析服务端下发的 host=ESA,host2=Cloudflare 映射（不做域名猜测，未知 host 无徽标）。
-func parseEdgeMap(raw string) map[string]string {
-	out := map[string]string{}
-	for _, part := range strings.FieldsFunc(raw, func(r rune) bool {
-		return r == ',' || r == ';' || r == '\n' || r == ' ' || r == '\t'
-	}) {
-		kv := strings.SplitN(part, "=", 2)
-		if len(kv) == 2 && strings.TrimSpace(kv[0]) != "" {
-			out[strings.ToLower(strings.TrimSpace(kv[0]))] = strings.TrimSpace(kv[1])
-		}
-	}
-	return out
-}
-
 // applyServerConfig 服务端 welcome/config 推送的生效设置：只接受已知设置键，
 // 变更时刷新门控并原子落盘（服务端设置是唯一事实来源，覆盖本地默认）。
 func (a *App) applyServerConfig(raw map[string]any) {
@@ -792,7 +777,6 @@ func (a *App) applyServerConfigLocked(raw map[string]any) bool {
 				DoHURLs: netroute.ParseList(a.Config.StrSetting("route_doh_urls", netroute.DefaultDoHURL)),
 			}, link.TLSConfigFromEnv())
 			a.client.SetDohResolver(dohOnly)
-			a.client.SetEdgeMap(parseEdgeMap(a.Config.StrSetting("route_edge_map", "")))
 		}
 	}
 	return changed

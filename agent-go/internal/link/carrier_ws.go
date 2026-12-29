@@ -121,8 +121,11 @@ func (l *Link) openWS(ctx context.Context) (*websocket.Conn, error) {
 		cancel()
 		if err == nil && ws != nil {
 			l.client.preferBase(base)
-			l.client.setWSHost(mainHostOfBase(base))
-			l.client.SetWSActiveConn(ws.UnderlyingConn(), mainHostOfBase(base))
+			var hdr http.Header
+			if resp != nil {
+				hdr = resp.Header
+			}
+			l.client.SetWSActiveConn(ws.UnderlyingConn(), mainHostOfBase(base), hdr)
 			return ws, nil
 		}
 		if resp != nil {
@@ -147,7 +150,7 @@ func (l *Link) runWS(ctx context.Context) error {
 	}
 	// 与 HTTP 载体同一个上限，防止异常服务端/中间人发超大帧打爆内存。
 	ws.SetReadLimit(WSMaxMessageB)
-	defer func() { l.client.SetWSActiveConn(nil, "") }()
+	defer func() { l.client.SetWSActiveConn(nil, "", nil) }()
 	l.mu.Lock()
 	l.policy.ResetAfterConnect()
 	l.mu.Unlock()

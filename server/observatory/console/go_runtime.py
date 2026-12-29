@@ -89,8 +89,6 @@ def _apply_capture_runtime_knobs(safe: dict[str, Any]) -> None:
     if "route_ech_mode" in safe:
         ech_mode = str(safe["route_ech_mode"] or "auto").strip().lower()
         safe["route_ech_mode"] = ech_mode if ech_mode in ("auto", "off", "require") else "auto"
-    if "route_edge_map" in safe:
-        safe["route_edge_map"] = str(safe["route_edge_map"] or "").strip()
 
 
 __all__ = [

@@ -95,12 +95,6 @@ SPECS: dict[str, Spec] = {
         per_device=True,
         description="CF 线路 ECH 模式（auto=默认开 ECH，失败回普通 TLS 再回 ESA；require=强制 ECH，失败直接回 ESA）",
     ),
-    "route_edge_map": Spec(
-        "str",
-        "",
-        per_device=True,
-        description="域名到边缘服务商徽标的映射（host=ESA 或 host=Cloudflare，逗号分隔；加新域名在此追加）",
-    ),
     # ---- live control ------------------------------------------------------
     "control_enabled": Spec("bool", True, per_device=True, description="允许实时控制"),
     "control_fps": Spec("int", 8, 1, 15, per_device=True, description="实时画面帧率"),
@@ -276,16 +270,6 @@ def normalize(key: str, value: Any) -> Any:
             if not part.lower().startswith("https://") or len(part) > 200 or " " in part:
                 raise SettingsError(f"{key} 只接受 https:// 地址: {part}")
         return ",".join(parts)
-    if key == "route_edge_map":
-        entries = []
-        for part in _split_csv(text):
-            if "=" not in part:
-                raise SettingsError(f"{key} 每项须为 host=服务商: {part}")
-            host, edge = (s.strip() for s in part.split("=", 1))
-            if not _DOMAIN_RE.match(host) or edge not in ("ESA", "Cloudflare"):
-                raise SettingsError(f"{key} 非法映射: {part}（服务商仅支持 ESA/Cloudflare）")
-            entries.append(f"{host}={edge}")
-        return ",".join(entries)
     return text
 
 

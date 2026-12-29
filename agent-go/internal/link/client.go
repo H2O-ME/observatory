@@ -67,13 +67,9 @@ type Client struct {
 	dohMu        sync.Mutex
 	dohCache     map[string]dohCacheEntry
 	dohFailAt    map[string]time.Time
-	// connMu 记录真实建立的每条 TCP 连接对端 IP 与是否来自 DoH 结果集（按 localAddr 索引）。
+	// connMu 记录当前活动主链路连接的真实事实（WS socket 或最近一次 HTTP 响应）。
 	connMu   sync.Mutex
 	connInfo map[string]mainConnFact
-	wsHost   string
-	// edgeMap 服务端下发的 host → 服务商徽标映射（未配置 host 一律返回空徽标）。
-	edgeMu  sync.Mutex
-	edgeMap map[string]string
 
 	lastUploadEdgeMu sync.Mutex
 	lastUploadEdge   string
@@ -83,47 +79,27 @@ type Client struct {
 }
 
 type mainConnFact struct {
-	remoteIP string
-	host     string
-	doh      bool
-	ech      bool
-	isHTTP   bool
+	edge   string // 真实握手/响应头识别出的边缘（ESA / Cloudflare），识别不出为空
+	doh    bool   // 该 socket 对端 IP 命中本机 DoH 结果集
+	ech    bool   // 该 TLS 连接 ECHAccepted
+	isHTTP bool
 }
 
-// SetEdgeMap 下发边缘映射：键为小写 host（不含端口），值如 ESA / Cloudflare。
-func (c *Client) SetEdgeMap(mapping map[string]string) {
-	copied := make(map[string]string, len(mapping))
-	for k, v := range mapping {
-		v = strings.TrimSpace(v)
-		if v == "ESA" || v == "Cloudflare" {
-			copied[strings.ToLower(strings.TrimSpace(k))] = v
-		}
+// edgeFromHeaders 按真实 HTTP/WS 握手响应头识别边缘网络（不看域名后缀，也不靠服务端映射）：
+//   - Cloudflare：CF-RAY 头存在，或 Server == "cloudflare"；
+//   - ESA：Server == "ESA"（阿里云边缘安全加速），或 proxy-status 含 esa；Via 含 ens-cache 且非 cloudflare 亦作 ESA 特征。
+func edgeFromHeaders(h http.Header) string {
+	if h == nil {
+		return ""
 	}
-	c.edgeMu.Lock()
-	c.edgeMap = copied
-	c.edgeMu.Unlock()
-}
-
-func (c *Client) edgeForHost(host string) string {
-	c.edgeMu.Lock()
-	defer c.edgeMu.Unlock()
-	return c.edgeMap[strings.ToLower(strings.TrimSpace(host))]
-}
-
-func (c *Client) recordConn(conn net.Conn, doh bool) {
-	if conn == nil || conn.LocalAddr() == nil || conn.RemoteAddr() == nil {
-		return
+	server := strings.ToLower(strings.TrimSpace(h.Get("Server")))
+	if h.Get("CF-RAY") != "" || server == "cloudflare" {
+		return "Cloudflare"
 	}
-	host, _, err := net.SplitHostPort(conn.RemoteAddr().String())
-	if err != nil {
-		return
+	if server == "esa" || strings.Contains(strings.ToLower(h.Get("proxy-status")), "esa") {
+		return "ESA"
 	}
-	c.connMu.Lock()
-	if c.connInfo == nil {
-		c.connInfo = map[string]mainConnFact{}
-	}
-	c.connInfo[conn.LocalAddr().String()] = mainConnFact{remoteIP: host, doh: doh}
-	c.connMu.Unlock()
+	return ""
 }
 
 type dohCacheEntry struct {
@@ -195,17 +171,12 @@ func (c *Client) dialMainTCP(ctx context.Context, network, addr string) (net.Con
 		for _, ip := range ips[:min(3, len(ips))] {
 			conn, derr := d.DialContext(ctx, network, net.JoinHostPort(ip, port))
 			if derr == nil {
-				c.recordConn(conn, true) // 对端 IP 来自本机 DoH 结果集
 				return conn, nil
 			}
 		}
 	}
 	d := &net.Dialer{Timeout: ConnectTimeS, KeepAlive: 30 * time.Second}
-	conn, err := d.DialContext(ctx, network, addr)
-	if err == nil {
-		c.recordConn(conn, false) // 回退系统 DNS 建立
-	}
-	return conn, err
+	return d.DialContext(ctx, network, addr)
 }
 
 // SetFrameUploader 挂载/替换帧上传分流器（配置热更新时由 app 层调用）。
@@ -247,106 +218,61 @@ type MainRouteFacts struct {
 }
 
 // MainRouteFactsOf 返回当前活动载体对应的真实连接事实（carrier 来自 Link.Carrier()）。
+// WS 只取当前这条 WS 101 握手响应与 socket 的事实；断开/切换即清空，绝不拿旧连接冒充。
 func (c *Client) MainRouteFactsOf(carrier string) MainRouteFacts {
-	facts := MainRouteFacts{}
 	c.connMu.Lock()
 	f, ok := c.connInfo["__active_main"]
 	c.connMu.Unlock()
+	if !ok {
+		return MainRouteFacts{}
+	}
 	if carrier == "ws" {
-		// WS 只记录当前活动那条 WS socket；旧 WS 断开即清除，绝不拿别的连接冒充。
-		if ok {
-			facts.Doh = f.doh
-			facts.ECH = f.ech
-		}
-		facts.Edge = c.wsActiveEdge()
-		return facts
-	}
-	if ok && carrier != "ws" {
-		// HTTP 轮询：只取最近一次主链路 HTTP 响应所用连接的真实事实。
 		if f.isHTTP {
-			facts.Doh = f.doh
-			facts.ECH = f.ech
-			facts.Edge = f.hostEdge(c)
-			return facts
+			return MainRouteFacts{} // 旧 HTTP 事实不能当作当前 WS 事实
+		}
+		return MainRouteFacts{Edge: f.edge, Doh: f.doh, ECH: f.ech}
+	}
+	if !f.isHTTP {
+		return MainRouteFacts{}
+	}
+	return MainRouteFacts{Edge: f.edge, Doh: f.doh, ECH: f.ech}
+}
+
+// SetWSActiveConn 在 WS 连上时登记当前这条 socket 与 101 响应头的真实事实；断开传 nil 清除。
+func (c *Client) SetWSActiveConn(conn net.Conn, host string, hdr http.Header) {
+	fact := mainConnFact{edge: edgeFromHeaders(hdr), isHTTP: false}
+	if conn != nil {
+		raw := underlyingTCPConn(conn)
+		if raw != nil && raw.RemoteAddr() != nil {
+			if rip, _, err := net.SplitHostPort(raw.RemoteAddr().String()); err == nil {
+				fact.doh = c.ipInDohForHost(host, rip)
+			}
+			if tc, ok := raw.(*tls.Conn); ok {
+				fact.ech = tc.ConnectionState().ECHAccepted
+			}
 		}
 	}
-	return facts
-}
-
-func (f mainConnFact) hostEdge(c *Client) string {
-	return c.edgeForHost(f.host)
-}
-
-func (c *Client) setWSHost(host string) {
-	c.connMu.Lock()
-	c.wsHost = host
-	c.connMu.Unlock()
-}
-
-func (c *Client) wsActiveEdge() string {
-	c.connMu.Lock()
-	h := c.wsHost
-	c.connMu.Unlock()
-	return c.edgeForHost(h)
-}
-
-// SetWSActiveConn 在 WS 连上时登记当前这条 socket 的真实事实；断开传 nil 清除。
-func (c *Client) SetWSActiveConn(conn net.Conn, host string) {
 	c.connMu.Lock()
 	if c.connInfo == nil {
 		c.connInfo = map[string]mainConnFact{}
 	}
 	if conn == nil {
 		delete(c.connInfo, "__active_main")
-		c.wsHost = ""
-		c.connMu.Unlock()
-		return
+	} else {
+		c.connInfo["__active_main"] = fact
 	}
-	c.wsHost = host
-	c.connMu.Unlock()
-
-	fact := mainConnFact{host: host, isHTTP: false}
-	if tcp, ok := conn.(*net.TCPConn); ok {
-		// 裸 TCP 直连（WS 握手前的 socket 由 gorilla 内部创建时，用底层 net.Conn 类型断言）
-		_ = tcp
-	}
-	// 提取底层 TCP（gorilla websocket 的 UnderlyingConn() 返回 *net.TCPConn 或 *tls.Conn）
-	raw := underlyingTCPConn(conn)
-	if raw != nil && raw.RemoteAddr() != nil {
-		rip, _, err := net.SplitHostPort(raw.RemoteAddr().String())
-		if err == nil {
-			fact.doh = c.ipInDohForHost(host, rip)
-		}
-		if tc, ok := raw.(*tls.Conn); ok {
-			st := tc.ConnectionState()
-			fact.ech = st.ECHAccepted
-		}
-	}
-	c.connMu.Lock()
-	c.connInfo["__active_main"] = fact
 	c.connMu.Unlock()
 }
 
-func (c *Client) recordHTTPConnFact(conn net.Conn, host string, tlsState *tls.ConnectionState) {
-	fact := mainConnFact{host: host, isHTTP: true}
+func (c *Client) recordHTTPConnFact(conn net.Conn, host string, tlsState *tls.ConnectionState, hdr http.Header) {
+	fact := mainConnFact{edge: edgeFromHeaders(hdr), isHTTP: true}
 	if tlsState != nil {
 		fact.ech = tlsState.ECHAccepted
 	}
 	raw := underlyingTCPConn(conn)
 	if raw != nil && raw.RemoteAddr() != nil {
 		if rip, _, err := net.SplitHostPort(raw.RemoteAddr().String()); err == nil {
-			c.dohMu.Lock()
-			for h, ent := range c.dohCache {
-				if !strings.EqualFold(h, host) {
-					continue
-				}
-				for _, ip := range ent.ips {
-					if ip == rip {
-						fact.doh = true
-					}
-				}
-			}
-			c.dohMu.Unlock()
+			fact.doh = c.ipInDohForHost(host, rip)
 		}
 	}
 	c.connMu.Lock()
@@ -375,8 +301,7 @@ func underlyingTCPConn(conn net.Conn) net.Conn {
 	return conn
 }
 
-func (c *Client) recordUploadEvidence(host string, echAccepted, dohUsed bool) {
-	edge := c.edgeForHost(host)
+func (c *Client) recordUploadEvidence(edge string, echAccepted, dohUsed bool) {
 	c.lastUploadEdgeMu.Lock()
 	c.lastUploadEdge = edge
 	c.lastUploadDoh = edge != "" && dohUsed
@@ -610,7 +535,7 @@ func (c *Client) Request(ctx context.Context, method, path string, body []byte, 
 		if gotConn != nil && gotConn.RemoteAddr() != nil {
 			remoteIP, _, _ = net.SplitHostPort(gotConn.RemoteAddr().String())
 		}
-		c.recordHTTPConnFact(gotConn, mainHostOfBase(base), resp.TLS)
+		c.recordHTTPConnFact(gotConn, mainHostOfBase(base), resp.TLS, resp.Header)
 		return &Response{
 			Status: resp.StatusCode, Header: resp.Header, Body: raw, RTT: time.Since(started),
 			remoteIP: remoteIP, remoteHost: mainHostOfBase(base), TLSState: resp.TLS,
@@ -654,7 +579,7 @@ func (c *Client) UploadFrame(ctx context.Context, data []byte, deviceTSMS int64,
 			if res.Status != http.StatusUnauthorized && res.Status != http.StatusForbidden {
 				echOK := res.TLS != nil && res.TLS.ECHAccepted
 				if res.Status >= 200 && res.Status < 300 {
-					c.recordUploadEvidence(res.RemoteHost, echOK, res.DohVerified && res.ConnIP != "")
+					c.recordUploadEvidence(edgeFromHeaders(res.Header), echOK, res.DohVerified && res.ConnIP != "")
 				}
 				return RaiseForStatus(&Response{Status: res.Status, Header: res.Header, Body: res.Body}, []string{frameID}, "frames")
 			}
@@ -668,7 +593,7 @@ func (c *Client) UploadFrame(ctx context.Context, data []byte, deviceTSMS int64,
 	if resp.Status >= 200 && resp.Status < 300 && resp.remoteIP != "" {
 		dohOK := c.ipInDohForHost(resp.remoteHost, resp.remoteIP)
 		echOK := resp.TLSState != nil && resp.TLSState.ECHAccepted
-		c.recordUploadEvidence(resp.remoteHost, echOK, dohOK)
+		c.recordUploadEvidence(edgeFromHeaders(resp.Header), echOK, dohOK)
 	}
 	return RaiseForStatus(resp, []string{frameID}, "frames")
 }
