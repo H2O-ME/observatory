@@ -1560,25 +1560,18 @@ func (a *relayApp) applyAccounts(accts []accountCfg, baseURL string) int {
 		}
 	}
 
-	kaRoot := a.kaRootCtx
-	if kaRoot == nil {
-		kaRoot = context.Background()
-	}
+	// 纯惰性账号池：新增账号只建客户端对象，绝不立即登录或起后台保活线程。
+	// 只有真正取流/拉通道命中该账号时 token() 才按需登录；未命中账号零 DSS 请求。
 	changed := 0
-	staggerIdx := 0
 	for username, ac := range want {
 		if a.clients[username] != nil {
-			staggerIdx++
 			continue
 		}
 		cl := newDSSClient(base, ac, lanHTTPTransport())
-		kaCtx, cancel := context.WithCancel(kaRoot)
+		_, cancel := context.WithCancel(context.Background())
 		a.clients[username] = cl
 		a.clientCancels[username] = cancel
 		a.clientBase[username] = strings.TrimRight(base, "/")
-		stagger := time.Duration(staggerIdx%8) * 5 * time.Second
-		go cl.keepaliveLoop(kaCtx, stagger)
-		staggerIdx++
 		changed++
 	}
 	return changed

@@ -112,6 +112,14 @@ SPECS: dict[str, Spec] = {
         agent_visible=False,
         description="校内推流器托管节点设备 UID 名单（逗号分隔；仅名单内 Go 受控端运行推流器，留空=不启用）",
     ),
+    # 推流器云端下发 DSS 账号白名单（逗号分隔用户名）：留空=下发全部已配置 DSS 账号；
+    # 设白名单后云端 config 接口只返回名单内账号，推流器内存也只保留这些账号。
+    "dss_relay_usernames": Spec(
+        "str",
+        "",
+        agent_visible=False,
+        description="推流器可用 DSS 账号白名单（逗号分隔，如 jxl0101,jxl0102；留空=全部账号）",
+    ),
     # ---- retention ---------------------------------------------------------
     "frame_retention_days": Spec("int", 14, 1, 365, description="画面保留天数"),
     "media_retention_interval_s": Spec("int", 300, 30, 86_400, description="媒体保留执行间隔（秒）"),

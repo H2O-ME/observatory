@@ -678,16 +678,29 @@ async def relay_cloud_config(request: Request) -> dict[str, Any]:
         raise HTTPException(status_code=401, detail="invalid relay token")
 
     from .dss import _parse_accounts_config  # noqa: PLC0415
+    from .settings_store import get_store  # noqa: PLC0415
 
     settings = request.app.state.settings
     from observatory.core.config import DEFAULT_CONSOLE_HOST  # noqa: PLC0415
+
+    accounts = _parse_accounts_config(settings)
+    database = getattr(request.app.state, "db", None)
+    if database is not None:
+        async with database.sessionmaker() as session:
+            values = await get_store().load(session)
+        raw_allow = str(values.get("dss_relay_usernames", "") or "")
+        for sep in (",", ";", "\n", " ", "\t"):
+            raw_allow = raw_allow.replace(sep, ",")
+        allow = {p.strip().lower() for p in raw_allow.split(",") if p.strip()}
+        if allow:
+            accounts = [a for a in accounts if str(a.get("username") or "").lower() in allow]
 
     host = settings.console_hosts[0] if settings.console_hosts else request.url.hostname or DEFAULT_CONSOLE_HOST
     scheme = "wss" if request.url.scheme in ("https", "wss") else "ws"
     return {
         "relay_url": f"{scheme}://{host}/api/v1/dss-relay/ingest",
         "base_url": "https://172.16.3.2",
-        "accounts": _parse_accounts_config(settings),
+        "accounts": accounts,
         "lanes": 4,
         "ttl_seconds": 300,
     }
