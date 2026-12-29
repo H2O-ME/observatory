@@ -1,7 +1,61 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { Loader2, Volume2, VolumeX } from "lucide-react";
+import { Loader2, Sparkles, Volume2, VolumeX } from "lucide-react";
 
+import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
+
+/** WebAudio speech chain: rumble HPF -> presence EQ -> compressor (AGC) -> gain.
+ * Uses only BiquadFilterNode/DynamicsCompressorNode/GainNode (Chromium 81 compatible,
+ * no AudioWorklet). */
+interface SpeechChain {
+  input: GainNode;
+  hpf: BiquadFilterNode;
+  presence: BiquadFilterNode;
+  lpf: BiquadFilterNode;
+  comp: DynamicsCompressorNode;
+  agc: GainNode;
+  output: GainNode;
+}
+
+function buildSpeechChain(ctx: AudioContext): SpeechChain {
+  const input = ctx.createGain();
+  const hpf = ctx.createBiquadFilter();
+  hpf.type = "highpass";
+  hpf.frequency.value = 110; // cut fan/AC rumble below 110Hz
+  hpf.Q.value = 0.7;
+
+  const presence = ctx.createBiquadFilter();
+  presence.type = "peaking";
+  presence.frequency.value = 2800; // speech intelligibility band
+  presence.Q.value = 1.0;
+  presence.gain.value = 3.5;
+
+  const lpf = ctx.createBiquadFilter();
+  lpf.type = "lowpass";
+  lpf.frequency.value = 6500; // suppress hiss above speech band
+  lpf.Q.value = 0.7;
+
+  const comp = ctx.createDynamicsCompressor();
+  comp.threshold.value = -30;
+  comp.knee.value = 18;
+  comp.ratio.value = 5;
+  comp.attack.value = 0.008;
+  comp.release.value = 0.18;
+
+  const agc = ctx.createGain();
+  agc.gain.value = 2.2; // make quiet speech clearly audible; compressor caps peaks
+
+  const output = ctx.createGain();
+  output.gain.value = 1.0;
+
+  input.connect(hpf);
+  hpf.connect(presence);
+  presence.connect(lpf);
+  lpf.connect(comp);
+  comp.connect(agc);
+  agc.connect(output);
+  return { input, hpf, presence, lpf, comp, agc, output };
+}
 
 type AudioState = "off" | "connecting" | "live" | "quiet" | "unavailable";
 
@@ -22,6 +76,7 @@ export function DssAudioControl({
   overlay?: boolean;
 }) {
   const [enabled, setEnabled] = useState(false);
+  const [enhance, setEnhance] = useState(true);
   const [state, setState] = useState<AudioState>("off");
   const [levels, setLevels] = useState<number[]>(() => new Array(BARS).fill(8));
   const [peakDb, setPeakDb] = useState<number | null>(null);
@@ -30,6 +85,9 @@ export function DssAudioControl({
   const ctxRef = useRef<AudioContext | null>(null);
   const gainRef = useRef<GainNode | null>(null);
   const analyserRef = useRef<AnalyserNode | null>(null);
+  const chainRef = useRef<SpeechChain | null>(null);
+  const enhRef = useRef(true);
+  enhRef.current = enhance;
   const ringNodeRef = useRef<AudioBufferSourceNode | null>(null);
   const ringBufRef = useRef<AudioBuffer | null>(null);
   const ringLenRef = useRef(0);
@@ -78,6 +136,7 @@ export function DssAudioControl({
     }
     ringBufRef.current = null;
     ringLenRef.current = 0;
+    chainRef.current = null;
     for (const ref of [gainRef, analyserRef]) {
       if (ref.current) {
         try {
@@ -274,6 +333,9 @@ export function DssAudioControl({
       node.loopEnd = ringLen / sr;
       ringNodeRef.current = node;
 
+      const rawGain = ctx.createGain();
+      rawGain.gain.value = 1.0;
+      const chain = buildSpeechChain(ctx);
       const gain = ctx.createGain();
       gain.gain.value = 1.0;
       const analyser = ctx.createAnalyser();
@@ -281,10 +343,18 @@ export function DssAudioControl({
       analyser.smoothingTimeConstant = 0.6;
       gainRef.current = gain;
       analyserRef.current = analyser;
+      chainRef.current = chain;
 
-      node.connect(gain);
+      node.connect(rawGain);
+      rawGain.connect(chain.input);
+      if (enhRef.current) {
+        chain.output.connect(gain);
+      } else {
+        rawGain.connect(gain);
+      }
       gain.connect(analyser);
       analyser.connect(ctx.destination);
+      (chain as SpeechChain & { _raw?: GainNode })._raw = rawGain;
       node.start(t0Ref.current);
       activePlaybackRef.current = true;
 
@@ -353,6 +423,26 @@ export function DssAudioControl({
     }
   }, [enabled, startSound, stopAudio]);
 
+  const toggleEnhance = useCallback((next: boolean) => {
+    setEnhance(next);
+    enhRef.current = next;
+    const ctx = ctxRef.current;
+    const chain = chainRef.current as (SpeechChain & { _raw?: GainNode }) | null;
+    const gain = gainRef.current;
+    if (!ctx || !chain || !gain || !chain._raw) return;
+    try {
+      chain.output.disconnect(gain);
+    } catch { /* not connected */ }
+    try {
+      chain._raw.disconnect(gain);
+    } catch { /* not connected */ }
+    if (next) {
+      chain.output.connect(gain);
+    } else {
+      chain._raw.connect(gain);
+    }
+  }, []);
+
   const label =
     !enabled
       ? "开声音"
@@ -365,35 +455,27 @@ export function DssAudioControl({
             : "现场有声";
 
   const isLive = enabled && state === "live";
-  const isActiveBg = enabled && !overlay;
 
   return (
-    <button
-      type="button"
-      data-testid="dss-audio-control"
-      data-audio-state={!enabled ? "muted" : state}
-      aria-pressed={enabled}
-      aria-label={!enabled ? "开启现场声音" : "关闭现场声音"}
-      title={
-        !enabled
-          ? "开启现场声音（独立音频通道，不影响画面流畅度）"
-          : isLive
-            ? "正在播放现场声音，点击静音"
-            : label + "，点击关闭"
-      }
-      onClick={toggle}
-      style={
-        isActiveBg
-          ? { backgroundColor: "#18181b", color: "#fafafa", borderColor: "#18181b" }
-          : enabled && overlay
-            ? { backgroundColor: "rgba(6, 78, 59, 0.85)", color: "#d1fae5", borderColor: "rgba(16, 185, 129, 0.6)" }
-            : undefined
-      }
-      className={cn(
-        "inline-flex h-8 shrink-0 items-center gap-2 rounded-md border px-2.5 text-xs font-medium transition-colors select-none",
-        !enabled ? "border-border bg-card text-muted-foreground hover:bg-accent" : "border-border",
-      )}
-    >
+    <div className="inline-flex shrink-0 items-center gap-1">
+      <Button
+        type="button"
+        variant={enabled ? "default" : "outline"}
+        size="sm"
+        data-testid="dss-audio-control"
+        data-audio-state={!enabled ? "muted" : state}
+        aria-pressed={enabled}
+        aria-label={!enabled ? "开启现场声音" : "关闭现场声音"}
+        title={
+          !enabled
+            ? "开启现场声音（独立音频通道，不影响画面流畅度）"
+            : isLive
+              ? "正在播放现场声音，点击静音"
+              : label + "，点击关闭"
+        }
+        onClick={toggle}
+        className={cn("gap-1.5", enabled && !overlay && "bg-primary text-primary-foreground")}
+      >
       {!enabled ? (
         <VolumeX className="size-3.5 shrink-0" />
       ) : state === "connecting" ? (
@@ -428,6 +510,21 @@ export function DssAudioControl({
       {isLive && peakDb !== null ? (
         <span className="hidden w-9 text-right text-[10px] tabular-nums opacity-75 md:inline">{peakDb}dB</span>
       ) : null}
-    </button>
+      </Button>
+      {enabled ? (
+        <Button
+          type="button"
+          size="sm"
+          variant={enhance ? "secondary" : "outline"}
+          aria-pressed={enhance}
+          title="语音增强：去除低频环境噪音、提升人声清晰度并自动均衡音量"
+          onClick={() => toggleEnhance(!enhance)}
+          className="gap-1 px-2"
+        >
+          <Sparkles className="size-3" />
+          <span className="hidden lg:inline">降噪增强</span>
+        </Button>
+      ) : null}
+    </div>
   );
 }

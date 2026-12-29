@@ -506,6 +506,9 @@ func runPurgeHelper(opts PurgeOptions) int {
 	if svc == nil {
 		svc = realService{}
 	}
+	// 阻止 PT2M 计划任务看门狗在 svc.Stop() 与 svc.Remove() 之间重新拉起服务；
+	// RemoveWatchdog 随后会删除计划任务与该标记文件。
+	service.SetMaintenancePause(true)
 	status := RC_OK
 	if ok, err := svc.Stop(); err != nil || !ok {
 		log.Printf("stop service failed: ok=%v err=%v", ok, err)

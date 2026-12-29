@@ -215,6 +215,7 @@ class AgentSession:
         self.device_reporter = device_reporter
         #: v3 update loop (F1): the provider turns agent_version into an offer.
         self._update_offer_provider = update_offer_provider
+        self._relay_offer_provider: Any | None = None
         self._event_sink = event_sink
         #: False when the carrier authenticated with a superseded token (rotation
         #: grace). Lifecycle-advancing uplinks (uninstall_ack) must not settle or
@@ -522,7 +523,11 @@ class AgentSession:
             # F1: the only automatic update loop for v3 devices. The agent picks
             # the offer up from the reply batch on either carrier.
             offer = await self._maybe_update_offer()
-            return [offer] if offer is not None else []
+            replies: list[Envelope] = [offer] if offer is not None else []
+            relay_offer = await self._maybe_relay_offer()
+            if relay_offer is not None:
+                replies.append(relay_offer)
+            return replies
 
         if kind == "result":
             await self._handle_result(envelope.body)
@@ -673,6 +678,25 @@ class AgentSession:
                 kind=kind,
                 error=str(exc),
             )
+
+    async def _maybe_relay_offer(self) -> Envelope | None:
+        """Best-effort ``relay_offer`` piggybacked on heartbeat replies.
+
+        Replies bypass the reliable outbox (both WS and HTTP poll deliver
+        ``handle_uplink`` results immediately), so the payload must be idempotent
+        — the agent compares (version, sha256, config digest) before downloading.
+        """
+        provider = getattr(self, "_relay_offer_provider", None)
+        if provider is None or self.closed:
+            return None
+        try:
+            offer = await provider(self.device_id)
+        except Exception as exc:  # noqa: BLE001 - relay sidecar must never break link
+            log.debug("relay offer provider failed for device %s: %s", self.device_id, exc)
+            return None
+        if not offer:
+            return None
+        return new_envelope("relay_offer", dict(offer), clock=self.clock)
 
     async def _maybe_update_offer(self) -> Envelope | None:
         """Build an ``update_offer`` envelope when a newer package exists (F1).

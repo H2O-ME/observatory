@@ -107,6 +107,7 @@ async def link_http(
             event_sink=getattr(request.app.state, "agent_event_sink", None),
             credential_current=identity.matched == "current",
         )
+        candidate._relay_offer_provider = getattr(request.app.state, "relay_offer_provider", None)
         # F21: atomic compare-and-set — a concurrent POST may have registered its
         # own session between our get() and here; only the winner proceeds.
         session, loser = registry.register_if_absent(identity.device_id, candidate)

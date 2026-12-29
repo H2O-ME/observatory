@@ -57,7 +57,11 @@ DEFAULT_UPDATE_URL = "/api/v1/public/agent/{version}/package"
 #: Go 受控端并存包：独立 kind / 独立下载路径，**绝不**参与 Python 自动更新 offer。
 GO_AGENT_KIND = "goagent"
 GO_UPDATE_URL = "/api/v1/public/go-agent/{version}/package"
-SUPPORTED_KINDS = frozenset({"agent", GO_AGENT_KIND})
+#: 校内推流器 sidecar 独立组件线：只下发给 dss_relay_uids 名单内的 Go 受控端托管，
+#: 与 Python agent / Go 主程序更新完全解耦（更新推流器绝不重启主受控端服务）。
+RELAY_AGENT_KIND = "relayagent"
+RELAY_UPDATE_URL = "/api/v1/public/relay-agent/{version}/package"
+SUPPORTED_KINDS = frozenset({"agent", GO_AGENT_KIND, RELAY_AGENT_KIND})
 
 
 class PackageError(ValueError):
@@ -74,6 +78,11 @@ def parse_filename(filename: str) -> tuple[str, str]:
         if not version:
             raise PackageError(f"Go 受控端包文件名里没有版本号: {name}（示例 observatory-goagent-0.3.29.zip）")
         return GO_AGENT_KIND, version.group(0)
+    if re.search(r"(?:^|[-_.])(?:relay-agent|relayagent|obs-relay)(?:[-_.]|$)", lowered):
+        version = SEMVER_RE.search(name)
+        if not version:
+            raise PackageError(f"推流器包文件名里没有版本号: {name}（示例 obs-relay-0.3.60.zip）")
+        return RELAY_AGENT_KIND, version.group(0)
     match = FILENAME_RE.match(name)
     if match:
         return match.group("kind"), match.group("version")
@@ -109,6 +118,8 @@ class PackageService:
     def url_for(self, package: Package) -> str:
         if package.kind == GO_AGENT_KIND:
             return GO_UPDATE_URL.format(version=package.version)
+        if package.kind == RELAY_AGENT_KIND:
+            return RELAY_UPDATE_URL.format(version=package.version)
         return DEFAULT_UPDATE_URL.format(version=package.version)
 
     def update_payload(self, package: Package) -> dict[str, Any]:

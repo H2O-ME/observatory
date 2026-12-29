@@ -105,10 +105,13 @@ export function useDssVideo({ videoRef, url, onUnsupported }: {
       if (disposed || retryTimer !== undefined) return;
       disposeAttempt?.();
       setNotice(message);
+      // +/-25% jitter prevents many viewers from reconnecting in lockstep after a
+      // server or relay restart (thundering herd against DSS / ingest).
+      const jittered = Math.max(300, Math.round(delay * (0.75 + Math.random() * 0.5)));
       retryTimer = window.setTimeout(() => {
         retryTimer = undefined;
         connect();
-      }, delay);
+      }, jittered);
       delay = Math.min(delay * 1.5, 6000);
     };
 

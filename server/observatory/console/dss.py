@@ -182,8 +182,8 @@ class DssClient:
                     self._save_disk()
                     return self._tok
             # Several concurrent streams failing 401 on the same dead token share
-            # one fresh login (10s dedup window) instead of a login storm.
-            if force and self._tok and now - self._last_login_mono < 10.0:
+            # one fresh login (30s dedup window) instead of a login storm.
+            if force and self._tok and now - self._last_login_mono < 30.0:
                 return self._tok
             tok, until = await asyncio.to_thread(self._login_sync)
             self._tok, self._tok_until = tok, until
@@ -383,9 +383,14 @@ class DssClient:
                     org_codes[cid] = code
                     org_paths[cid] = org_path(code)
 
-        # Fetch channel remark names (channelName) per device in parallel threads.
+        # Fetch channel remark names (channelName) per device. Device names rarely
+        # change: cache them for 30 min so repeated refreshes don't hammer DSS.
         dev_codes = sorted({cid.split("$")[0] for cid in channel_order})
         names: dict[str, str] = {}
+        dev_cache: dict[str, tuple[float, dict[str, Any]]] = getattr(self, "_dev_cache", {})
+        self._dev_cache = dev_cache
+        cache_now = time.monotonic()
+        to_fetch = [dc for dc in dev_codes if dc not in dev_cache or cache_now - dev_cache[dc][0] > 1800]
 
         def fetch_device(dc: str) -> dict[str, Any]:
             try:
@@ -393,19 +398,24 @@ class DssClient:
             except Exception:  # noqa: BLE001 - name lookup must not break listing
                 return {}
 
-        with contextlib.suppress(Exception):
-            import concurrent.futures
+        if to_fetch:
+            with contextlib.suppress(Exception):
+                import concurrent.futures
 
-            with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
-                results = list(pool.map(fetch_device, dev_codes))
-            for res in results:
-                data = res.get("data") or {}
-                dev_name = str(data.get("deviceName") or "").strip()
-                for ch in ((data.get("encoderUnit") or {}).get("channels")) or []:
-                    cid = str(ch.get("channelId") or "")
-                    ch_name = str(ch.get("channelName") or "").strip() or dev_name
-                    if cid and ch_name:
-                        names[cid] = ch_name
+                with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
+                    results = list(pool.map(fetch_device, to_fetch))
+                for dc, res in zip(to_fetch, results):
+                    if res:
+                        dev_cache[dc] = (cache_now, res)
+        for dc in dev_codes:
+            res = dev_cache.get(dc, (0.0, {}))[1]
+            data = res.get("data") or {}
+            dev_name = str(data.get("deviceName") or "").strip()
+            for ch in ((data.get("encoderUnit") or {}).get("channels")) or []:
+                cid = str(ch.get("channelId") or "")
+                ch_name = str(ch.get("channelName") or "").strip() or dev_name
+                if cid and ch_name:
+                    names[cid] = ch_name
 
         out: list[dict[str, Any]] = []
         for cid in channel_order:
@@ -445,10 +455,10 @@ class DssClient:
             except _DssAuthRejected:
                 self._tok = None
                 continue
-            except Exception as exc:  # noqa: BLE001 - network timeout/socket error -> retry with fresh token
-                self._tok = None
+            except Exception as exc:  # noqa: BLE001 - network timeout/socket error: keep token, retry same session
                 if attempt == 0:
-                    log.info("dss StartVideo via %s transient error (%s), retrying with fresh login", self.username, exc)
+                    log.info("dss StartVideo via %s transient error (%s), retrying", self.username, exc)
+                    await asyncio.sleep(0.4)
                     continue
                 raise
             data = d.get("data") or {}
@@ -964,6 +974,7 @@ class StreamHub:
         self.proc: asyncio.subprocess.Process | None = None
         self.task: asyncio.Task[None] | None = None
         self.subs: set[asyncio.Queue[bytes]] = set()
+        self._record_qs: set[asyncio.Queue[bytes]] = set()
         self.header = b""  # fMP4 init segment (ftyp+moov) for late joiners
         self.latest = b""
         self._init_unread: dict[asyncio.Queue[bytes], bool] = {}
@@ -984,11 +995,14 @@ class StreamHub:
             self._idle.cancel()
             self._idle = None
 
-    async def add_subscriber(self) -> asyncio.Queue[bytes]:
+    async def add_subscriber(self, *, for_recording: bool = False) -> asyncio.Queue[bytes]:
         if self._stopping:
             raise RuntimeError("video encoder is stopping")
         self._cancel_idle()
-        q: asyncio.Queue[bytes] = asyncio.Queue(maxsize=8 if self.mode == "mp4" else 2)
+        maxsize = 0 if for_recording else (8 if self.mode == "mp4" else 2)
+        q: asyncio.Queue[bytes] = asyncio.Queue(maxsize=maxsize)
+        if for_recording:
+            self._record_qs.add(q)
         self._init_unread[q] = True
         if self.header:
             q.put_nowait(self.header)
@@ -1004,6 +1018,7 @@ class StreamHub:
 
     async def remove_subscriber(self, q: asyncio.Queue[bytes]) -> None:
         self._init_unread.pop(q, None)
+        self._record_qs.discard(q)
         if q not in self.subs:
             return
         self.subs.remove(q)
@@ -1036,6 +1051,12 @@ class StreamHub:
                 while q.full():
                     with contextlib.suppress(asyncio.QueueEmpty):
                         q.get_nowait()
+                with contextlib.suppress(asyncio.QueueFull):
+                    q.put_nowait(data)
+                continue
+            # Recording subscribers must never lose media fragments: dropping a
+            # fragment breaks the H.264 reference chain and fails MP4 remuxing.
+            if q in self._record_qs:
                 with contextlib.suppress(asyncio.QueueFull):
                     q.put_nowait(data)
                 continue
@@ -1092,6 +1113,10 @@ class StreamHub:
 
             for attempt in (0, 1):
                 produced_media = False
+                # A restarted ffmpeg process emits a fresh moov + sequence numbers
+                # starting from 1; never keep the previous process's header.
+                self.header = b""
+                self._pending_moof = b""
                 await _bridge.ensure(self.settings)
                 url = await pool.start_video(self.cid)
                 if self.mode == "mp4":
@@ -1246,10 +1271,11 @@ class StreamHub:
         # fMP4: accumulate ftyp(+free) until moov arrives -> set self.header once and
         # deliver init to current subscribers; then emit complete moof+mdat pairs.
         buf = bytearray()
-        deadline = time.monotonic() + 3600
         init_acc = bytearray()
 
-        while time.monotonic() < deadline:
+        # No 1-hour hard deadline: long viewers/recordings stay attached until
+        # media actually stalls or ffmpeg exits.
+        while True:
             # Drain all complete boxes currently buffered before reading more.
             while len(buf) >= 8:
                 size = struct.unpack(">I", bytes(buf[0:4]))[0]
@@ -1335,7 +1361,14 @@ def _discard_dead_hub(hub: Any, relay_mgr: Any) -> None:
                 t.cancel()
 
 
-async def acquire_hub(cid: str, mode: str, quality: str, settings: Any) -> tuple[Any, asyncio.Queue[bytes]]:
+async def acquire_hub(
+    cid: str,
+    mode: str,
+    quality: str,
+    settings: Any,
+    *,
+    for_recording: bool = False,
+) -> tuple[Any, asyncio.Queue[bytes]]:
     from .dss_relay import RemoteHub, manager as relay_mgr  # noqa: PLC0415
 
     key = (cid, mode, quality)
@@ -1375,12 +1408,14 @@ async def acquire_hub(cid: str, mode: str, quality: str, settings: Any) -> tuple
             hub = StreamHub(cid, mode, quality, settings)
             _hubs[key] = hub
     try:
+        q = await hub.add_subscriber(for_recording=for_recording)
+    except TypeError:
         q = await hub.add_subscriber()
     except RuntimeError:
         # Hub began stopping between lookup and subscription: discard and retry once.
         _hubs.pop(key, None)
         _discard_dead_hub(hub, relay_mgr)
-        return await acquire_hub(cid, mode, quality, settings)
+        return await acquire_hub(cid, mode, quality, settings, for_recording=for_recording)
     return hub, q
 
 
@@ -1579,6 +1614,10 @@ async def acquire_audio_hub(cid: str, settings: Any) -> tuple[Any, asyncio.Queue
 async def close_dss(app: Any) -> None:
     from .dss_record import manager as rec_mgr  # noqa: PLC0415
 
+    with contextlib.suppress(Exception):
+        from .dss_captions import close_captions
+
+        await close_captions()
     with contextlib.suppress(Exception):
         await rec_mgr.close()
     for hub in list(_hubs.values()):
@@ -1856,7 +1895,7 @@ async def dss_ws(websocket: WebSocket, cid: str, q: str = "mid") -> None:
         await websocket.send_json({"type": "init", "mime": mime})
         await websocket.send_bytes(init_chunk)
         while True:
-            data = await asyncio.wait_for(queue.get(), timeout=30)
+            data = await asyncio.wait_for(queue.get(), timeout=45)
             if not data:
                 with contextlib.suppress(Exception):
                     await websocket.close(code=1011)
@@ -1899,6 +1938,20 @@ async def dss_ws(websocket: WebSocket, cid: str, q: str = "mid") -> None:
         task.cancel()
         await asyncio.gather(*tasks_to_reap, return_exceptions=True)
         await hub.remove_subscriber(queue)
+
+
+@ws_router.websocket("/ws-captions/{cid}")
+async def dss_captions_ws(websocket: WebSocket, cid: str) -> None:
+    from .dss_captions import caption_ws_handler  # noqa: PLC0415
+
+    await caption_ws_handler(websocket, cid)
+
+
+@router.get("/captions/status")
+async def dss_captions_status(request: Request) -> dict[str, Any]:
+    from .dss_captions import get_caption_hub, model_status  # noqa: PLC0415,F401
+
+    return {"state": model_status(get_settings(request))}
 
 
 # ---------------------------------------------------------------------------

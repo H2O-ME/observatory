@@ -121,6 +121,8 @@ func Install(exePath string) error {
 		}
 	}
 	defer s.Close()
+	// 系统级计划任务保活（卸载窗口会经 Remove 移除；失败降级不影响 SCM 注册）。
+	InstallWatchdog("")
 	return configureRecovery(s)
 }
 
@@ -275,6 +277,7 @@ func Remove() (bool, error) {
 	if err := s.Delete(); err != nil {
 		return false, fmt.Errorf("删除服务失败: %w", err)
 	}
+	RemoveWatchdog()
 	return true, nil
 }
 

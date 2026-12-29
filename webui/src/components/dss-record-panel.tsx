@@ -1,13 +1,17 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { Check, Circle, Square } from "lucide-react";
+import { Check, ChevronDown, Circle, Square } from "lucide-react";
 
 import { ErrorBlock, LoadingBlock } from "@/components/async-state";
 import { Panel } from "@/components/panel";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
 import { Field, FieldGroup, FieldLabel } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
+import { Select, SelectContent, SelectGroup, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
+import { Switch } from "@/components/ui/switch";
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { camBranch, shortCamName, type DssCamLike } from "@/lib/dss-campus";
 import { cn } from "@/lib/utils";
 import { useAuth } from "@/store/auth";
@@ -96,12 +100,56 @@ interface WebDavConfig {
 }
 
 
+const DURATION_PRESETS = [
+  { value: "unlimited", label: "不限时长" },
+  { value: "60", label: "1 分钟" },
+  { value: "300", label: "5 分钟" },
+  { value: "600", label: "10 分钟" },
+  { value: "1800", label: "30 分钟" },
+  { value: "3600", label: "1 小时" },
+  { value: "custom", label: "自定义" },
+] as const;
+
+const REC_QUALITY_OPTIONS = [
+  { value: "720p", label: "720p 省空间" },
+  { value: "1080p", label: "1080p 高清" },
+] as const;
+
+function clientWallNowMs(): number {
+  return performance.timeOrigin + performance.now();
+}
+
+function datetimeLocalNow(): string {
+  const d = new Date(clientWallNowMs() + 5 * 60_000);
+  d.setSeconds(0, 0);
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
+/**
+ * Live recording control with collapsible parameters.
+ * Recording parameters (resolution, audio, duration, schedule) are independent of
+ * the live viewer's quality setting and never force "unlimited duration".
+ */
 export function DssQuickRecordButton({ cid, isWatch }: { cid: string; isWatch: boolean }) {
   const [task, setTask] = useState<RecordTask | null | undefined>(undefined);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [checkFailed, setCheckFailed] = useState(false);
+  const [open, setOpen] = useState(false);
+
+  // Independent recording parameters (persisted per browser, never tied to live quality).
+  const [recQuality, setRecQuality] = useState<"720p" | "1080p">("720p");
+  const [withAudio, setWithAudio] = useState(() => !isWatch);
+  const [durationPreset, setDurationPreset] = useState<string>("unlimited");
+  const [customMinutes, setCustomMinutes] = useState("15");
+  const [schedule, setSchedule] = useState(false);
+  const [startAtLocal, setStartAtLocal] = useState(datetimeLocalNow);
   const request = useRef<AbortController | null>(null);
+
+  useEffect(() => {
+    setWithAudio(!isWatch);
+  }, [isWatch]);
 
   const refresh = useCallback(async () => {
     if (request.current) return;
@@ -135,21 +183,69 @@ export function DssQuickRecordButton({ cid, isWatch }: { cid: string; isWatch: b
     };
   }, [busy, refresh]);
 
-  const toggle = async () => {
+  const durationLabel =
+    DURATION_PRESETS.find((p) => p.value === durationPreset)?.label ?? "不限时长";
+  const effectiveDurationS = (() => {
+    if (durationPreset === "unlimited") return null;
+    if (durationPreset === "custom") {
+      const mins = Number(customMinutes);
+      return Number.isFinite(mins) && mins > 0 ? Math.round(mins * 60) : null;
+    }
+    return Number(durationPreset);
+  })();
+
+  const buildStartBody = (): Record<string, unknown> | null => {
+    if (durationPreset !== "unlimited" && effectiveDurationS === null) {
+      setError("请填写有效的录制时长（分钟）");
+      return null;
+    }
+    if (effectiveDurationS !== null && (effectiveDurationS < 10 || effectiveDurationS > 7 * 86400)) {
+      setError("录制时长需在 10 秒到 7 天之间");
+      return null;
+    }
+    let startAtMs: number | undefined;
+    if (schedule) {
+      const ts = new Date(startAtLocal).getTime();
+      if (!Number.isFinite(ts)) {
+        setError("请选择有效的预约开始时间");
+        return null;
+      }
+      if (ts < clientWallNowMs() + 15_000) {
+        setError("预约开始时间至少比当前时间晚 15 秒");
+        return null;
+      }
+      startAtMs = ts;
+    }
+    return {
+      cid,
+      quality: recQuality,
+      with_audio: isWatch ? false : withAudio,
+      duration_s: effectiveDurationS,
+      start_at_ms: startAtMs ?? null,
+    };
+  };
+
+  const submit = async (mode: "primary" | "start") => {
     if (busy || task === undefined || checkFailed) return;
+    if (mode === "start" && task) return;
+    const body = mode === "start" ? buildStartBody() : null;
+    if (mode === "start" && body === null) return;
     setBusy(true);
     setError("");
     try {
-      const url = task ? `/api/v1/dss/record/stop?cid=${encodeURIComponent(cid)}` : "/api/v1/dss/record/start";
+      const stopping = mode === "primary" && Boolean(task);
+      const url = stopping ? `/api/v1/dss/record/stop?cid=${encodeURIComponent(cid)}` : "/api/v1/dss/record/start";
       const r = await fetch(url, {
         method: "POST",
         credentials: "include",
         headers: { "Content-Type": "application/json" },
-        body: task ? undefined : JSON.stringify({ cid, quality: "720p", with_audio: isWatch ? false : undefined }),
+        body: stopping ? undefined : JSON.stringify(body ?? { cid, quality: "720p", with_audio: !isWatch }),
       });
       const result = await r.json().catch(() => null);
       if (!r.ok || result?.data?.errors?.length) {
         setError(result?.data?.errors?.[0]?.message || result?.message || "录制操作失败，请重试");
+      } else if (mode === "start") {
+        setOpen(false);
       }
     } catch {
       setError("提交结果未知，请核对录制状态");
@@ -162,20 +258,167 @@ export function DssQuickRecordButton({ cid, isWatch }: { cid: string; isWatch: b
   if (checkFailed) {
     return <Button variant="outline" size="sm" onClick={() => void refresh()}>重试读取录制状态</Button>;
   }
+
+  const primaryLabel = busy
+    ? "提交中…"
+    : task === undefined
+      ? "读取中…"
+      : task?.scheduled
+        ? "取消预约"
+        : task
+          ? "停止录制"
+          : "录制";
+
   return (
-    <>
-      <Button
-        size="sm"
-        variant={task ? "secondary" : "outline"}
-        onClick={() => void toggle()}
-        disabled={busy || task === undefined}
-        title={task ? (task.scheduled ? "取消此通道的预约" : "停止服务器后台录制") : isWatch ? "开启服务器后台录制（无音频）" : "开启服务器后台录制（含音频，不影响看直播）"}
-      >
-        {task ? <Square data-icon="inline-start" className="fill-current text-destructive" /> : <Circle data-icon="inline-start" className="fill-current text-destructive" />}
-        {busy ? "提交中…" : task === undefined ? "读取中…" : task?.scheduled ? "取消预约" : task ? "停止录制" : "录制"}
-      </Button>
-      {error ? <span role="alert" className="min-w-0 text-xs text-destructive [overflow-wrap:anywhere]">{error}</span> : null}
-    </>
+    <Collapsible open={open} onOpenChange={setOpen} className="contents">
+      <div className="flex min-w-0 flex-wrap items-center gap-0.5">
+        <Button
+          size="sm"
+          variant={task ? "secondary" : "outline"}
+          onClick={() => void submit("primary")}
+          disabled={busy || task === undefined}
+          title={
+            task
+              ? task.scheduled ? "取消此通道的预约" : "停止服务器后台录制"
+              : isWatch
+                ? "按默认参数开始录制（可展开右侧设置调整）"
+                : "按默认参数开始服务器后台录制（不影响看直播，可展开右侧设置调整）"
+          }
+        >
+          {task ? <Square data-icon="inline-start" className="fill-current text-destructive" /> : <Circle data-icon="inline-start" className="fill-current text-destructive" />}
+          {primaryLabel}
+        </Button>
+        <CollapsibleTrigger
+          render={
+            <Button
+              size="icon-sm"
+              variant={open ? "secondary" : "ghost"}
+              aria-label={open ? "收起录制参数" : "展开录制参数设置"}
+              title="设置本次录制参数（画质、音频、时长、预约）"
+            />
+          }
+        >
+          <ChevronDown
+            className={cn("transition-transform", open && "[transform:rotate(180deg)]")}
+            aria-hidden
+          />
+        </CollapsibleTrigger>
+      </div>
+
+      <CollapsibleContent className="w-full min-w-0 basis-full">
+        <div className="w-full max-w-md rounded-lg border border-border bg-card p-3 text-card-foreground">
+          <FieldGroup className="gap-3">
+            <Field>
+              <FieldLabel className="text-xs">录制画质（独立于直播清晰度）</FieldLabel>
+              <ToggleGroup
+                value={[recQuality]}
+                onValueChange={([v]) => {
+                  if (v === "720p" || v === "1080p") setRecQuality(v);
+                }}
+                className="w-full"
+              >
+                {REC_QUALITY_OPTIONS.map((opt) => (
+                  <ToggleGroupItem key={opt.value} value={opt.value} className="flex-1">
+                    {opt.label}
+                  </ToggleGroupItem>
+                ))}
+              </ToggleGroup>
+            </Field>
+
+            <Field className="flex-row items-center justify-between gap-3">
+              <FieldLabel htmlFor={`rec-audio-${cid}`} className="text-xs">
+                录制音频{isWatch ? "（手表默认关闭）" : ""}
+              </FieldLabel>
+              <Switch
+                id={`rec-audio-${cid}`}
+                checked={isWatch ? false : withAudio}
+                disabled={isWatch}
+                onCheckedChange={(v) => setWithAudio(Boolean(v))}
+              />
+            </Field>
+
+            <Field>
+              <FieldLabel className="text-xs">录制时长</FieldLabel>
+              <Select
+                items={DURATION_PRESETS}
+                value={durationPreset}
+                onValueChange={(v) => v && setDurationPreset(String(v))}
+              >
+                <SelectTrigger className="w-full">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectGroup>
+                    {DURATION_PRESETS.map((opt) => (
+                      <SelectItem key={opt.value} value={opt.value}>{opt.label}</SelectItem>
+                    ))}
+                  </SelectGroup>
+                </SelectContent>
+              </Select>
+            </Field>
+
+            {durationPreset === "custom" ? (
+              <Field>
+                <FieldLabel htmlFor={`rec-custom-min-${cid}`} className="text-xs">自定义时长（分钟，至少 1 分钟）</FieldLabel>
+                <Input
+                  id={`rec-custom-min-${cid}`}
+                  type="number"
+                  min={1}
+                  max={10080}
+                  value={customMinutes}
+                  onChange={(e) => setCustomMinutes(e.target.value)}
+                />
+              </Field>
+            ) : null}
+
+            <Field className="flex-row items-center justify-between gap-3">
+              <FieldLabel htmlFor={`rec-schedule-${cid}`} className="text-xs">预约开始时间</FieldLabel>
+              <Switch
+                id={`rec-schedule-${cid}`}
+                checked={schedule}
+                onCheckedChange={(v) => {
+                  const next = Boolean(v);
+                  setSchedule(next);
+                  if (next) setStartAtLocal(datetimeLocalNow());
+                }}
+              />
+            </Field>
+
+            {schedule ? (
+              <Field>
+                <FieldLabel htmlFor={`rec-start-at-${cid}`} className="text-xs">开始时间（设备后台定时开录）</FieldLabel>
+                <Input
+                  id={`rec-start-at-${cid}`}
+                  type="datetime-local"
+                  value={startAtLocal}
+                  onChange={(e) => setStartAtLocal(e.target.value)}
+                />
+              </Field>
+            ) : null}
+          </FieldGroup>
+
+          <div className="mt-3 flex flex-wrap items-center justify-between gap-2 border-t border-border pt-3">
+            <span className="min-w-0 text-xs text-muted-foreground">
+              {recQuality} · {!isWatch && withAudio ? "含音频" : "无音频"} · {durationLabel}
+            </span>
+            {task ? (
+              <Button size="sm" variant="outline" disabled={busy} onClick={() => void submit("primary")}>
+                停止当前任务
+              </Button>
+            ) : (
+              <Button size="sm" disabled={busy || task === undefined} onClick={() => void submit("start")}>
+                {schedule ? "提交预约" : "开始录制"}
+              </Button>
+            )}
+          </div>
+          <p className="mt-2 text-xs text-muted-foreground">
+            录制在服务端后台进行，与当前观看画面互不影响；断流期间会自动重连续录。
+          </p>
+        </div>
+        {error ? <p role="alert" className="mt-2 max-w-[22rem] text-xs text-destructive [overflow-wrap:anywhere]">{error}</p> : null}
+      </CollapsibleContent>
+      {!open && error ? <p role="alert" className="mt-1 max-w-full text-xs text-destructive [overflow-wrap:anywhere]">{error}</p> : null}
+    </Collapsible>
   );
 }
 

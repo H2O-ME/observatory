@@ -36,6 +36,113 @@ def test_auth_relay_ws_uses_app_state_settings() -> None:
     assert asyncio.run(_auth_relay_ws(bad_ws)) is False
 
 
+def test_remote_hub_raw_audio_and_end_cleans_converters() -> None:
+    from observatory.console.dss_relay_raw import AudioPcmConverter
+
+    class _Mgr:
+        online = True
+
+        def __init__(self) -> None:
+            self.hubs = {}
+
+        def send_stream_cmd(self, cmd, cid, mode, q, **_kw):
+            pass
+
+        def _register(self, h):
+            self.hubs[h.key] = h
+
+        def _forget(self, h):
+            self.hubs.pop(h.key, None)
+
+    async def _run() -> None:
+        hub = RemoteHub("cam-a", "audio", "mid", _Mgr())
+        hub.pinned_agent = "lane-1"
+        q = await hub.add_subscriber(for_recording=True)
+        pcm = await hub.feed_raw(11, bytes([1]) + b"\x00\x01\x02", agent="lane-1")
+        assert pcm is None
+        got = q.get_nowait()
+        assert isinstance(got, bytes) and len(got) == 12
+        assert isinstance(next(iter(hub._audio_convs.values())), AudioPcmConverter)
+        hub.feed(5, b"", agent="lane-1")
+        assert hub._audio_convs == {} and hub._raw_queues == {}
+        hub.stop()
+
+    asyncio.run(_run())
+
+
+def test_remote_hub_raw_mp4_worker_and_stop(monkeypatch) -> None:
+    import sys
+    import types
+
+    started: list[object] = []
+
+    class _FakeConv:
+        def __init__(self, *_a, **_kw) -> None:
+            self.closed = False
+            self.chunks: list[bytes] = []
+            self.cbs = None
+            started.append(self)
+
+        async def start(self, on_init, on_frag) -> None:
+            self.cbs = (on_init, on_frag)
+
+        async def write(self, data: bytes) -> None:
+            self.chunks.append(data)
+            if self.cbs is not None:
+                self.cbs[0](b"INIT")
+                self.cbs[1](b"FRAG:" + data)
+
+        async def close(self) -> None:
+            self.closed = True
+
+    orig = sys.modules["observatory.console.dss_relay_raw"]
+    monkeypatch.setattr(orig, "RawMp4Converter", _FakeConv)
+
+    class _Mgr:
+        online = True
+
+        def __init__(self) -> None:
+            self.hubs = {}
+
+        def send_stream_cmd(self, cmd, cid, mode, q, **_kw):
+            pass
+
+        def pick_agent_for(self, cid, mode, q, exclude=""):
+            return None
+
+        def _register(self, h):
+            self.hubs[h.key] = h
+
+        def _forget(self, h):
+            self.hubs.pop(h.key, None)
+
+    async def _run() -> None:
+        hub = RemoteHub("cam-b", "mp4", "mid", _Mgr())
+        hub.pinned_agent = "lane-1"
+        q = await hub.add_subscriber(for_recording=True)
+        await hub.feed_raw(10, b"H264RAW", agent="lane-1")
+        got: list[bytes] = []
+        for _ in range(50):
+            while not q.empty():
+                got.append(q.get_nowait())
+            if len(got) >= 2:
+                break
+            await asyncio.sleep(0.02)
+        assert got[:2] == [b"INIT", b"FRAG:H264RAW"]
+        t = hub._raw_tasks.get("lane-1")
+        hub._terminate_subscribers()
+        if t is not None:
+            await asyncio.wait([t], timeout=2)
+        for _ in range(50):
+            if started and started[0].closed:
+                break
+            await asyncio.sleep(0.02)
+        assert started[0].closed is True
+        assert hub._raw_tasks == {}
+
+    asyncio.run(_run())
+
+
 def test_remote_hub_broadcasts_init_then_media_and_orders() -> None:
     class _Mgr:
         online = True
@@ -182,14 +289,76 @@ def test_remote_hub_restarts_dead_stream_and_fails_over_agents(monkeypatch) -> N
         q = await hub.add_subscriber()
         for _ in range(200):
             await orig_sleep(0.01)
-            if hub.task is not None and hub.task.done():
+            restarts = [c for c in cmds if c["cmd"] == "restart"]
+            starts_to_other = [c for c in cmds if c["cmd"] == "start" and c["kw"].get("pinned_agent")]
+            if len(restarts) >= 2 and len({c["kw"]["pinned_agent"] for c in starts_to_other}) == 2:
                 break
-        assert hub.task is not None and hub.task.done()
-        restarts = [c for c in cmds if c["cmd"] == "restart"]
         assert restarts, "stalled hub must command encoder restart on school agent"
-        starts_to_other = [c for c in cmds if c["cmd"] == "start" and c["kw"].get("pinned_agent")]
         assert len({c["kw"]["pinned_agent"] for c in starts_to_other}) == 2
-        assert q.get_nowait() == b""
+        # Unattended rule: active subscribers are NEVER kicked just because
+        # retries exceeded 4; recovery keeps going in the background.
+        assert b"" not in list(q._queue)
+        assert hub.task is not None and not hub.task.done()
+        hub.stop()
+        await hub.remove_subscriber(q)
+
+    asyncio.run(run())
+
+
+def test_remote_hub_send_stream_cmd_targets_single_lane_and_ignores_late_end() -> None:
+    import asyncio as _aio
+
+    from observatory.console.dss_relay import RelayManager
+
+    sent: list[tuple[int, str]] = []
+
+    class _FakeWS:
+        def __init__(self, lane_id: int) -> None:
+            self.lane_id = lane_id
+
+        async def send_text(self, text: str) -> None:
+            sent.append((self.lane_id, text))
+
+    async def run() -> None:
+        mgr = RelayManager()
+        for lane in (11, 12, 13, 14):
+            mgr.lanes[lane] = _FakeWS(lane)  # type: ignore[assignment]
+            mgr.lane_agents[lane] = "SCHOOL-A"
+        mgr.lanes[21] = _FakeWS(21)  # type: ignore[assignment]
+        mgr.lane_agents[21] = "SCHOOL-B"
+
+        cid = "$".join(["1000043", "1", "0", "0"])
+        mgr.send_stream_cmd("restart", cid, "mp4", "mid", pinned_agent="SCHOOL-A")
+        mgr.send_stream_cmd("restart", cid, "mp4", "mid", pinned_agent="SCHOOL-A")
+        await _aio.sleep(0.01)
+        a_msgs = [s for s in sent if s[0] in (11, 12, 13, 14)]
+        b_msgs = [s for s in sent if s[0] == 21]
+        assert len(a_msgs) == 2, "each command must reach exactly ONE lane of target agent"
+        assert not b_msgs
+        assert len({s[0] for s in a_msgs}) == 1
+
+        hub = RemoteHub(cid, "mp4", "mid", mgr)  # type: ignore[arg-type]
+        q = await hub.add_subscriber()
+        hub.pinned_agent = "SCHOOL-B"
+        hub.source_agent = "SCHOOL-A"
+        hub.header = b"OLD-INIT"
+        # Simulate failover to SCHOOL-B.
+        import time as _t
+
+        hub._last_switch_mono = _t.monotonic()
+        hub.source_agent = None
+        hub.feed(5, b"", agent="SCHOOL-A")
+        assert not hub._stopping, "late kind=5 from old encoder during grace must not terminate viewers"
+        hub.feed(2, b"NEW-INIT", agent="SCHOOL-B")
+        hub.feed(3, b"NEW-MEDIA", agent="SCHOOL-B")
+        got = []
+        for _ in range(5):
+            item = await _aio.wait_for(q.get(), timeout=1)
+            got.append(item)
+            if item == b"NEW-MEDIA":
+                break
+        assert got[-1] == b"NEW-MEDIA"
+        hub.stop()
 
     asyncio.run(run())
 

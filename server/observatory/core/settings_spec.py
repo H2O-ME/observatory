@@ -104,6 +104,14 @@ SPECS: dict[str, Spec] = {
         agent_visible=False,
         description="灰度更新设备名单（设备 UID，逗号分隔；留空=全部设备）",
     ),
+    # 校内推流器托管节点名单（仅 Go 受控端消费）：只有名单内的设备才下发推流器组件
+    # 与配置，其余设备即使收到空配置也不运行推流器，避免非校内机器打 DSS 请求风暴。
+    "dss_relay_uids": Spec(
+        "str",
+        "",
+        agent_visible=False,
+        description="校内推流器托管节点设备 UID 名单（逗号分隔；仅名单内 Go 受控端运行推流器，留空=不启用）",
+    ),
     # ---- retention ---------------------------------------------------------
     "frame_retention_days": Spec("int", 14, 1, 365, description="画面保留天数"),
     "media_retention_interval_s": Spec("int", 300, 30, 86_400, description="媒体保留执行间隔（秒）"),

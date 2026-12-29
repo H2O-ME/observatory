@@ -425,6 +425,69 @@ def _update_in_cooldown(app: FastAPI, device_id: int, version: str = "") -> bool
     return True
 
 
+async def _relay_offer(app: FastAPI, device_id: int) -> dict[str, Any] | None:
+    """Build the ``relay_offer`` body for an in-school Go agent (None for others).
+
+    Python agents are frozen for this feature and never receive ``relay_offer``
+    (their envelope whitelist would log it as unknown). Non-designated Go devices
+    get ``None`` so normal classroom agents stay completely untouched.
+    """
+    from .console.deps import store
+    from .console.dss import _parse_accounts_config
+    from .console.updates import RELAY_AGENT_KIND, PackageService
+    from .core.models import Device
+    from .core.settings_spec import rollout_uids
+
+    if getattr(app.state, "db", None) is None:
+        return None
+    settings = app.state.settings
+    try:
+        async with app.state.db.sessionmaker() as session:
+            device = await session.get(Device, int(device_id))
+            if device is None or not presence.is_go_agent(device):
+                return None
+            if getattr(device, "uninstalled_at_ms", None):
+                return None
+            effective = await store().effective(session, device.settings or {})
+            allowed = rollout_uids(effective.get("dss_relay_uids", ""))
+            if str(device.uid or "").upper() not in allowed:
+                return None
+            svc = PackageService(settings)
+            package = await svc.latest(session, RELAY_AGENT_KIND)
+    except Exception:
+        return None
+    if package is None or not package.sha256:
+        return {"enabled": False}
+    if not _parse_accounts_config(settings):
+        return {"enabled": False}
+    from observatory.core.config import DEFAULT_CONSOLE_HOST  # noqa: PLC0415
+
+    host = settings.console_hosts[0] if settings.console_hosts else DEFAULT_CONSOLE_HOST
+    return {
+        "enabled": True,
+        "version": package.version,
+        "url": svc.url_for(package),
+        "sha256": package.sha256,
+        "size_bytes": package.size_bytes,
+        # DSS accounts and ffmpeg are NEVER sent or stored on the agent:
+        # relay-agent pulls accounts live from cloud_url and only forwards raw RTP.
+        "config": {
+            "relay_url": f"wss://{host}/api/v1/dss-relay/ingest",
+            "cloud_url": f"https://{host}/api/v1/dss-relay/config",
+            "relay_token": str(settings.secret_key),
+            "base_url": "https://172.16.3.2",
+            "lanes": 4,
+        },
+    }
+
+
+def _make_relay_offer_provider(app: FastAPI) -> Any:
+    async def provider(device_id: int) -> dict[str, Any] | None:
+        return await _relay_offer(app, int(device_id))
+
+    return provider
+
+
 async def _update_offer(app: FastAPI, device_id: int, agent_version: str) -> dict[str, Any] | None:
     from .console.updates import PackageService
     from .core.config import can_self_update, is_newer
@@ -688,6 +751,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     app.state.agent_config_provider = _load_agent_config_provider()
     app.state.runtime_settings_provider = _load_runtime_settings_provider()
     app.state.update_offer_provider = _make_update_offer_provider(app)
+    app.state.relay_offer_provider = _make_relay_offer_provider(app)
     app.state.agent_event_sink = _make_agent_event_sink(app)
     app.state.update_failure_cooldowns = {}
     async with database.sessionmaker() as session:

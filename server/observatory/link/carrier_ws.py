@@ -118,6 +118,7 @@ async def link_ws(websocket: WebSocket) -> None:
         event_sink=getattr(websocket.app.state, "agent_event_sink", None),
         credential_current=identity.matched == "current",
     )
+    session._relay_offer_provider = getattr(websocket.app.state, "relay_offer_provider", None)
     await registry.register(identity.device_id, session)
     session.note_carrier("ws", PROTOCOL_VERSION)
     session.touch()

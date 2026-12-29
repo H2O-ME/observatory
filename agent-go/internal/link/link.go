@@ -46,6 +46,9 @@ type Options struct {
 	// OnUpdateOffer 服务端下行 update_offer（含 welcome.update_offer）：
 	// 交给 App 的 update 处理器（无回执内部派发，与 Python 语义一致）。
 	OnUpdateOffer func(body map[string]any)
+	// OnRelayOffer 服务端下行 relay_offer（推流 sidecar 托管配置）：
+	// 无回执内部信封，回调必须非阻塞（仅投递到 sidecar 队列）。
+	OnRelayOffer func(body map[string]any)
 	// OnUninstall 服务端裸 uninstall 下行信封（无 command_id）：
 	// 交给 App 的 uninstall 处理器内部派发，与 Python runtime 对齐。
 	OnUninstall func()
@@ -592,6 +595,14 @@ func (l *Link) onDownlink(env *envelope.Envelope) error {
 			l.opts.OnUpdateOffer(env.Body)
 		} else {
 			log.Printf("收到 update_offer（未注册处理器），已消化 id=%s", env.ID)
+		}
+		return l.advance(env.ID)
+	case "relay_offer":
+		// 推流器 sidecar 配置下发：不进 pending 命令队列，立即推进游标。
+		if l.opts.OnRelayOffer != nil {
+			l.opts.OnRelayOffer(env.Body)
+		} else {
+			log.Printf("收到 relay_offer（未注册处理器），已消化 id=%s", env.ID)
 		}
 		return l.advance(env.ID)
 	case "uninstall":

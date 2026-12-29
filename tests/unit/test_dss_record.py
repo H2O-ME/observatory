@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import struct
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -205,11 +206,19 @@ def test_strip_extra_init_and_archive_cmd(tmp_path: Path) -> None:
     mgr = rec.DssRecorderManager()
     cmd = mgr._archive_cmd("ffmpeg", tmp_path / "v.part", tmp_path / "a.part", True, tmp_path / "o.mp4")
     s = " ".join(cmd)
-    assert "-c:v libx264" in s and "-maxrate 700k" in s and "scale=1280" in s
-    assert "-c:v copy" not in s and "-b:a 32k" in s and "apad" in s
+    # Default is lossless stream copy (fast, near-zero CPU) with AAC audio.
+    assert "-c:v copy" in s and "-c:v libx264" not in s and "medium" not in s
+    assert "-b:a 32k" in s and "apad" in s and "-nostdin" in s
 
     silent_cmd = mgr._archive_cmd("ffmpeg", tmp_path / "v.part", None, False, tmp_path / "o.mp4")
     assert "-c:a" not in " ".join(silent_cmd)
+
+    fallback = mgr._archive_cmd(
+        "ffmpeg", tmp_path / "v.part", tmp_path / "a.part", False, tmp_path / "o.mp4",
+        copy_video=False, rebuild_timestamps=True,
+    )
+    fs = " ".join(fallback)
+    assert "-c:v libx264 -preset ultrafast" in fs and "-threads 1" in fs and "medium" not in fs
 
 
 def test_audio_stall_reconnects_independently(tmp_path: Path, monkeypatch) -> None:
@@ -316,3 +325,174 @@ def test_acquire_audio_hub_never_reuses_stopping_remote_hub(monkeypatch) -> None
         dss_relay.manager.lanes.clear()
 
     asyncio.run(run())
+
+
+def _frag(keyframe: bool) -> bytes:
+    first_flags = 0x02000000 if keyframe else 0x01010000
+    trun = (
+        struct.pack(">I4sB", 0, b"", 0)[:0]
+        + (12 + 4 + 4).to_bytes(4, "big")
+        + b"trun"
+        + b"\x00\x00\x00\x04"
+        + (1).to_bytes(4, "big")
+        + first_flags.to_bytes(4, "big")
+    )
+    return _box(b"moof", b"\x00" * 8 + trun) + _box(b"mdat", b"\x22" * 600)
+
+
+def test_recorder_survives_video_outage_without_fragmenting_segments(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setattr(rec, "SEGMENT_SECONDS", 30.0)
+    monkeypatch.setattr(rec, "VIDEO_STALL_RECONNECT_S", 1.5)
+
+    init1 = _box(b"ftyp", b"isom0000") + _box(b"moov", b"" * 32)
+    init2 = _box(b"ftyp", b"isom0000") + _box(b"moov", b"" * 32)
+
+    class FakeHub:
+        def __init__(self, header: bytes) -> None:
+            self.header = header
+            self.subs: list[asyncio.Queue] = []
+
+        async def add_subscriber(self):
+            q: asyncio.Queue = asyncio.Queue()
+            q.put_nowait(self.header)
+            q.put_nowait(_frag(True))
+            self.subs.append(q)
+            return q
+
+        async def remove_subscriber(self, q):
+            if q in self.subs:
+                self.subs.remove(q)
+
+    hubs = [FakeHub(init1), FakeHub(init1), FakeHub(init2)]
+    calls = {"n": 0}
+
+    async def fake_acquire_video(cid, mode, q, settings, for_recording=False):
+        idx = min(calls["n"], len(hubs) - 1)
+        calls["n"] += 1
+        hub = hubs[idx]
+        return hub, await hub.add_subscriber()
+
+    monkeypatch.setattr(rec, "acquire_hub", fake_acquire_video)
+
+    async def run() -> None:
+        mgr = rec.DssRecorderManager()
+
+        async def _noop_worker() -> None:
+            await asyncio.Event().wait()
+
+        mgr._run_remux_worker = _noop_worker  # type: ignore[method-assign]
+        mgr.init(SimpleNamespace(data_dir=tmp_path))
+        enqueued: list[tuple[Path, Path | None, str]] = []
+        mgr._enqueue_remux = lambda vp, ap, out_name, *_a, **_k: enqueued.append((vp, ap, out_name))  # type: ignore[method-assign]
+
+        t = mgr.start("1000043$1$0$0", "1-301")
+        # Simulate first encoder dying after ~0.5s of recording.
+        await asyncio.sleep(0.5)
+        for q in list(hubs[0].subs):
+            q.put_nowait(b"")
+        # Outage period + reconnect (must NOT roll a segment merely because the link dropped).
+        await asyncio.sleep(1.6)
+        assert t.state in ("recording", "starting")
+        assert len(enqueued) == 0, f"outage must not roll tiny segments: {enqueued}"
+
+        await mgr.stop("1000043$1$0$0")
+        assert len(enqueued) >= 1
+        # Remaining open segment must still have a single init header.
+        for vp, _ap, _name in enqueued:
+            data = vp.read_bytes()
+            assert data.startswith(init1)
+            assert data.count(b"moov") == 1
+
+    asyncio.run(run())
+
+
+def test_is_sync_fragment_distinguishes_keyframe() -> None:
+    assert rec._is_sync_fragment(_frag(True)) is True
+    assert rec._is_sync_fragment(_frag(False)) is False
+
+
+def test_remux_failure_keeps_part_files_for_retry(tmp_path: Path, monkeypatch) -> None:
+    mgr = rec.DssRecorderManager()
+    mgr.rec_dir = tmp_path
+    mgr._remux_queue = asyncio.Queue()
+    vp = tmp_path / "rec_1700000000000_1-301.video.part"
+    ap = tmp_path / "rec_1700000000000_1-301.audio.part"
+    vp.write_bytes(b"v" * 4096)
+    ap.write_bytes(b"\x01\x00" * 10000)
+
+    async def fake_encode(ffmpeg, cmd, tmp_out, **_kw):
+        return False, b"boom"
+
+    monkeypatch.setattr(mgr, "_encode_segment_once", fake_encode)
+
+    ok = asyncio.run(mgr._remux_item("ffmpeg", vp, ap, "2026-12-29_10-00-00_1-301.mp4", True))
+    assert ok is False
+    assert vp.exists() and ap.exists(), ".part source must never be deleted when remux fails"
+
+    # retry_unfinished_segments re-enqueues leftover .part files (older than 10s).
+    import os
+    old = __import__("time").time() - 60
+    os.utime(vp, (old, old))
+    out = mgr.retry_unfinished_segments()
+    assert out["ok"] is True and out["requeued"] == 1
+    assert mgr._remux_queue is not None and mgr._remux_queue.qsize() == 1
+
+    # Calling recovery again while the first item is still queued must not duplicate it
+    # or mint a new _r2 filename for the same .part file.
+    out2 = mgr.recover_unfinished_segments(min_age_s=0.0)
+    assert out2["requeued"] == 0
+    assert mgr._remux_queue.qsize() == 1
+
+
+def test_encode_timeout_kills_and_reaps_ffmpeg(tmp_path: Path) -> None:
+    import sys
+    import time
+
+    mgr = rec.DssRecorderManager()
+    # A child process that sleeps for 60s must be killed and reaped on timeout (<10s).
+    marker = tmp_path / "child.done"
+    code = "import time; time.sleep(60)"
+    cmd = [sys.executable, "-c", code]
+    start = time.monotonic()
+
+    async def run():
+        ok, err = await mgr._encode_segment_once(sys.executable, cmd, tmp_path / "o.mp4", timeout=0.3)
+        return ok, err
+
+    ok, err = asyncio.run(run())
+    elapsed = time.monotonic() - start
+    assert ok is False
+    assert elapsed < 15.0, f"timeout cleanup took too long: {elapsed}s"
+    assert b"TimeoutError" in err or b"timed out" in err or err != b""
+    assert not marker.exists()
+
+
+def test_auto_recover_skips_active_and_recent_parts(tmp_path: Path) -> None:
+    import os
+    import time
+
+    mgr = rec.DssRecorderManager()
+    mgr.rec_dir = tmp_path
+    mgr._remux_queue = asyncio.Queue()
+
+    old = time.time() - 120
+    active = tmp_path / "rec_1700000000001_1-301.video.part"
+    active.write_bytes(b"a" * 4096)
+    os.utime(active, (old, old))
+    fresh = tmp_path / "rec_1700000000002_1-302.video.part"
+    fresh.write_bytes(b"b" * 4096)  # just modified now -> skip
+    orphan = tmp_path / "rec_1700000000003_1-303.video.part"
+    orphan.write_bytes(b"c" * 4096)
+    os.utime(orphan, (old, old))
+    # A sub-directory backup must never be scanned.
+    sub = tmp_path / "backlog"
+    sub.mkdir()
+    (sub / "rec_1700000000004_1-304.video.part").write_bytes(b"d" * 4096)
+    os.utime(sub / "rec_1700000000004_1-304.video.part", (old, old))
+
+    mgr._active_parts.add(active.name)
+    res = mgr.recover_unfinished_segments(min_age_s=30.0)
+    assert res["requeued"] == 1
+    assert mgr._remux_queue.qsize() == 1
+    item = mgr._remux_queue.get_nowait()
+    assert item[0] == orphan

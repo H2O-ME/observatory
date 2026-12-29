@@ -27,6 +27,7 @@ import (
 	"github.com/H2O-ME/observatory/agent-go/internal/lifecycle"
 	"github.com/H2O-ME/observatory/agent-go/internal/link"
 	"github.com/H2O-ME/observatory/agent-go/internal/logging"
+	"github.com/H2O-ME/observatory/agent-go/internal/relaysidecar"
 	"github.com/H2O-ME/observatory/agent-go/internal/service"
 	"github.com/H2O-ME/observatory/agent-go/internal/state"
 	"github.com/H2O-ME/observatory/agent-go/internal/uninstall"
@@ -34,7 +35,7 @@ import (
 )
 
 // FALLBACK_VERSION 与 Python version.py 保持一致；正常取 exe 旁的 VERSION 文件。
-const FALLBACK_VERSION = "0.3.59"
+const FALLBACK_VERSION = "0.3.60"
 
 var versionRE = regexp.MustCompile(`^\d+\.\d+\.\d+$`)
 
@@ -85,6 +86,7 @@ type App struct {
 	controlMgr    *control.Manager
 	updateMgr     *update.Manager
 	uninstallMgr  *uninstall.Manager
+	relaySidecar  *relaysidecar.Sidecar
 
 	// mu 串行化配置读写/落盘（重注册与 welcome/config 推送可能并发）。
 	mu sync.Mutex
@@ -263,6 +265,12 @@ func Build(console bool) (*App, error) {
 
 	auth := link.NewAuthCoordinator(a.reEnroll)
 	a.auth = auth
+	// 推流 sidecar 与主服务完全解耦：不持 maintenance lock、不触发主服务重启。
+	// 直接平铺在受控端已有数据目录根，不新建目录、不落配置/日志文件。
+	a.relaySidecar = relaysidecar.New(relaysidecar.Options{
+		Dir:      paths.DataDir,
+		Download: client.DownloadURLPackage,
+	})
 	// 心跳/轮询间隔来自 config.settings（服务端可远程调整）。
 	linkOpts := link.Options{
 		Client:           client,
@@ -281,6 +289,7 @@ func Build(console bool) (*App, error) {
 		HeartbeatPayload: a.heartbeatPayload,
 		OnControl:        a.controlMgr.Submit,
 		OnUpdateOffer:    a.handleUpdateOffer,
+		OnRelayOffer:     a.relaySidecar.Offer,
 		OnUninstall:      a.handleUninstallEnvelope,
 		OnCarrierChange: func(previous, current, reason string) {
 			if current != "ws" {
@@ -758,6 +767,9 @@ func (a *App) Run(ctx context.Context) error {
 	}()
 	go a.Link.HeartbeatLoop(runCtx)
 	go a.configFlushLoop(runCtx)
+	if a.relaySidecar != nil {
+		go a.relaySidecar.Run(runCtx)
+	}
 	if a.captureEngine != nil {
 		go a.captureLoop(runCtx)
 	}

@@ -32,6 +32,7 @@ var (
 	DownlinkTypes = map[string]bool{
 		"welcome": true, "config": true, "command": true, "control": true,
 		"ping": true, "pong": true, "update_offer": true, "uninstall": true,
+		"relay_offer": true,
 	}
 )
 

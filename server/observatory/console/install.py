@@ -34,7 +34,7 @@ from ..core.errors import AppError
 from .deps import client_ip, get_settings, require_admin, store
 from .dto import stamp
 from .envelope import ConsoleRoute
-from .updates import GO_AGENT_KIND, service
+from .updates import GO_AGENT_KIND, RELAY_AGENT_KIND, service
 
 log = logging.getLogger(__name__)
 
@@ -299,6 +299,15 @@ async def download_go_agent(
     session: AsyncSession = Depends(get_session),
 ) -> Response:
     return await _package_download(version, request, session, kind=GO_AGENT_KIND, label="Go 受控端包")
+
+
+@public_router.get("/relay-agent/{version}/package")
+async def download_relay_agent(
+    version: str,
+    request: Request,
+    session: AsyncSession = Depends(get_session),
+) -> Response:
+    return await _package_download(version, request, session, kind=RELAY_AGENT_KIND, label="推流器组件包")
 
 
 async def _package_download(

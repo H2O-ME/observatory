@@ -1171,6 +1171,9 @@ func applyNow(opts HelperOptions) int {
 		log.Printf("old service pid %s still alive after %.0fs; aborting without stopping the service", strconv.Itoa(opts.WaitPID), SwapWaitS.Seconds())
 		return RC_OLD_PID_ALIVE
 	}
+	// 暂停周期看门狗，避免 helper 停服 swap 的几秒里被外部 sc start 抢跑旧 exe。
+	service.SetMaintenancePause(true)
+	defer service.SetMaintenancePause(false)
 	if ok, err := svc.Stop(); err != nil || !ok {
 		log.Printf("could not stop the service before swapping: ok=%v err=%v", ok, err)
 		if serr := svc.Start(); serr != nil {
@@ -1178,6 +1181,7 @@ func applyNow(opts HelperOptions) int {
 		}
 		return RC_SWAP_FAILED
 	}
+	// 确保新版本注册进 SCM 的看门狗在更新后依然有效。
 	preserveConfig(plan)
 	rolledBack, swapErr := swapDirectories(plan)
 	if swapErr != nil {
@@ -1195,6 +1199,7 @@ func applyNow(opts HelperOptions) int {
 		}
 		return RC_ROLLBACK_FAILED
 	}
+	service.InstallWatchdog("")
 	removeTreeWithRetries(plan.BackupDir, 5, sleep)
 	cleanupFailedDirs(opts.TargetDir, 1)
 	log.Printf("update to %s finished", opts.Version)

@@ -17,14 +17,16 @@ import asyncio
 import contextlib
 import json
 import logging
+import shutil
 import time
 from typing import Any
 
-from fastapi import APIRouter, WebSocket, WebSocketDisconnect
+from fastapi import APIRouter, HTTPException, Request, WebSocket, WebSocketDisconnect
 
 log = logging.getLogger(__name__)
 
 ws_router = APIRouter(prefix="/dss-relay", tags=["dss-relay"])
+config_router = APIRouter(prefix="/dss-relay", tags=["dss-relay"])
 HUB_CHECK_INTERVAL_S = 2.0
 
 
@@ -47,6 +49,7 @@ class RemoteHub:
         self.key = (cid, mode, quality)
         self.header = b""
         self.subs: set[asyncio.Queue[bytes]] = set()
+        self._record_qs: set[asyncio.Queue[bytes]] = set()
         self._init_unread: dict[asyncio.Queue[bytes], bool] = {}
         self.task: asyncio.Task[None] | None = None
         self.proc = None  # compatibility with callers inspecting proc
@@ -58,6 +61,13 @@ class RemoteHub:
         self.pinned_agent: str | None = None
         self.source_agent: str | None = None
         self._last_stray_stop_mono = 0.0
+        self._last_switch_mono = 0.0
+        self._last_raw_mono = 0.0
+        # Raw push (kind=10 H.264 Annex-B, kind=11 G.711 audio) server-side converters.
+        self._raw_queues: dict[str, asyncio.Queue[bytes | None]] = {}
+        self._raw_tasks: dict[str, asyncio.Task[None]] = {}
+        self._audio_convs: dict[str, Any] = {}
+        self._ffmpeg_bin: str | None = None
 
     @property
     def ref_count(self) -> int:
@@ -71,6 +81,7 @@ class RemoteHub:
         encoder's start/stop lease.
         """
         self._stopping = True
+        self._stop_raw_converters()
         if self._idle is not None:
             self._idle.cancel()
             self._idle = None
@@ -79,11 +90,13 @@ class RemoteHub:
         if self.task is not None and not self.task.done():
             self.task.cancel()
 
-    async def add_subscriber(self) -> asyncio.Queue[bytes]:
+    async def add_subscriber(self, *, for_recording: bool = False) -> asyncio.Queue[bytes]:
         if self._stopping:
             raise RuntimeError("relay hub is stopping")
-        maxsize = 40 if self.mode == "mp4" else (8 if self.mode == "mjpeg" else 40)
+        maxsize = 0 if for_recording else (40 if self.mode == "mp4" else (8 if self.mode == "mjpeg" else 40))
         q: asyncio.Queue[bytes] = asyncio.Queue(maxsize=maxsize)
+        if for_recording:
+            self._record_qs.add(q)
         self._init_unread[q] = True
         if self.header and self.mode == "mp4":
             with contextlib.suppress(asyncio.QueueFull):
@@ -99,6 +112,7 @@ class RemoteHub:
 
     async def remove_subscriber(self, q: asyncio.Queue[bytes]) -> None:
         self._init_unread.pop(q, None)
+        self._record_qs.discard(q)
         self.subs.discard(q)
         if not self.subs and not self._stopping and self._idle is None:
             self._idle = asyncio.get_running_loop().call_later(6.0, self._idle_expire)
@@ -112,14 +126,188 @@ class RemoteHub:
         """Periodically renew the school-side demand lease while viewers exist."""
         try:
             while self.subs and not self._stopping:
-                await asyncio.sleep(5.0)
+                await asyncio.sleep(10.0)
                 if self.subs and not self._stopping and self.mgr.online:
                     self.mgr.send_stream_cmd("start", self.cid, self.mode, self.quality, pinned_agent=self.pinned_agent)
         except asyncio.CancelledError:
             raise
 
+    def _ensure_ffmpeg(self) -> str:
+        if not self._ffmpeg_bin:
+            self._ffmpeg_bin = shutil.which("ffmpeg") or "ffmpeg"
+        return self._ffmpeg_bin
+
+    def _stop_raw_converters(self) -> None:
+        for q in list(self._raw_queues.values()):
+            with contextlib.suppress(asyncio.QueueFull):
+                q.put_nowait(None)
+        for t in list(self._raw_tasks.values()):
+            if not t.done():
+                t.cancel()
+        self._raw_queues.clear()
+        self._raw_tasks.clear()
+        self._audio_convs.clear()
+
+    def _feed_mp4_pair(self, agent: str, init: bytes | None, frag: bytes | None) -> None:
+        if self._stopping:
+            return
+        if init:
+            self.feed(2, init, agent=agent)
+        if frag:
+            self.feed(3, frag, agent=agent)
+
+    async def _raw_mp4_worker(self, agent: str, q: asyncio.Queue[bytes | None]) -> None:
+        """Per-source H.264 Annex-B -> fMP4 (-c:v copy) on the server; auto-restarts converter."""
+        from .dss_relay_raw import RawMp4Converter  # noqa: PLC0415
+
+        conv: Any = None
+
+        async def _boot() -> Any:
+            c = RawMp4Converter(self._ensure_ffmpeg(), fps=0, scale_width=0)
+            await c.start(
+                lambda b: self._feed_mp4_pair(agent, b, None),
+                lambda b: self._feed_mp4_pair(agent, None, b),
+            )
+            return c
+
+        try:
+            conv = await _boot()
+            while not self._stopping:
+                chunk = await q.get()
+                if chunk is None:
+                    break
+                try:
+                    await conv.write(chunk)
+                except Exception:
+                    await conv.close()
+                    conv = await _boot()
+                    # Note: dropping a few raw packets after restart only affects
+                    # until the next IDR (~1-2s); IDR arrives with SPS/PPS from RTSP.
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            log.debug("raw mp4 converter worker ended %s agent=%s: %s", self.cid, agent, exc)
+        finally:
+            if conv is not None:
+                with contextlib.suppress(Exception):
+                    await conv.close()
+
+    async def _raw_mjpeg_worker(self, agent: str, q: asyncio.Queue[bytes | None]) -> None:
+        """Server-side H.264 -> low-rate JPEG for mjpeg viewers (no school ffmpeg)."""
+        ffmpeg = self._ensure_ffmpeg()
+        while not self._stopping:
+            proc = None
+            try:
+                proc = await asyncio.create_subprocess_exec(
+                    ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error",
+                    "-fflags", "+genpts+discardcorrupt", "-f", "h264", "-r", "25", "-i", "pipe:0",
+                    "-an", "-vf", "fps=4,scale=480:-2:flags=fast_bilinear", "-f", "mjpeg", "-q:v", "8",
+                    "pipe:1",
+                    stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.DEVNULL,
+                )
+
+                async def pump_stdin() -> None:
+                    assert proc is not None and proc.stdin is not None
+                    while not self._stopping:
+                        chunk = await q.get()
+                        if chunk is None:
+                            break
+                        try:
+                            proc.stdin.write(chunk)
+                            await asyncio.wait_for(proc.stdin.drain(), timeout=5.0)
+                        except Exception:
+                            break
+                    with contextlib.suppress(Exception):
+                        assert proc is not None and proc.stdin is not None
+                        proc.stdin.close()
+
+                async def pump_jpegs() -> None:
+                    assert proc is not None and proc.stdout is not None
+                    buf = bytearray()
+                    while not self._stopping:
+                        data = await asyncio.wait_for(proc.stdout.read(65536), timeout=25.0)
+                        if not data:
+                            break
+                        buf.extend(data)
+                        while True:
+                            s = buf.find(b"\xff\xd8")
+                            e = buf.find(b"\xff\xd9", s + 2) if s >= 0 else -1
+                            if s < 0 or e < 0:
+                                if len(buf) > 512 * 1024:
+                                    del buf[:-1024]
+                                break
+                            jpg = bytes(buf[s : e + 2])
+                            del buf[: e + 2]
+                            if not self._stopping:
+                                self.feed(1, jpg, agent=agent)
+
+                writer = asyncio.create_task(pump_stdin())
+                reader = asyncio.create_task(pump_jpegs())
+                done, pending = await asyncio.wait({writer, reader}, return_when=asyncio.FIRST_COMPLETED)
+                for p in pending:
+                    p.cancel()
+                await asyncio.gather(*done, *pending, return_exceptions=True)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001
+                log.debug("raw mjpeg converter error cid=%s: %s", self.cid, exc)
+            finally:
+                if proc is not None and proc.returncode is None:
+                    with contextlib.suppress(Exception):
+                        proc.kill()
+                    with contextlib.suppress(Exception):
+                        await asyncio.wait_for(proc.wait(), timeout=3)
+            # Drain backlog before reconnecting so stale frames never pile up.
+            while q.qsize() > 4:
+                with contextlib.suppress(asyncio.QueueEmpty):
+                    q.get_nowait()
+            if self._stopping:
+                return
+            await asyncio.sleep(1.5)
+
+    async def feed_raw(self, kind: int, payload: bytes, agent: str = "") -> None:
+        """Handle raw push frames from pure-Go relay-agent (no ffmpeg on school box)."""
+        now = _hub_monotonic()
+        self._last_raw_mono = now
+        if kind == 11:  # audio: [codecTag, raw...]
+            from .dss_relay_raw import AudioPcmConverter  # noqa: PLC0415
+
+            key = agent or "_"
+            conv = self._audio_convs.get(key)
+            if conv is None:
+                conv = AudioPcmConverter()
+                self._audio_convs[key] = conv
+            if payload and len(payload) >= 1:
+                pcm = conv.convert_sync(payload[0], payload[1:])
+                if pcm:
+                    self.feed(4, pcm, agent=agent)
+            return
+        if kind != 10 or not payload:
+            return
+        if agent and self.pinned_agent and agent != self.pinned_agent:
+            # Let normal feed() single-source logic reject stray hosts.
+            if now - self._last_stray_stop_mono > 8.0:
+                self._last_stray_stop_mono = now
+                self.mgr.send_stream_cmd("stop", self.cid, self.mode, self.quality, target_agent=agent)
+            return
+        key = agent or "_default"
+        q = self._raw_queues.get(key)
+        if q is None:
+            q = asyncio.Queue(maxsize=120)
+            self._raw_queues[key] = q
+            runner = self._raw_mjpeg_worker if self.mode == "mjpeg" else self._raw_mp4_worker
+            self._raw_tasks[key] = asyncio.create_task(runner(key, q), name=f"dss-raw-{self.mode}-{self.cid}")
+        if q.full():
+            # Never block ingest WS; drop oldest queued raw chunk when converter is behind.
+            with contextlib.suppress(asyncio.QueueEmpty):
+                q.get_nowait()
+        with contextlib.suppress(asyncio.QueueFull):
+            q.put_nowait(payload)
+
     def stop(self) -> None:
         self._stopping = True
+        self._stop_raw_converters()
         if self._idle is not None:
             self._idle.cancel()
             self._idle = None
@@ -132,6 +320,15 @@ class RemoteHub:
 
     def feed(self, kind: int, payload: bytes, agent: str = "") -> None:
         now = _hub_monotonic()
+        # Right after an encoder restart / agent failover, the OLD encoder may still
+        # flush trailing fragments or its exit marker (kind=5). Never let those cut
+        # the fresh stream or its viewers.
+        in_switch_grace = now - self._last_switch_mono < 15.0 and self._last_switch_mono > 0
+        if in_switch_grace:
+            if kind == 5:
+                return
+            if agent and self.pinned_agent and agent != self.pinned_agent:
+                return
         # Single-source lock: never mix fragments from two independent encoders.
         if self.source_agent is not None and agent and agent != self.source_agent:
             if now - self._last_stray_stop_mono > 8.0:
@@ -149,18 +346,21 @@ class RemoteHub:
                     with contextlib.suppress(asyncio.QueueFull):
                         q.put_nowait(payload)
             elif payload != self.header:
-                # Encoder restarted or reconfigured: force clean reconnect so MSE never
-                # decodes new moof fragments against stale initialization segment.
+                # Encoder restarted or reconfigured: MSE viewers reconnect for a fresh
+                # SourceBuffer; recording queues get the fresh moov directly so they can
+                # roll a clean segment without losing audio continuity.
                 log.info("dss relay init changed for %s %s from agent=%s; resetting stream", self.mode, self.cid, agent)
                 self.header = payload
                 self._received_media = False
                 self._started_mono = now
+                self._last_media_mono = now
                 for q in list(self.subs):
                     while not q.empty():
                         with contextlib.suppress(asyncio.QueueEmpty):
                             q.get_nowait()
                     with contextlib.suppress(asyncio.QueueFull):
-                        q.put_nowait(b"")
+                        q.put_nowait(payload if q in self._record_qs else b"")
+                    self._init_unread[q] = q not in self._record_qs
         elif kind == 3:  # mp4 media fragment (moof+mdat)
             if not self.header:
                 return  # wait for init
@@ -185,16 +385,25 @@ class RemoteHub:
                         q.get_nowait()
                 with contextlib.suppress(asyncio.QueueFull):
                     q.put_nowait(payload)
-        elif kind == 5:  # end
+        elif kind == 5:  # end (sent by the pinned source agent when its encoder stops)
             if agent and self.source_agent and agent != self.source_agent:
                 return
-                self.source_agent = None
-                self.header = b""
-                self._received_media = False
-                self._terminate_subscribers()
+            self.source_agent = None
+            self.header = b""
+            self._received_media = False
+            # Drain pending fragments first for recording queues so the tail of the
+            # recorded segment is preserved before the end sentinel.
+            for q in list(self._record_qs):
+                with contextlib.suppress(asyncio.QueueFull):
+                    q.put_nowait(b"")
+            self._terminate_subscribers()
 
     def _broadcast_mp4(self, data: bytes) -> None:
         for q in list(self.subs):
+            if q in self._record_qs:
+                with contextlib.suppress(asyncio.QueueFull):
+                    q.put_nowait(data)
+                continue
             if q.full():
                 # Never drop mid-stream reference fragments (causes corrupted
                 # macroblocks / green screen). End this subscriber cleanly so
@@ -240,20 +449,20 @@ class RemoteHub:
                 first_budget = 12.0 if restart_count == 0 else 20.0
                 first_timeout = not self._received_media and now - self._started_mono > first_budget
                 media_stall = self._received_media and now - self._last_media_mono > 18.0
-                if agent_offline or first_timeout or media_stall:
+                # Raw push mode: if raw packets stopped arriving entirely for 20s,
+                # the school encoder/network is stalled even before fMP4 reconfig.
+                raw_stall = self._last_raw_mono > 0 and now - self._last_raw_mono > 20.0
+                if agent_offline or first_timeout or media_stall or raw_stall:
                     alt = self.mgr.pick_agent_for(self.cid, self.mode, self.quality, exclude=self.pinned_agent or "")
                     fresh_candidates = [a for a in online_agents if a not in tried_agents]
                     reason = (
                         "source offline" if agent_offline else ("first-media timeout" if first_timeout else "media stalled")
                     )
-                    # Prefer switching to an untried online agent; after all agents
-                    # have been tried once, restart once more on the same agent (local
-                    # encoder restart on the school box may just be slow to warm up).
-                    if restart_count >= 4 or (not fresh_candidates and not self.subs):
-                        log.info(
-                            "dss relay hub %s %s giving up (%s); ending subscribers",
-                            self.mode, self.cid, reason,
-                        )
+                    # Unattended resilience: while viewers (or recorders) are still
+                    # attached, NEVER give up and kick them — keep failing over with
+                    # bounded backoff. Only a hub nobody watches may retire early.
+                    if restart_count >= 8 and not self.subs:
+                        log.info("dss relay hub %s %s idle after retries; retiring (%s)", self.mode, self.cid, reason)
                         self._terminate_subscribers()
                         break
                     target = (fresh_candidates or ([alt] if alt else []))[:1]
@@ -261,6 +470,9 @@ class RemoteHub:
                     if new_agent:
                         tried_agents.add(new_agent)
                     restart_count += 1
+                    if restart_count % 6 == 0:
+                        # Periodically forget failed hosts so a recovered school box is retried.
+                        tried_agents.clear()
                     log.info(
                         "dss relay hub %s %s restarting (%s), switching %s -> %s (attempt %s)",
                         self.mode, self.cid, reason, self.pinned_agent, new_agent, restart_count,
@@ -270,11 +482,14 @@ class RemoteHub:
                     self.mgr.send_stream_cmd(
                         "restart", self.cid, self.mode, self.quality, pinned_agent=self.pinned_agent
                     )
+                    self._stop_raw_converters()
                     self.source_agent = None
                     self.header = b""
                     self._received_media = False
+                    self._last_raw_mono = 0.0
                     self._started_mono = now
                     self._last_media_mono = now
+                    self._last_switch_mono = now
                     self.pinned_agent = new_agent
                     # Intentionally do NOT push b"" into subscriber queues here:
                     # dss_ws treats b"" as a fatal disconnect. The old init is
@@ -287,6 +502,7 @@ class RemoteHub:
             renew_task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await renew_task
+            self._stop_raw_converters()
             # Retire this generation cleanly. NEVER send stream "stop" here:
             # a replacement hub or a failover restart may already hold a fresh
             # encoder lease on the same agent, and stopStream shortens its lease.
@@ -340,18 +556,28 @@ class RelayManager:
         pinned_agent: str | None = None,
         target_agent: str | None = None,
     ) -> None:
-        """Send stream start/stop to every lane of ONE agent only (never re-hash mid-stream)."""
+        """Send stream start/stop/restart to ONE lane of ONE agent only.
+
+        Sending to all 4 lanes of a school host used to trigger 4 concurrent
+        restarts that killed each other's freshly spawned ffmpeg.
+        """
         if not self.lanes:
             return
         agent_target = target_agent or pinned_agent or self.pick_agent_for(cid, mode, quality)
         text = json.dumps({"cmd": cmd, "cid": cid, "mode": mode, "q": quality})
         online_agents = set(self.lane_agents.values())
         fallback_single = len(online_agents) == 1 and target_agent is None
-        for lid, ws in list(self.lanes.items()):
-            agent = self.lane_agents.get(lid, agent_target)
-            if agent == agent_target or fallback_single:
-                with contextlib.suppress(Exception):
-                    asyncio.get_running_loop().create_task(self._safe_send(ws, text))
+        candidates = [
+            (lid, ws) for lid, ws in sorted(self.lanes.items())
+            if self.lane_agents.get(lid, agent_target) == agent_target
+        ]
+        if not candidates and fallback_single:
+            candidates = sorted(self.lanes.items())[:1]
+        elif candidates:
+            candidates = candidates[:1]
+        for _lid, ws in candidates:
+            with contextlib.suppress(Exception):
+                asyncio.get_running_loop().create_task(self._safe_send(ws, text))
 
     @staticmethod
     async def _safe_send(ws: WebSocket, text: str) -> None:
@@ -410,26 +636,61 @@ def _parse_key(key_str: str) -> tuple[str, str]:
     return mode, quality
 
 
-async def _auth_relay_ws(websocket: WebSocket) -> bool:
+async def _check_relay_token(supplied: str, app: Any) -> bool:
     from .settings_store import get_store  # noqa: PLC0415
 
-    supplied = websocket.headers.get("x-relay-token", "")
-    if not supplied:
-        auth = websocket.headers.get("authorization", "")
-        if auth.lower().startswith("bearer "):
-            supplied = auth[7:].strip()
     if not supplied:
         return False
-    settings = websocket.app.state.settings
+    settings = app.state.settings
     if supplied == str(settings.secret_key):
         return True
-    database = getattr(websocket.app.state, "db", None)
+    database = getattr(app.state, "db", None)
     if database is not None:
         async with database.sessionmaker() as session:
             values = await get_store().load(session)
         if values.get("api_key") and supplied == str(values["api_key"]):
             return True
     return False
+
+
+async def _auth_relay_ws(websocket: WebSocket) -> bool:
+    supplied = websocket.headers.get("x-relay-token", "")
+    if not supplied:
+        auth = websocket.headers.get("authorization", "")
+        if auth.lower().startswith("bearer "):
+            supplied = auth[7:].strip()
+    return await _check_relay_token(supplied, websocket.app)
+
+
+@config_router.get("/config")
+async def relay_cloud_config(request: Request) -> dict[str, Any]:
+    """School relay-agent pulls its DSS account list and LAN address from cloud.
+
+    Credentials are never baked into installer packages or written by the
+    sidecar to ``relay-config.json`` — the relay fetches them on boot and
+    refreshes periodically, so account changes in cloud apply without reinstall.
+    """
+    supplied = request.headers.get("x-relay-token", "")
+    auth = request.headers.get("authorization", "")
+    if auth.lower().startswith("bearer "):
+        supplied = auth[7:].strip() or supplied
+    if not await _check_relay_token(supplied, request.app):
+        raise HTTPException(status_code=401, detail="invalid relay token")
+
+    from .dss import _parse_accounts_config  # noqa: PLC0415
+
+    settings = request.app.state.settings
+    from observatory.core.config import DEFAULT_CONSOLE_HOST  # noqa: PLC0415
+
+    host = settings.console_hosts[0] if settings.console_hosts else request.url.hostname or DEFAULT_CONSOLE_HOST
+    scheme = "wss" if request.url.scheme in ("https", "wss") else "ws"
+    return {
+        "relay_url": f"{scheme}://{host}/api/v1/dss-relay/ingest",
+        "base_url": "https://172.16.3.2",
+        "accounts": _parse_accounts_config(settings),
+        "lanes": 4,
+        "ttl_seconds": 300,
+    }
 
 
 @ws_router.websocket("/ingest")
@@ -490,7 +751,10 @@ async def relay_ingest_ws(websocket: WebSocket) -> None:
                     hub_key = (cid, mode, quality)
                 hub = manager.hubs.get(hub_key)
                 if hub is not None:
-                    hub.feed(kind, payload, agent=agent_name)
+                    if kind in (10, 11):
+                        await hub.feed_raw(kind, payload, agent=agent_name)
+                    else:
+                        hub.feed(kind, payload, agent=agent_name)
     except (WebSocketDisconnect, RuntimeError) as exc:
         log.debug("dss relay lane closed normally: %s", exc)
     except Exception as exc:  # noqa: BLE001

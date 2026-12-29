@@ -37,7 +37,17 @@ _HEADER_STRUCT = struct.Struct(">I")
 
 #: Envelope types the server may send to an agent.
 DOWNLINK_TYPES: frozenset[str] = frozenset(
-    {"welcome", "config", "command", "control", "ping", "pong", "uninstall", "update_offer"}
+    {
+        "welcome",
+        "config",
+        "command",
+        "control",
+        "ping",
+        "pong",
+        "uninstall",
+        "update_offer",
+        "relay_offer",
+    }
 )
 #: Envelope types an agent may send to the server.
 UPLINK_TYPES: frozenset[str] = frozenset(

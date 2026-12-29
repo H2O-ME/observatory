@@ -15,7 +15,9 @@ pytestmark = pytest.mark.contract
 REPO_ROOT = Path(__file__).resolve().parents[2]
 SERVER_SRC = REPO_ROOT / "server/observatory"
 
-DOWNLINK_TYPES = {"welcome", "config", "command", "control", "ping", "pong", "uninstall", "update_offer"}
+DOWNLINK_TYPES = {
+    "welcome", "config", "command", "control", "ping", "pong", "uninstall", "update_offer", "relay_offer",
+}
 UPLINK_TYPES = {"hello", "heartbeat", "result", "event", "control_frame", "uninstall_ack", "pong"}
 
 

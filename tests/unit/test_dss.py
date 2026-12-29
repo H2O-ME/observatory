@@ -363,9 +363,36 @@ def test_start_video_retries_fresh_login_on_timeout(tmp_path, monkeypatch) -> No
     monkeypatch.setattr(client, "_api_json", fake_api)
 
     async def run():
+        # Network timeout keeps the session token (avoids 15-account login storms);
+        # a second network failure propagates, and only _DssAuthRejected re-logins.
         url = await client.start_video("1000043$1$0$0")
         assert url == "rtsp://127.0.0.1:19100/dss/monitor/x?token=99"
-        assert calls["n"] == 2 and logins["n"] == 2
+        assert calls["n"] == 2 and logins["n"] == 1
+
+        from observatory.core.errors import AppError
+
+        async def raise_timeout(cid: str):
+            raise AppError.bad_request("still timing out")
+
+        monkeypatch.setattr(client, "start_video", raise_timeout)
+        try:
+            await client.start_video("1000043$1$0$0")
+            raise AssertionError("expected failure")
+        except AppError:
+            pass
+
+        def reject_api(method, path, body, tok):
+            raise dss_mod._DssAuthRejected("token rejected (401)")
+
+        fresh = dss_mod.DssClient(settings)
+        monkeypatch.setattr(fresh, "_login_sync", fake_login)
+        monkeypatch.setattr(fresh, "_api_json", reject_api)
+        try:
+            await fresh.start_video("1000043$1$0$0")
+            raise AssertionError("expected auth failure to surface as AppError")
+        except AppError:
+            pass
+        assert logins["n"] == 2  # 401 path triggers one fresh re-login without retry storm
 
     asyncio.run(run())
 

@@ -27,6 +27,8 @@ _GO_AGENT_NAME_RE = re.compile(r"(?:^|[-_.])agent[-_.]?go(?:[-_.]|$)", re.IGNORE
 
 def _package_kind(filename: str) -> str:
     lowered = Path(filename).name.lower()
+    if re.search(r"(?:^|[-_.])(?:relay-agent|relayagent|obs-relay)(?:[-_.]|$)", lowered):
+        return "relayagent"
     if "goagent" in lowered or _GO_AGENT_NAME_RE.search(lowered):
         return "goagent"
     return "agent"

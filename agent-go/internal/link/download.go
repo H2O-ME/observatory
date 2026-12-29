@@ -14,6 +14,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -30,6 +31,9 @@ var (
 	contentRangeRE   = regexp.MustCompile(`(?i)bytes\s+(\d+)-\d+/(\d+|\*)`)
 )
 
+// packageDLMu 串行化包下载与线路切换，避免多条后台下载互相抢 currentBase/rotateBase。
+var packageDLMu sync.Mutex
+
 // DownloadGoPackage 下载指定版本的 Go 受控端包到 destination。只负责传输，
 // sha256 校验由 update 包在下载完成后执行；失败保留 .part 供下一轮续传。
 func (c *Client) DownloadGoPackage(ctx context.Context, version, destination string) error {
@@ -39,6 +43,25 @@ func (c *Client) DownloadGoPackage(ctx context.Context, version, destination str
 	if !packageVersionRE.MatchString(version) {
 		return BadRequest(nil, "非法安装包版本号: %q", version)
 	}
+	return c.downloadPackage(ctx, "/api/v1/public/go-agent/"+version+"/package", "version="+version, destination)
+}
+
+// DownloadURLPackage 下载服务端给定的相对路径组件包（如 relay_offer 的 url）。
+// 严格限制必须是 /api/v1/public/ 下的相对路径（拒绝绝对 URL 与 .. 穿越），
+// 带设备 token 鉴权，支持 .part 断点续传与 416 重下；失败保留 .part 供下次续传。
+func (c *Client) DownloadURLPackage(ctx context.Context, relURL, destination string) error {
+	relURL = strings.TrimSpace(relURL)
+	if !strings.HasPrefix(relURL, "/api/v1/public/") ||
+		!strings.HasPrefix(relURL, "/") || strings.HasPrefix(relURL, "//") ||
+		strings.Contains(relURL, "..") || strings.ContainsAny(relURL, "?#\\") {
+		return BadRequest(nil, "非法组件下载路径")
+	}
+	return c.downloadPackage(ctx, relURL, "path="+relURL, destination)
+}
+
+func (c *Client) downloadPackage(ctx context.Context, path, label, destination string) error {
+	packageDLMu.Lock()
+	defer packageDLMu.Unlock()
 	abs, err := filepath.Abs(destination)
 	if err != nil {
 		return BadRequest(nil, "安装包目标路径非法: %v", err)
@@ -48,7 +71,6 @@ func (c *Client) DownloadGoPackage(ctx context.Context, version, destination str
 		return Unavailable("创建安装包目录失败: %v", err)
 	}
 	part := abs + ".part"
-	path := "/api/v1/public/go-agent/" + version + "/package"
 	offset := int64(0)
 	if info, err := os.Stat(part); err == nil && !info.IsDir() {
 		offset = info.Size()
@@ -71,7 +93,7 @@ func (c *Client) DownloadGoPackage(ctx context.Context, version, destination str
 			return Unavailable("没有配置服务器线路")
 		}
 		attemptErr := error(nil)
-		for range max(1, len(bases)) {
+		for i := 0; i < max(1, len(bases)); i++ {
 			if ctx.Err() != nil {
 				return Unavailable("请求被取消: %v", ctx.Err())
 			}
@@ -81,12 +103,12 @@ func (c *Client) DownloadGoPackage(ctx context.Context, version, destination str
 				offset = newOffset
 				if offset <= 0 {
 					_ = os.Remove(part)
-					return Unavailable("安装包为空（version=%s）", version)
+					return Unavailable("安装包为空（%s）", label)
 				}
 				if err := os.Rename(part, abs); err != nil {
 					return Unavailable("落盘安装包失败: %v", err)
 				}
-				log.Printf("下载安装包完成 version=%s bytes=%d", version, offset)
+				log.Printf("下载安装包完成 %s bytes=%d", label, offset)
 				return nil
 			}
 			if info, statErr := os.Stat(part); statErr == nil && !info.IsDir() {
@@ -116,7 +138,7 @@ func (c *Client) DownloadGoPackage(ctx context.Context, version, destination str
 	if lastErr == nil {
 		lastErr = errors.New("无进展")
 	}
-	return Unavailable("安装包下载连续 %d 轮失败（version=%s）: %v", DownloadAttempts, version, lastErr)
+	return Unavailable("安装包下载连续 %d 轮失败（%s）: %v", DownloadAttempts, label, lastErr)
 }
 
 func sleepDownload(ctx context.Context, d time.Duration) bool {

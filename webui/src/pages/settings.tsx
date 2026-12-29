@@ -32,7 +32,7 @@ const GROUPS = [
   { id: "exec", title: "远程命令", keys: ["exec_enabled"] },
   { id: "security", title: "安全", keys: ["api_key"] },
   { id: "files", title: "文件管理", keys: ["file_write_enabled", "file_upload_max_mb"] },
-  { id: "updates", title: "更新", keys: ["auto_update", "update_channel"] },
+  { id: "updates", title: "更新", keys: ["auto_update", "update_channel", "dss_relay_uids"] },
   { id: "retention", title: "保留与配额", keys: ["frame_retention_days", "audit_retention_days", "command_retention_days", "storage_quota_mb", "quota_target"] },
   { id: "archive", title: "归档", keys: ["archive_enabled", "archive_repo", "archive_branch", "archive_path_prefix", "archive_token"] },
   { id: "install", title: "安装", keys: ["install_script_note"] },
@@ -250,16 +250,33 @@ export function SettingsPage() {
       {query.isError ? <ErrorBlock message="刷新失败，已保留当前草稿" retryable onRetry={() => void query.refetch()} /> : null}
       <div id="settings-filters" className={cn("grid min-w-0 scroll-mt-4 grid-cols-1 items-start gap-4", !review && "lg:grid-cols-[11rem_minmax(0,1fr)]", watch && "scroll-mt-14")}>
         {!review && (desktop ? (
-          <nav className="flex min-w-0 flex-col gap-1" aria-label="设置分组">
+          <nav
+            className="sticky top-4 flex min-w-0 flex-col gap-0.5 rounded-lg border border-border bg-card p-1.5"
+            aria-label="设置分组"
+          >
             {sections.map(({ id, title, keys }) => {
               const changed = keys.filter((key) => dirty.has(key)).length;
+              const selected = active.id === id;
               return (
-                <Button
-                  key={id} variant={active.id === id ? "secondary" : "ghost"} aria-pressed={active.id === id}
-                  className="justify-between" onClick={() => setSection(id)}
+                <button
+                  key={id}
+                  type="button"
+                  aria-pressed={selected}
+                  className={cn(
+                    "relative flex h-9 w-full items-center justify-between gap-2 rounded-md px-2.5 text-left text-sm transition-colors",
+                    selected
+                      ? "bg-secondary font-medium text-secondary-foreground before:absolute before:top-1/2 before:left-0 before:h-4 before:w-0.5 before:[transform:translateY(-50%)] before:rounded-full before:bg-foreground"
+                      : "text-muted-foreground hover:bg-muted hover:text-foreground",
+                  )}
+                  onClick={() => setSection(id)}
                 >
-                  {title}{changed > 0 ? <span className="tnum" aria-label={`${changed} 项未保存`}>{changed}</span> : null}
-                </Button>
+                  <span className="truncate">{title}</span>
+                  {changed > 0 ? (
+                    <span className="tnum shrink-0 text-xs text-muted-foreground" aria-label={`${changed} 项未保存`}>
+                      {changed}
+                    </span>
+                  ) : null}
+                </button>
               );
             })}
           </nav>

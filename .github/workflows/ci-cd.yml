@@ -32,6 +32,10 @@ on:
         description: "强制构建 Go 受控端包（即使该版本已发布）"
         type: boolean
         default: false
+      force_relay_agent:
+        description: "强制构建推流器 sidecar 包（即使该版本已发布）"
+        type: boolean
+        default: false
 
 concurrency:
   group: ci-cd-main
@@ -52,8 +56,11 @@ jobs:
       agent_go_code: ${{ steps.decide.outputs.agent_go_code }}
       agent: ${{ steps.decide.outputs.agent }}
       agent_go: ${{ steps.decide.outputs.agent_go }}
+      relay_agent: ${{ steps.decide.outputs.relay_agent }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - uses: dorny/paths-filter@v3
         id: filter
         with:
@@ -67,15 +74,23 @@ jobs:
               - 'webui/**'
             python_quality:
               - 'server/**'
-              - 'agent/**'
               - 'tests/**'
-              - 'tools/**'
+              - 'agent/**'
               - 'requirements-dev.txt'
               - 'pytest.ini'
               - 'ruff.toml'
-              - 'VERSION'
+            agent_go_tests:
+              - 'agent-go/**/*.go'
+              - 'agent-go/go.mod'
+              - 'agent-go/go.sum'
             agent_go_code:
               - 'agent-go/**'
+            agent_version_file:
+              - 'agent/VERSION'
+            agent_go_version_file:
+              - 'agent-go/VERSION'
+            relay_agent_code:
+              - 'relay-agent/**'
       # 受控端版本线独立：只有对应版本文件指向的 zip 尚未发布（或手动 force）时才构建。
       # 这样服务端/WebUI 升版不会连带重建 Python/Go 包，Go 升版也不会连带 Python 检查与服务端部署。
       - id: decide
@@ -85,15 +100,20 @@ jobs:
           WEBUI_CHANGED: ${{ steps.filter.outputs.webui }}
           PYTHON_QUALITY_CHANGED: ${{ steps.filter.outputs.python_quality }}
           AGENT_GO_CODE_CHANGED: ${{ steps.filter.outputs.agent_go_code }}
+          AGENT_GO_TESTS_CHANGED: ${{ steps.filter.outputs.agent_go_tests }}
+          AGENT_VERSION_CHANGED: ${{ steps.filter.outputs.agent_version_file }}
+          AGENT_GO_VERSION_CHANGED: ${{ steps.filter.outputs.agent_go_version_file }}
+          RELAY_AGENT_CODE_CHANGED: ${{ steps.filter.outputs.relay_agent_code }}
           FORCE_SERVER: ${{ inputs.force_server }}
           FORCE_AGENT: ${{ inputs.force_agent }}
           FORCE_AGENT_GO: ${{ inputs.force_agent_go }}
+          FORCE_RELAY_AGENT: ${{ inputs.force_relay_agent }}
         run: |
           set -euo pipefail
           server="$SERVER_CHANGED"
           webui="$WEBUI_CHANGED"
           python_quality="$PYTHON_QUALITY_CHANGED"
-          agent_go_code="$AGENT_GO_CODE_CHANGED"
+          agent_go_code="$AGENT_GO_TESTS_CHANGED"
           if [ "$FORCE_SERVER" = "true" ]; then
             server="true"
             webui="true"
@@ -103,6 +123,7 @@ jobs:
 
           agent="false"
           agent_go="false"
+          relay_agent="false"
           if [ "$FORCE_AGENT" = "true" ]; then
             agent="true"
             echo "手动触发：强制构建 Python 受控端包"
@@ -111,11 +132,19 @@ jobs:
             agent_go="true"
             echo "手动触发：强制构建 Go 受控端包"
           fi
+          if [ "$FORCE_RELAY_AGENT" = "true" ]; then
+            relay_agent="true"
+            echo "手动触发：强制构建推流器组件包"
+          fi
 
-          # main 上补建尚未发布的受控端版本；版本已发布则跳过，避免重复动用 Windows runner。
+          # 关键收敛（2026-12-29）：
+          # 1) 改服务端/工具/推流器绝不再顺带补建 Python 或 Go 受控端主程序包——
+          #    只有本 push 真正改了 agent/VERSION 或 agent-go/VERSION 才检查该版本是否已发布。
+          # 2) 推流器组件走独立轻量通道（relay-agent/VERSION 变更或 relay-agent/** 改动且
+          #    该版本 zip 未发布时构建），纯 ubuntu 交叉编译，不动用 Windows runner，不触发 Python 门禁。
           case "$GITHUB_REF" in
             refs/heads/main)
-              if [ "$agent" != "true" ]; then
+              if [ "$agent" != "true" ] && [ "$AGENT_VERSION_CHANGED" = "true" ]; then
                 version="$(<agent/VERSION)"
                 [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
                 published="$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
@@ -124,10 +153,10 @@ jobs:
                   echo "Python 受控端 $version 已发布，无需构建"
                 else
                   agent="true"
-                  printf 'Python 受控端 %s 尚未发布，构建产物\n' "$version"
+                  printf 'Python 受控端 %s 尚未发布且版本号本次已更新，构建产物\n' "$version"
                 fi
               fi
-              if [ "$agent_go" != "true" ]; then
+              if [ "$agent_go" != "true" ] && [ "$AGENT_GO_VERSION_CHANGED" = "true" ]; then
                 go_version="$(<agent-go/VERSION)"
                 [[ "$go_version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
                 published_go="$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
@@ -136,7 +165,21 @@ jobs:
                   echo "Go 受控端 $go_version 已发布，无需构建"
                 else
                   agent_go="true"
-                  printf 'Go 受控端 %s 尚未发布，构建产物\n' "$go_version"
+                  printf 'Go 受控端 %s 尚未发布且版本号本次已更新，构建产物\n' "$go_version"
+                fi
+              fi
+              if [ "$relay_agent" != "true" ]; then
+                relay_version="$(<relay-agent/VERSION)"
+                [[ "$relay_version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+                published_relay="$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
+                  --jq '.[] | select(.tag_name == "latest-relay-agent" and (.draft | not)) | .assets[] | select(.state == "uploaded") | .name' || true)"
+                if [ "$RELAY_AGENT_CODE_CHANGED" = "true" ] || ! grep -Fxq -- "obs-relay-$relay_version.zip" <<< "$published_relay"; then
+                  if grep -Fxq -- "obs-relay-$relay_version.zip" <<< "$published_relay" && [ "$RELAY_AGENT_CODE_CHANGED" = "true" ]; then
+                    echo "推流器代码有改动但 relay-agent/VERSION ($relay_version) 未升版且已发布，跳过构建以免版本不一致"
+                  else
+                    relay_agent="true"
+                    printf '推流器组件 %s 尚未发布，构建产物\n' "$relay_version"
+                  fi
                 fi
               fi
               ;;
@@ -149,14 +192,21 @@ jobs:
             echo "agent_go_code=$agent_go_code"
             echo "agent=$agent"
             echo "agent_go=$agent_go"
+            echo "relay_agent=$relay_agent"
           } >> "$GITHUB_OUTPUT"
           printf '按需触发结果：server=%s webui=%s python_quality=%s agent_go_code=%s agent=%s agent_go=%s\n' \
             "$server" "$webui" "$python_quality" "$agent_go_code" "$agent" "$agent_go"
       # gate-python 的 pytest 已包含版本一致性测试；只有它不跑时才补一次轻量检查，
       # 避免同一套测试在 CI 里重复执行。
-      - name: 版本一致性快速检查（仅当 Python 门禁不运行时）
+      - name: 版本一致性快速检查（仅当 Python 门禁与 Python 包构建都不运行时）
         if: steps.filter.outputs.python_quality != 'true' && steps.decide.outputs.agent != 'true'
-        run: python3 tools/set_version.py --check
+        run: |
+          python3 tools/set_version.py --check
+          python3 - <<'PY'
+          import pathlib, re
+          v = pathlib.Path("relay-agent/VERSION").read_text(encoding="utf-8").strip()
+          assert re.fullmatch(r"\d+\.\d+\.\d+", v), f"relay-agent/VERSION 非法: {v!r}"
+          PY
 
   gate-python:
     name: Python 检查
@@ -242,6 +292,142 @@ jobs:
       - name: Go 受控端单测
         working-directory: agent-go
         run: go test ./...
+
+  gate-relay-agent:
+    name: 推流器组件测试（纯 Go，ubuntu）
+    needs: [changes]
+    if: needs.changes.outputs.relay_agent == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: relay-agent/go.mod
+      - name: Go 推流器单测与 vet
+        working-directory: relay-agent
+        run: |
+          go vet ./...
+          go test ./...
+
+  build-relay-agent:
+    name: 推流器 sidecar 包（独立轻量构建）
+    needs: [changes, gate-relay-agent]
+    if: needs.changes.outputs.relay_agent == 'true' && needs.gate-relay-agent.result == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: relay-agent/go.mod
+      - name: 交叉编译并打 zip 包
+        working-directory: relay-agent
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="$(tr -d '\r\n' < VERSION)"
+          mkdir -p dist/pkg
+          CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -ldflags "-s -w -X main.version=$version" \
+            -o dist/pkg/obs-relay-agent.exe .
+          printf '%s' "$version" > dist/pkg/VERSION
+          # 纯 Go RTSP 推流器：不捆绑 ffmpeg，所有编码/封装在服务端做，包体仅 ~3MB。
+          python3 - <<'PY'
+          import hashlib, pathlib, zipfile
+          dist = pathlib.Path("dist")
+          version = pathlib.Path("VERSION").read_text().strip()
+          name = f"obs-relay-{version}.zip"
+          target = dist / name
+          with zipfile.ZipFile(target, "w", zipfile.ZIP_DEFLATED) as archive:
+              archive.write(dist / "pkg" / "obs-relay-agent.exe", "obs-relay-agent.exe")
+              archive.write(dist / "pkg" / "VERSION", "VERSION")
+          digest = hashlib.sha256(target.read_bytes()).hexdigest()
+          (dist / "SHA256SUMS").write_text(f"{digest}  {name}\n", encoding="ascii")
+          print(f"built {name} ({target.stat().st_size} bytes) sha256={digest}")
+          PY
+      - name: 发布到固定 Release（latest-relay-agent）
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd relay-agent
+          if ! gh release view latest-relay-agent --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release create latest-relay-agent --repo "$GITHUB_REPOSITORY" \
+              --title "Latest DSS Relay Sidecar Package" --notes "In-school DSS relay sidecar, managed by Go agent sidecar supervisor"
+          fi
+          gh release upload latest-relay-agent dist/obs-relay-*.zip dist/SHA256SUMS \
+            --repo "$GITHUB_REPOSITORY" --clobber
+          current_zip="$(basename "$(ls dist/obs-relay-*.zip | head -1)")"
+          while read -r old_asset; do
+            [[ -n "$old_asset" && "$old_asset" != "$current_zip" ]] || continue
+            gh release delete-asset latest-relay-agent "$old_asset" --repo "$GITHUB_REPOSITORY" --yes || true
+          done < <(gh release view latest-relay-agent --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name' | grep -E '\.zip$' || true)
+
+  register-relay-agent:
+    name: 登记推流器 sidecar 包（独立）
+    needs: [changes, build-relay-agent, deploy-hk]
+    if: >-
+      always() &&
+      needs.changes.result == 'success' &&
+      needs.build-relay-agent.result == 'success' &&
+      (needs.deploy-hk.result == 'success' || needs.deploy-hk.result == 'skipped')
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    concurrency:
+      group: relay-package-register
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+      - name: 写入部署密钥
+        env:
+          OBS_DEPLOY_KEY: ${{ secrets.OBS_DEPLOY_KEY }}
+        run: |
+          set -euo pipefail
+          [ -n "$OBS_DEPLOY_KEY" ] || { echo "缺少 secret OBS_DEPLOY_KEY" >&2; exit 1; }
+          install -m 600 /dev/null "$HOME/obs_deploy_key"
+          printf '%s\n' "$OBS_DEPLOY_KEY" > "$HOME/obs_deploy_key"
+      - name: 下载并校验推流器包
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          version="$(tr -d '\r\n' < relay-agent/VERSION)"
+          name="obs-relay-$version.zip"
+          mkdir -p relay-release
+          gh release download latest-relay-agent --repo "$GITHUB_REPOSITORY" \
+            --pattern "$name" --pattern SHA256SUMS --dir relay-release
+          (cd relay-release && tr -d '\r' < SHA256SUMS > SHA256SUMS.lf && sha256sum -c SHA256SUMS.lf)
+          echo "RELAY_PACKAGE_NAME=$name" >> "$GITHUB_ENV"
+      - name: 推送到服务器并登记进控制台
+        env:
+          OBS_DEPLOY_HOST: ${{ secrets.OBS_DEPLOY_HOST }}
+          OBS_DEPLOY_PORT: ${{ secrets.OBS_DEPLOY_PORT }}
+          OBS_DEPLOY_USER: ${{ secrets.OBS_DEPLOY_USER }}
+        run: |
+          set -euo pipefail
+          name="$RELAY_PACKAGE_NAME"
+          scp_base=(-i "$HOME/obs_deploy_key" -P "$OBS_DEPLOY_PORT" \
+            -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=15)
+          ssh_base=(-i "$HOME/obs_deploy_key" -p "$OBS_DEPLOY_PORT" \
+            -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new \
+            -o ConnectTimeout=15 -o ServerAliveInterval=15)
+          TARGET="$OBS_DEPLOY_USER@$OBS_DEPLOY_HOST"
+          for attempt in 1 2 3; do
+            if ssh "${ssh_base[@]}" "$TARGET" "mkdir -p /opt/observatory/agent/dist" \
+              && scp "${scp_base[@]}" "relay-release/$name" \
+                "$TARGET:/opt/observatory/agent/dist/$name" \
+              && ssh "${ssh_base[@]}" "$TARGET" \
+                "set -e; docker cp /opt/observatory/agent/dist/$name observatory-api:/data/tmp/$name; docker exec observatory-api rm -f /data/packages/$name >/dev/null 2>&1 || true; docker exec -w /srv observatory-api python -m observatory.cli package-add /data/tmp/$name; docker exec observatory-api rm -f /data/tmp/$name >/dev/null 2>&1 || true"; then
+              echo "推流器组件包登记成功：$name"
+              exit 0
+            fi
+            echo "推流器包登记失败（第 $attempt/3 次）" >&2
+            sleep 10
+          done
+          exit 1
 
   build-agent:
     name: Python 受控端 exe（仅 agent 版本需要发布时）

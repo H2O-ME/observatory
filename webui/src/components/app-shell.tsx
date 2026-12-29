@@ -221,18 +221,12 @@ function NavItem({
         to={entry.to}
         aria-current={isActive ? "page" : undefined}
         className={cn(
-          "flex items-center gap-3 rounded-md px-2 py-2 text-sm no-underline transition-colors",
+          "relative flex h-9 items-center gap-2.5 rounded-md px-2.5 text-sm no-underline transition-colors",
           isActive
-            ? "relative bg-secondary font-medium text-secondary-foreground"
-            : "text-muted-foreground hover:bg-muted",
+            ? "bg-secondary font-medium text-secondary-foreground before:absolute before:top-1/2 before:left-0 before:h-4 before:w-0.5 before:[transform:translateY(-50%)] before:rounded-full before:bg-foreground"
+            : "text-muted-foreground hover:bg-muted hover:text-foreground",
         )}
       >
-        {isActive ? (
-          <span
-            className="absolute top-2 left-0 h-4 w-1 rounded-r bg-foreground"
-            aria-hidden
-          />
-        ) : null}
         <Icon
           className={cn(
             "h-4 w-4 shrink-0 stroke-[1.5]",
