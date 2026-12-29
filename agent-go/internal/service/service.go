@@ -121,8 +121,8 @@ func Install(exePath string) error {
 		}
 	}
 	defer s.Close()
-	// 系统级计划任务保活（卸载窗口会经 Remove 移除；失败降级不影响 SCM 注册）。
-	InstallWatchdog("")
+	// 清理 0.3.60 遗留的计划任务（Defender 会判为持久化驻留）；保活仅走 SCM 自启+失败恢复。
+	RemoveLegacyWatchdog()
 	return configureRecovery(s)
 }
 
@@ -277,7 +277,7 @@ func Remove() (bool, error) {
 	if err := s.Delete(); err != nil {
 		return false, fmt.Errorf("删除服务失败: %w", err)
 	}
-	RemoveWatchdog()
+	RemoveLegacyWatchdog()
 	return true, nil
 }
 

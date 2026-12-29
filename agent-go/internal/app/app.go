@@ -35,7 +35,7 @@ import (
 )
 
 // FALLBACK_VERSION 与 Python version.py 保持一致；正常取 exe 旁的 VERSION 文件。
-const FALLBACK_VERSION = "0.3.60"
+const FALLBACK_VERSION = "0.3.61"
 
 var versionRE = regexp.MustCompile(`^\d+\.\d+\.\d+$`)
 
@@ -767,6 +767,8 @@ func (a *App) Run(ctx context.Context) error {
 	}()
 	go a.Link.HeartbeatLoop(runCtx)
 	go a.configFlushLoop(runCtx)
+	// 清理 0.3.60 曾注册的周期计划任务（会触发 Defender 持久化驻留误报）；只走 SCM 原生保活。
+	service.RemoveLegacyWatchdog()
 	if a.relaySidecar != nil {
 		go a.relaySidecar.Run(runCtx)
 	}

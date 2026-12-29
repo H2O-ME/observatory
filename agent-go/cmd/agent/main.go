@@ -264,7 +264,6 @@ func runUninstall(purge bool) int {
 		fmt.Fprintf(os.Stderr, "卸载失败：拒绝删除卷根或临时目录 %s\n", cleanDir)
 		return 1
 	}
-	service.SetMaintenancePause(true)
 	if ok, err := service.Stop(); err != nil {
 		fmt.Fprintf(os.Stderr, "停止服务失败：%v\n", err)
 	} else if !ok {
