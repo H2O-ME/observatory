@@ -221,6 +221,8 @@ function fmtClock(sec: number): string {
  * zoomed, a dedicated bar below the video handles playback + +/- volume buttons
  * (no draggable volume strip near the zoomed picture).
  */
+type CaptionOverlayState = { enabled: boolean; text: string; status: string };
+
 function RecordingPlayback({
   name,
   title,
@@ -237,6 +239,8 @@ function RecordingPlayback({
   onError: () => void;
 }) {
   const wrapRef = useRef<HTMLDivElement | null>(null);
+  const captionCtl = useRef<ReturnType<typeof attachRecordingCaptions> | null>(null);
+  const [caption, setCaption] = useState<CaptionOverlayState>({ enabled: false, text: "", status: "" });
   const [scale, setScale] = useState(1);
   const [tx, setTx] = useState(0);
   const [ty, setTy] = useState(0);
@@ -244,10 +248,37 @@ function RecordingPlayback({
   const pinchRef = useRef<{ dist: number; scale: number } | null>(null);
   const panRef = useRef<{ x: number; y: number; tx: number; ty: number } | null>(null);
   const lastTapRef = useRef(0);
-  const [playing, setPlaying] = useState(true);
+  const [playing, setPlaying] = useState(false);
   const [muted, setMuted] = useState(false);
+  const [autoMuted, setAutoMuted] = useState(false);
   const [currentTime, setCurrentTime] = useState(0);
   const [duration, setDuration] = useState(0);
+
+  // Browsers block unmuted autoplay until a user gesture. Start muted playback
+  // instead of leaving the frame frozen at 0:00, and offer a one-tap unmute chip.
+  useEffect(() => {
+    const v = videoRef.current;
+    if (!v) return;
+    v.play().catch(() => {
+      v.muted = true;
+      setMuted(true);
+      setAutoMuted(true);
+      v.play().catch(() => {});
+    });
+  }, [name, videoRef]);
+
+  useEffect(() => {
+    const video = videoRef.current;
+    if (!video) return;
+    const ctl = attachRecordingCaptions(video, name, (enabled, status, text) => {
+      setCaption({ enabled, status, text });
+    });
+    captionCtl.current = ctl;
+    return () => {
+      captionCtl.current = null;
+      ctl.dispose();
+    };
+  }, [name, videoRef]);
 
   const apply = useCallback((ns: number, ntx: number, nty: number) => {
     const s = Math.max(1, Math.min(5, ns));
@@ -318,7 +349,6 @@ function RecordingPlayback({
     };
   }, [apply]);
 
-  const useNativeControls = !isWatch && scale <= 1;
   const togglePlay = () => {
     const v = videoRef.current;
     if (!v) return;
@@ -329,22 +359,35 @@ function RecordingPlayback({
     const v = videoRef.current;
     if (!v) return;
     v.muted = !v.muted;
-    if (!v.muted) v.volume = 1;
+    if (!v.muted) {
+      v.volume = 1;
+      setAutoMuted(false);
+    }
     setMuted(v.muted);
   };
+  const seekTo = (sec: number) => {
+    const v = videoRef.current;
+    if (!v || !Number.isFinite(v.duration)) return;
+    v.currentTime = Math.max(0, Math.min(v.duration, sec));
+  };
+  const chip = "border-[#3f3f46] bg-[#27272a] text-white hover:bg-[#3f3f46] hover:text-white";
 
   return (
-    <div className="relative min-w-0 overflow-hidden rounded-xl bg-black lg:min-h-0 lg:flex-1" data-rec-playback>
+    <div
+      className="relative mx-auto w-full max-w-full self-start overflow-hidden rounded-xl bg-black"
+      style={{ width: isWatch ? "100%" : "min(100%, calc(62vh * 16 / 9))" }}
+      data-rec-playback
+    >
       <div
         ref={wrapRef}
         className="relative w-full overflow-hidden"
-        style={{ touchAction: scale > 1 || isWatch ? "none" : "pan-y pinch-zoom", aspectRatio: "16 / 9", maxHeight: isWatch ? "172px" : "60vh" }}
+        style={{ touchAction: scale > 1 || isWatch ? "none" : "pan-y pinch-zoom", aspectRatio: "16 / 9" }}
       >
         <video
           ref={videoRef}
           key={name}
           src={src}
-          controls={useNativeControls}
+          controls={false}
           autoPlay
           playsInline
           onPlay={() => setPlaying(true)}
@@ -355,78 +398,107 @@ function RecordingPlayback({
           }}
           onLoadedMetadata={(e) => setDuration(e.currentTarget.duration)}
           onVolumeChange={(e) => setMuted(e.currentTarget.muted)}
+          onClick={togglePlay}
           onError={onError}
           aria-label={title}
           className="absolute inset-0 block h-full w-full object-contain"
           style={{ transform: `translate(${tx}px, ${ty}px) scale(${scale})`, transformOrigin: "center center" }}
         />
+        {autoMuted && muted ? (
+          <button
+            type="button"
+            onClick={() => toggleMute()}
+            className="absolute left-2.5 top-2.5 z-20 rounded-full px-3 py-1 text-xs text-white shadow"
+            style={{ backgroundColor: "rgba(24, 24, 27, 0.8)", border: "1px solid rgba(255, 255, 255, 0.2)" }}
+          >
+            已静音自动播放 · 点这里开声音
+          </button>
+        ) : null}
+        {caption.enabled && caption.text ? (
+          <div className="pointer-events-none absolute inset-x-0 bottom-2.5 flex justify-center px-3 sm:bottom-4">
+            <div
+              className="max-w-[92%] rounded-[10px] px-3 py-1 text-center text-[12px] font-medium leading-snug text-white sm:max-w-[80%] sm:px-4 sm:py-1.5 sm:text-[16px]"
+              style={{
+                backgroundColor: "rgba(12, 12, 14, 0.74)",
+                border: "1px solid rgba(255, 255, 255, 0.1)",
+                textShadow: "0 1px 3px rgba(0, 0, 0, 0.85)",
+                backdropFilter: "blur(6px)",
+              }}
+            >
+              {caption.text}
+            </div>
+          </div>
+        ) : caption.enabled && caption.status ? (
+          <div className="pointer-events-none absolute inset-x-3 bottom-2.5 flex justify-center sm:bottom-3">
+            <span
+              role="status"
+              className="rounded-full px-2.5 py-0.5 text-[11px] text-white/80 sm:text-xs"
+              style={{ backgroundColor: "rgba(12, 12, 14, 0.6)" }}
+            >
+              {caption.status}
+            </span>
+          </div>
+        ) : null}
       </div>
-      {!useNativeControls ? (
-        <div className="flex flex-wrap items-center gap-1 border-t border-white/10 bg-black px-2 py-1.5 text-white">
-          <Button type="button" variant="outline" size="icon-sm" aria-label={playing ? "暂停" : "播放"} onClick={togglePlay} className="border-white/25 bg-[#27272a] text-white hover:bg-[#3f3f46] hover:text-white">
+      <div className="bg-black px-2 pb-1.5 pt-1 text-white">
+        <div
+          role="slider" tabIndex={0} aria-label="回放进度"
+          aria-valuemin={0} aria-valuemax={Math.round(duration || 0)} aria-valuenow={Math.round(currentTime)}
+          className="mb-1.5 h-1.5 w-full cursor-pointer overflow-hidden rounded-full bg-[#27272a]"
+          onClick={(e) => {
+            const rect = e.currentTarget.getBoundingClientRect();
+            if (rect.width > 0 && duration) seekTo(((e.clientX - rect.left) / rect.width) * duration);
+          }}
+          onKeyDown={(e) => {
+            if (e.key === "ArrowRight") seekTo(currentTime + 5);
+            if (e.key === "ArrowLeft") seekTo(currentTime - 5);
+          }}
+        >
+          <div className="h-full bg-white" style={{ width: duration ? `${Math.min(100, (currentTime / duration) * 100)}%` : "0%" }} />
+        </div>
+        <div className="flex flex-nowrap items-center gap-1">
+          <Button type="button" variant="outline" size="icon-sm" aria-label={playing ? "暂停" : "播放"} onClick={togglePlay} className={chip}>
             {playing ? <Pause /> : <Play />}
           </Button>
-          <span className="tnum px-1 text-xs text-white/85">{fmtClock(currentTime)}/{fmtClock(duration)}</span>
-          <Button type="button" variant="outline" size="sm" aria-label="后退15秒" className="px-2 text-xs border-white/25 bg-[#27272a] text-white hover:bg-[#3f3f46] hover:text-white"
-            onClick={() => { const v = videoRef.current; if (v) v.currentTime = Math.max(0, v.currentTime - 15); }}>
+          <span className="tnum shrink-0 px-0.5 text-[11px] text-white/85 sm:px-1 sm:text-xs">{fmtClock(currentTime)}/{fmtClock(duration)}</span>
+          <Button type="button" variant="outline" size="sm" aria-label="后退15秒" className={`${chip} shrink-0 px-1.5 text-[11px] sm:px-2 sm:text-xs`}
+            onClick={() => seekTo(currentTime - 15)}>
             -15s
           </Button>
-          <Button type="button" variant="outline" size="sm" aria-label="快进15秒" className="px-2 text-xs border-white/25 bg-[#27272a] text-white hover:bg-[#3f3f46] hover:text-white"
-            onClick={() => { const v = videoRef.current; if (v) v.currentTime = Math.min(v.duration || Infinity, v.currentTime + 15); }}>
+          <Button type="button" variant="outline" size="sm" aria-label="快进15秒" className={`${chip} shrink-0 px-1.5 text-[11px] sm:px-2 sm:text-xs`}
+            onClick={() => seekTo(currentTime + 15)}>
             +15s
           </Button>
-          <div className="ml-auto flex items-center gap-1">
-            <Button type="button" variant="outline" size="icon-sm" aria-label={muted ? "取消静音" : "静音"} onClick={toggleMute} className="border-white/25 bg-[#27272a] text-white hover:bg-[#3f3f46] hover:text-white">
+          <div className="ml-auto flex shrink-0 items-center gap-1">
+            <Button
+              type="button" variant="outline" size="sm"
+              aria-label="回放实时字幕" aria-pressed={caption.enabled}
+              title={caption.enabled ? "关闭回放字幕" : "开启回放字幕"}
+              onClick={() => captionCtl.current?.toggle()}
+              className={`${caption.enabled ? "bg-white text-[#18181b] hover:bg-[#e4e4e7] hover:text-[#18181b]" : chip} px-2 text-xs`}
+            >
+              <Captions data-icon="inline-start" />字幕
+            </Button>
+            <Button type="button" variant="outline" size="icon-sm" aria-label={muted ? "取消静音" : "静音"} onClick={toggleMute} className={chip}>
               {muted ? <VolumeX /> : <Volume2 />}
             </Button>
-            <Button type="button" variant="outline" size="icon-sm" aria-label="缩小" onClick={() => apply(scale / 1.5, tx / 1.5, ty / 1.5)} className="border-white/25 bg-[#27272a] text-white hover:bg-[#3f3f46] hover:text-white">
-              <Minus />
-            </Button>
-            <Button type="button" variant="outline" size="icon-sm" aria-label="复位缩放" onClick={() => apply(1, 0, 0)} className="border-white/25 bg-[#27272a] text-white hover:bg-[#3f3f46] hover:text-white">
-              <RotateCcw />
-            </Button>
-            <Button type="button" variant="outline" size="icon-sm" aria-label="放大" onClick={() => apply(scale * 1.5, tx, ty)} className="border-white/25 bg-[#27272a] text-white hover:bg-[#3f3f46] hover:text-white">
-              <Plus />
-            </Button>
+            {!isWatch ? (
+              <>
+                <Button type="button" variant="outline" size="icon-sm" aria-label="缩小" onClick={() => apply(scale / 1.5, tx / 1.5, ty / 1.5)} className={chip}>
+                  <Minus />
+                </Button>
+                <Button type="button" variant="outline" size="icon-sm" aria-label="复位缩放" onClick={() => apply(1, 0, 0)} className={chip}>
+                  <RotateCcw />
+                </Button>
+                <Button type="button" variant="outline" size="icon-sm" aria-label="放大" onClick={() => apply(scale * 1.5, tx, ty)} className={chip}>
+                  <Plus />
+                </Button>
+              </>
+            ) : null}
           </div>
         </div>
-      ) : null}
+      </div>
     </div>
-  );
-}
-
-function RecordingCaptions({ name, videoRef }: { name: string; videoRef: React.RefObject<HTMLVideoElement> }) {
-  const controller = useRef<ReturnType<typeof attachRecordingCaptions> | null>(null);
-  const [enabled, setEnabled] = useState(false);
-  const [status, setStatus] = useState("");
-  const supported = typeof VTTCue !== "undefined";
-
-  useEffect(() => {
-    const video = videoRef.current;
-    if (!video || !supported) return;
-    const captions = attachRecordingCaptions(video, name, (on, message) => {
-      setEnabled(on);
-      setStatus(message);
-    });
-    controller.current = captions;
-    return () => {
-      controller.current = null;
-      captions.dispose();
-    };
-  }, [name, videoRef, supported]);
-
-  return (
-    <>
-      {status ? <span role="status" className="text-xs text-muted-foreground">{status}</span> : null}
-      <Button
-        type="button" size="sm" variant={enabled ? "default" : "outline"}
-        aria-pressed={enabled} aria-label="回放实时字幕" disabled={!supported}
-        title={supported ? "按录像播放进度自动识别中文字幕" : "当前浏览器不支持回放字幕"}
-        onClick={() => controller.current?.toggle()}
-      >
-        <Captions data-icon="inline-start" />{enabled ? "字幕开" : "字幕关"}
-      </Button>
-    </>
   );
 }
 
@@ -968,7 +1040,7 @@ export function RecordingsPage() {
         <PageHeader
           title="录制中心"
           toolbar={
-            <TabsList aria-label="录制工作区" className="w-full flex-wrap lg:w-fit">
+            <TabsList aria-label="录制工作区" className={cn("w-full flex-wrap lg:w-fit", playName && isWatch && "hidden")}>
               <TabsTrigger value="tasks" className="px-2 lg:px-3">任务</TabsTrigger>
               <TabsTrigger value="files" className="px-2 lg:px-3">录像</TabsTrigger>
               <TabsTrigger value="create" className="px-2 lg:px-3">新建{selected.size && activeWorkspace !== "create" ? ` (${selected.size})` : ""}</TabsTrigger>
@@ -1150,17 +1222,16 @@ export function RecordingsPage() {
             id="recording-player"
             tabIndex={-1}
             aria-labelledby="recording-player-title"
-            className={cn(jumpTarget, "flex flex-col gap-2 lg:min-h-[220px] lg:flex-1")}
+            className={cn(jumpTarget, "flex flex-col items-stretch gap-2")}
           >
-            <div className="flex min-w-0 flex-wrap items-center gap-2">
-              <Button variant="outline" size="sm" onClick={closePlayer}>
+            <div className="flex min-w-0 flex-nowrap items-center gap-2 sm:flex-wrap">
+              <Button variant="outline" size="sm" className="shrink-0" onClick={closePlayer}>
                 <ArrowLeft data-icon="inline-start" />{activeWorkspace === "files" ? "返回录像" : "返回任务"}
               </Button>
-              <h2 id="recording-player-title" className="order-last w-full min-w-0 text-sm font-medium [overflow-wrap:anywhere] sm:order-none sm:w-auto sm:flex-1" title={playName}>
+              <h2 id="recording-player-title" className="min-w-0 flex-1 truncate text-xs font-medium sm:text-sm" title={playTitle}>
                 {playTitle}
               </h2>
-              <div className="ml-auto flex min-w-0 flex-wrap items-center justify-end gap-2">
-                {!playError ? <RecordingCaptions key={playName} name={playName} videoRef={videoRef} /> : null}
+              <div className="ml-auto flex shrink-0 items-center justify-end">
                 <FileDownload name={playName} />
               </div>
             </div>

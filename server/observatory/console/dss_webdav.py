@@ -373,9 +373,8 @@ class WebDavStorage:
         return removed
 
     async def open_remote_stream(
-        self, name: str, range_header: str | None, download: bool
+        self, name: str, range_header: str | None, download: bool, *, head_only: bool = False
     ) -> Any:
-        client = self._client()
         headers: dict[str, str] = {}
         if range_header and not download:
             headers["Range"] = range_header
@@ -387,37 +386,45 @@ class WebDavStorage:
 
             raw = f"{self.cfg['username']}:{self.cfg['password']}".encode()
             req_headers["Authorization"] = "Basic " + base64.b64encode(raw).decode()
-        resp = None
-        # Cloudreve (OneDrive policy) answers GET with 302 to OneDrive download URL.
+
         # Follow up to 3 redirects, validating each target against SSRF rules and
         # dropping Basic credentials once redirected to another host.
-        for _hop in range(4):
-            try:
-                req = client.build_request("GET", url, headers=req_headers)
-                resp = await client.send(req, stream=True)
-            except (Exception, asyncio.CancelledError):
-                # Seeking or closing playback can cancel before the body generator exists.
-                await client.aclose()
-                raise
-            if resp.status_code in (301, 302, 303, 307, 308):
-                loc = resp.headers.get("location") or ""
+        # Probe with HEAD when the browser sends HEAD (no full media stream opened);
+        # fall back to GET headers if the upstream rejects HEAD.
+        resp = None
+        client = None
+        for method in (("HEAD", "GET") if head_only else ("GET",)):
+            client = self._client()
+            cur_url = url
+            cur_headers = dict(req_headers)
+            for _hop in range(4):
+                try:
+                    req = client.build_request(method, cur_url, headers=cur_headers)
+                    resp = await client.send(req, stream=True)
+                except (Exception, asyncio.CancelledError):
+                    await client.aclose()
+                    raise
+                if resp.status_code in (301, 302, 303, 307, 308):
+                    loc = resp.headers.get("location") or ""
+                    await resp.aclose()
+                    resp = None
+                    try:
+                        cur_url = validate_webdav_url(urllib.parse.urljoin(cur_url, loc), False)
+                    except ValueError as exc:
+                        await client.aclose()
+                        raise RuntimeError(f"WebDAV 下载跳转地址不安全已拒绝：{exc}") from exc
+                    cur_headers.pop("Authorization", None)
+                    continue
+                break
+            if resp is not None and resp.status_code < 400:
+                url = cur_url
+                break
+            if resp is not None:
                 await resp.aclose()
                 resp = None
-                try:
-                    url = validate_webdav_url(urllib.parse.urljoin(url, loc), False)
-                except ValueError as exc:
-                    await client.aclose()
-                    raise RuntimeError(f"WebDAV 下载跳转地址不安全已拒绝：{exc}") from exc
-                req_headers.pop("Authorization", None)
-                continue
-            break
-        if resp is None:
             await client.aclose()
-            raise RuntimeError("WebDAV 下载跳转次数过多")
-        if resp.status_code >= 400:
-            await resp.aclose()
-            await client.aclose()
-            raise RuntimeError(f"WebDAV GET HTTP {resp.status_code}")
+            if method == "GET" or not head_only:
+                raise RuntimeError("WebDAV 读取跳转次数过多或上游拒绝请求")
 
         out_headers = {
             "Content-Type": "video/mp4",
@@ -433,6 +440,13 @@ class WebDavStorage:
                 f'attachment; filename="{ascii_fallback}"; '
                 f"filename*=UTF-8''{urllib.parse.quote(name, safe='')}"
             )
+        if head_only:
+            from fastapi import Response
+
+            status = resp.status_code
+            await resp.aclose()
+            await client.aclose()
+            return Response(status_code=status, headers=out_headers)
 
         async def gen():
             try:

@@ -2282,7 +2282,9 @@ async def dss_record_play(name: str, request: Request) -> Response:
         return _stream_file_range(p, request, False, name)
     if rec_mgr.webdav is not None and rec_mgr.webdav.has_remote(name):
         try:
-            return await rec_mgr.webdav.open_remote_stream(name, request.headers.get("range"), False)
+            return await rec_mgr.webdav.open_remote_stream(
+                name, request.headers.get("range"), False, head_only=request.method == "HEAD"
+            )
         except Exception as exc:  # noqa: BLE001
             raise AppError.internal(f"从 WebDAV 读取录像失败：{exc}") from None
     raise AppError.gone("录像文件不存在")

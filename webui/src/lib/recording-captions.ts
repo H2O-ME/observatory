@@ -1,73 +1,88 @@
-// The server returns absolute MP4 times. The browser's text track handles pause,
-// playback rate, seeks and native video fullscreen without a separate subtitle clock.
+// Custom-rendered recording captions: we drive cues ourselves instead of native
+// WebVTT tracks so the overlay style/position is consistent on desktop & watch.
 const WINDOW_S = 16;
-const TRACK_LABEL = "中文（自动识别）";
 
+type CaptionCue = { start_s: number; end_s: number; text: string };
 type CaptionWindow = {
   state: "ready" | "busy" | "no_audio";
   start_s: number;
   end_s: number;
-  cues: Array<{ start_s: number; end_s: number; text: string }>;
+  cues: CaptionCue[];
 };
 
 export function attachRecordingCaptions(
   video: HTMLVideoElement,
   name: string,
-  report: (enabled: boolean, status: string) => void,
+  report: (enabled: boolean, status: string, text: string) => void,
 ) {
-  const tracks = video.textTracks;
-  const track = Array.from(tracks).find((t) => t.label === TRACK_LABEL)
-    ?? video.addTextTrack("captions", TRACK_LABEL, "zh");
-  track.mode = "disabled";
-  const windows = new Map<number, VTTCue[]>();
+  const windows = new Map<number, CaptionCue[]>();
   const url = `/api/v1/dss/record/files/${encodeURIComponent(name)}/captions`;
   let active = false;
   let stopped = false;
   let disposed = false;
-  let request: { start: number; ctrl: AbortController; timer: number } | undefined;
+  let currentText = "";
+  let request: { start: number; timer: number } | undefined;
   let retry: { start: number; timer: number; message: string } | undefined;
   let failures = 0;
   let seekTimer: number | undefined;
 
-  function cancel() {
-    window.clearTimeout(request?.timer);
-    request?.ctrl.abort();
-    request = undefined;
+  function setText(text: string) {
+    if (text !== currentText) {
+      currentText = text;
+      report(true, lastStatus, text);
+    }
+  }
+
+  let lastStatus = "";
+
+  function publishStatus(message: string) {
+    lastStatus = message;
+    report(true, message, currentText);
+  }
+
+  function clearRetry() {
     window.clearTimeout(retry?.timer);
     retry = undefined;
     window.clearTimeout(seekTimer);
     seekTimer = undefined;
   }
 
-  function clear() {
-    cancel();
-    for (const cues of windows.values()) {
-      for (const cue of cues) track.removeCue(cue);
-    }
+  function cancelAll() {
+    window.clearTimeout(request?.timer);
+    request = undefined;
+    clearRetry();
+  }
+
+  function clearWindows() {
     windows.clear();
+    currentText = "";
+  }
+
+  function textAt(now: number): string {
+    for (const cues of windows.values()) {
+      for (const cue of cues) {
+        if (now >= cue.start_s && now < cue.end_s && cue.text) return cue.text;
+      }
+    }
+    return "";
   }
 
   function store(data: CaptionWindow) {
-    const cues: VTTCue[] = [];
+    const clean: CaptionCue[] = [];
     for (const item of data.cues) {
       if (!item.text || !(data.start_s <= item.start_s && item.start_s < item.end_s && item.end_s <= data.end_s)) continue;
-      // WebVTT interprets markup, even in dynamically added cues.
-      const text = item.text.replace(/&/g, "&amp;").replace(/</g, "&lt;");
-      const cue = new VTTCue(item.start_s, item.end_s, text);
-      track.addCue(cue);
-      cues.push(cue);
+      clean.push({ start_s: item.start_s, end_s: item.end_s, text: item.text });
     }
-    windows.set(data.start_s, cues);
-    if (windows.size > 6) {
-      // Evict the farthest window, never the one being watched after a seek back.
+    windows.set(data.start_s, clean);
+    if (windows.size > 8) {
       const distance = (t: number) => Math.abs(t + WINDOW_S / 2 - video.currentTime);
       const oldest = [...windows.keys()].reduce((a, b) => distance(a) > distance(b) ? a : b);
-      for (const cue of windows.get(oldest) ?? []) track.removeCue(cue);
       windows.delete(oldest);
     }
   }
 
   function retryLater(start: number, message: string, delay: number) {
+    window.clearTimeout(retry?.timer);
     const timer = window.setTimeout(() => {
       retry = undefined;
       sync();
@@ -76,42 +91,44 @@ export function attachRecordingCaptions(
   }
 
   async function load(start: number) {
-    const ctrl = new AbortController();
-    const timer = window.setTimeout(() => ctrl.abort(), 45000);
-    request = { start, ctrl, timer };
+    // Do not abort previous HTTP requests on window changes: backend keeps one
+    // job slot and cancels work when its last waiter disconnects. Let them finish.
+    const controller = new AbortController();
+    request = { start, timer: window.setTimeout(() => controller.abort(), 45000) };
+    const localReq = request;
     try {
       const response = await fetch(`${url}?start_s=${start}`, {
-        credentials: "include", cache: "no-store", signal: ctrl.signal,
+        credentials: "include", cache: "no-store", signal: controller.signal,
       });
       const body = await response.json().catch(() => null);
-      if (request?.ctrl !== ctrl) return;
+      if (disposed) return;
       const data: CaptionWindow | undefined = body?.data;
       if (!response.ok || !data || data.start_s !== start || data.end_s !== start + WINDOW_S) {
         throw new Error(body?.message || "字幕读取失败");
       }
       if (data.state === "no_audio") {
         stopped = true;
-        report(true, "此录像无音轨");
+        publishStatus("此录像无音轨");
       } else if (data.state === "busy") {
-        retryLater(start, "字幕识别繁忙，正在重试…", 1500);
+        failures = Math.min(failures + 1, 5);
+        retryLater(start, "字幕排队中…", 1200 * failures);
       } else if (data.state === "ready" && Array.isArray(data.cues)) {
         store(data);
         failures = 0;
       } else {
         throw new Error("字幕读取失败");
       }
-    } catch (error) {
-      if (request?.ctrl !== ctrl) return;
-      const message = ctrl.signal.aborted ? "字幕读取超时" : error instanceof Error ? error.message : "字幕读取失败";
+    } catch {
+      if (disposed) return;
       failures++;
-      if (failures <= 2) retryLater(start, "字幕加载失败，正在重试…", 1500 * failures);
+      if (failures <= 4) retryLater(start, "字幕加载中…", 1500 * failures);
       else {
         stopped = true;
-        report(true, `${message}，请重新开启字幕`);
+        publishStatus("字幕暂时不可用");
       }
     } finally {
-      window.clearTimeout(timer);
-      if (request?.ctrl === ctrl) {
+      window.clearTimeout(localReq.timer);
+      if (request === localReq) {
         request = undefined;
         sync();
       }
@@ -119,27 +136,32 @@ export function attachRecordingCaptions(
   }
 
   function sync() {
-    if (!active || stopped || disposed || seekTimer !== undefined || video.seeking) return;
-    if (video.ended) {
-      cancel();
-      report(true, "");
+    if (!active || disposed) return;
+    setText(textAt(video.currentTime));
+    if (stopped || video.ended) {
+      if (stopped) publishStatus(lastStatus);
       return;
     }
     const now = video.currentTime;
     const current = Math.floor(now / WINDOW_S) * WINDOW_S;
-    const next = current + WINDOW_S;
     const ready = windows.has(current);
-    const prefetch = !video.paused && next < video.duration && next - now <= 6 * video.playbackRate;
-    const wanted = !ready ? current : prefetch && !windows.has(next) ? next : null;
-    if ((request && request.start !== wanted) || (retry && retry.start !== wanted)) cancel();
-    report(true, ready ? "" : retry?.message ?? "正在生成字幕…");
-    if (wanted !== null && !request && !retry) void load(wanted);
+    publishStatus(ready ? "" : retry?.message ?? "字幕加载中…");
+    if (request || retry) return;
+    if (!ready) {
+      void load(current);
+    } else {
+      // Sequential prefetch only after current window is cached.
+      const next = current + WINDOW_S;
+      const prefetch = !video.paused && next < video.duration && next - now <= 6 * video.playbackRate;
+      if (prefetch && !windows.has(next)) void load(next);
+    }
   }
 
   function seeking() {
     if (!active) return;
-    cancel();
+    clearRetry();
     failures = 0;
+    setText("");
   }
 
   function seeked() {
@@ -148,42 +170,41 @@ export function attachRecordingCaptions(
     seekTimer = window.setTimeout(() => {
       seekTimer = undefined;
       sync();
-    }, 180);
-  }
-
-  function modeChanged() {
-    const enabled = track.mode === "showing";
-    if (disposed || enabled === active) return;
-    active = enabled;
-    stopped = false;
-    failures = 0;
-    if (active) {
-      report(true, "正在生成字幕…");
-      sync();
-    } else {
-      clear();
-      report(false, "");
-    }
+    }, 120);
   }
 
   const events = ["loadedmetadata", "timeupdate", "play", "pause", "ratechange", "ended"];
   for (const event of events) video.addEventListener(event, sync);
   video.addEventListener("seeking", seeking);
   video.addEventListener("seeked", seeked);
-  tracks.addEventListener("change", modeChanged);
+  const ticker = window.setInterval(() => {
+    if (active && !disposed) setText(textAt(video.currentTime));
+  }, 250);
+
   return {
     toggle() {
-      track.mode = active ? "disabled" : "showing";
-      modeChanged();
+      active = !active;
+      stopped = false;
+      failures = 0;
+      if (active) {
+        publishStatus("字幕加载中…");
+        sync();
+      } else {
+        cancelAll();
+        clearWindows();
+        currentText = "";
+        lastStatus = "";
+        report(false, "", "");
+      }
     },
     dispose() {
       disposed = true;
+      window.clearInterval(ticker);
       for (const event of events) video.removeEventListener(event, sync);
       video.removeEventListener("seeking", seeking);
       video.removeEventListener("seeked", seeked);
-      tracks.removeEventListener("change", modeChanged);
-      clear();
-      track.mode = "disabled";
+      cancelAll();
+      clearWindows();
     },
   };
 }
