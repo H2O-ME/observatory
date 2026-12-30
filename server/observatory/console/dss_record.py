@@ -44,6 +44,9 @@ PCM_BYTES_PER_SEC = 16000 * 2  # s16le mono 16kHz = 32,000 B/s
 AUDIO_STALL_RECONNECT_S = 10.0  # reconnect audio independently after 10 s without PCM
 AUDIO_GAP_FILL_AFTER_S = 3.0  # fill silence after 3 s audio outage to keep A/V in sync
 MIN_AUDIO_BYTES_FOR_TRACK = 16000  # >= 0.5 s of real PCM (excluding silence padding)
+# Recorded audio is denoised on by default (highpass speech band + FFT denoise);
+# captions do not read the archive track, so this never degrades live ASR.
+RECORD_AUDIO_DENOISE_FILTER = "highpass=f=120,afftdn=nr=12:nf=-30,lowpass=f=7600"
 
 SAFE_CID_RE = re.compile(r"^\d{4,12}(\$\d{1,3}){1,4}$")
 # New human-friendly: 2026-12-27_20-05-30_1-301.mp4 (label percent-encoded; never contains raw '_')
@@ -1112,7 +1115,12 @@ class DssRecorderManager:
                 "-threads", "1", "-pix_fmt", "yuv420p",
             ]
         if audio_usable and ap is not None:
-            cmd += ["-map", "1:a:0", "-af", "apad", "-c:a", "aac", "-b:a", "32k", "-ar", "16000", "-shortest"]
+            # Denoise recorded audio by default (speech band highpass + spectral denoise),
+            # with apad+shortest keeping audio/video duration aligned.
+            cmd += [
+                "-map", "1:a:0", "-af", f"{RECORD_AUDIO_DENOISE_FILTER},apad",
+                "-c:a", "aac", "-b:a", "32k", "-ar", "16000", "-shortest",
+            ]
         cmd += ["-movflags", "+faststart", str(tmp_out)]
         return [str(a) for a in cmd]
 
@@ -1190,6 +1198,9 @@ class DssRecorderManager:
         attempts: list[tuple[bool, bool, bool]] = []
         if audio_usable:
             attempts.append((True, True, False))
+            # Rebuilding video timestamps (corrupt moof/DTS) must still keep audio
+            # before dropping the track; audio-only failure then uses video-only.
+            attempts.append((True, False, True))
             attempts.append((False, True, False))
         else:
             attempts.append((False, True, False))

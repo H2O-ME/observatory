@@ -1,5 +1,5 @@
 import { Suspense, lazy, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { ArrowLeft, RefreshCw, X } from "lucide-react";
+import { ArrowLeft, Captions, Minus, Pause, Play, Plus, RefreshCw, RotateCcw, Volume2, VolumeX, X } from "lucide-react";
 
 import { Banner, EmptyBlock, ErrorBlock, LoadingBlock, Pager } from "@/components/async-state";
 import { ConfirmDialog } from "@/components/confirm-dialog";
@@ -16,6 +16,7 @@ import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Select, SelectContent, SelectGroup, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { useViewport } from "@/hooks/use-viewport";
+import { attachRecordingCaptions } from "@/lib/recording-captions";
 import { cn } from "@/lib/utils";
 import { buildFloorGroups, shortCamName, type DssCamLike } from "@/lib/dss-campus";
 import { useAuth } from "@/store/auth";
@@ -207,6 +208,228 @@ function fileStatus(file: RecordFile) {
   return file.webdav ? "WebDAV" : "本地";
 }
 
+function fmtClock(sec: number): string {
+  if (!Number.isFinite(sec) || sec < 0) return "00:00";
+  const s = Math.floor(sec);
+  return `${String(Math.floor(s / 60)).padStart(2, "0")}:${String(s % 60).padStart(2, "0")}`;
+}
+
+/**
+ * Recording playback surface with isolated zoom and volume controls.
+ * Native <video controls> volume sliders get hit by pinch/drag gestures on watch
+ * faces, so native controls are used only on desktop at 1x; on watch or when
+ * zoomed, a dedicated bar below the video handles playback + +/- volume buttons
+ * (no draggable volume strip near the zoomed picture).
+ */
+function RecordingPlayback({
+  name,
+  title,
+  src,
+  isWatch,
+  videoRef,
+  onError,
+}: {
+  name: string;
+  title: string;
+  src: string;
+  isWatch: boolean;
+  videoRef: React.RefObject<HTMLVideoElement>;
+  onError: () => void;
+}) {
+  const wrapRef = useRef<HTMLDivElement | null>(null);
+  const [scale, setScale] = useState(1);
+  const [tx, setTx] = useState(0);
+  const [ty, setTy] = useState(0);
+  const viewRef = useRef({ scale: 1, tx: 0, ty: 0 });
+  const pinchRef = useRef<{ dist: number; scale: number } | null>(null);
+  const panRef = useRef<{ x: number; y: number; tx: number; ty: number } | null>(null);
+  const lastTapRef = useRef(0);
+  const [playing, setPlaying] = useState(true);
+  const [muted, setMuted] = useState(false);
+  const [currentTime, setCurrentTime] = useState(0);
+  const [duration, setDuration] = useState(0);
+
+  const apply = useCallback((ns: number, ntx: number, nty: number) => {
+    const s = Math.max(1, Math.min(5, ns));
+    const mx = (s - 1) * (wrapRef.current?.clientWidth ?? 0) / 2;
+    const my = (s - 1) * (wrapRef.current?.clientHeight ?? 0) / 2;
+    const nx = s === 1 ? 0 : Math.max(-mx, Math.min(mx, ntx));
+    const ny = s === 1 ? 0 : Math.max(-my, Math.min(my, nty));
+    viewRef.current = { scale: s, tx: nx, ty: ny };
+    setScale(s);
+    setTx(nx);
+    setTy(ny);
+  }, []);
+
+  useEffect(() => { apply(1, 0, 0); }, [apply, name]);
+
+  useEffect(() => {
+    const el = wrapRef.current;
+    if (!el) return;
+    const onTouchStart = (e: TouchEvent) => {
+      if (e.touches.length === 2) {
+        const a = e.touches[0];
+        const b = e.touches[1];
+        pinchRef.current = { dist: Math.hypot(a.clientX - b.clientX, a.clientY - b.clientY) || 1, scale: viewRef.current.scale };
+        panRef.current = null;
+      } else if (e.touches.length === 1) {
+        const t = e.touches[0];
+        panRef.current = { x: t.clientX, y: t.clientY, tx: viewRef.current.tx, ty: viewRef.current.ty };
+        const now = performance.now();
+        if (now - lastTapRef.current < 300) {
+          apply(viewRef.current.scale > 1 ? 1 : 2, 0, 0);
+          lastTapRef.current = 0;
+        } else {
+          lastTapRef.current = now;
+        }
+      }
+    };
+    const onTouchMove = (e: TouchEvent) => {
+      if (e.touches.length === 2 && pinchRef.current) {
+        e.preventDefault();
+        const a = e.touches[0];
+        const b = e.touches[1];
+        const dist = Math.hypot(a.clientX - b.clientX, a.clientY - b.clientY) || 1;
+        apply(pinchRef.current.scale * (dist / pinchRef.current.dist), viewRef.current.tx, viewRef.current.ty);
+      } else if (e.touches.length === 1 && panRef.current && viewRef.current.scale > 1) {
+        e.preventDefault();
+        const t = e.touches[0];
+        apply(viewRef.current.scale, panRef.current.tx + (t.clientX - panRef.current.x), panRef.current.ty + (t.clientY - panRef.current.y));
+      }
+    };
+    const onTouchEnd = (e: TouchEvent) => {
+      if (e.touches.length < 2) pinchRef.current = null;
+      if (e.touches.length === 1) {
+        const t = e.touches[0];
+        panRef.current = { x: t.clientX, y: t.clientY, tx: viewRef.current.tx, ty: viewRef.current.ty };
+      } else if (e.touches.length === 0) {
+        panRef.current = null;
+      }
+    };
+    el.addEventListener("touchstart", onTouchStart, { passive: true });
+    el.addEventListener("touchmove", onTouchMove, { passive: false });
+    el.addEventListener("touchend", onTouchEnd);
+    el.addEventListener("touchcancel", onTouchEnd);
+    return () => {
+      el.removeEventListener("touchstart", onTouchStart);
+      el.removeEventListener("touchmove", onTouchMove);
+      el.removeEventListener("touchend", onTouchEnd);
+      el.removeEventListener("touchcancel", onTouchEnd);
+    };
+  }, [apply]);
+
+  const useNativeControls = !isWatch && scale <= 1;
+  const togglePlay = () => {
+    const v = videoRef.current;
+    if (!v) return;
+    if (v.paused) void v.play().catch(() => {});
+    else v.pause();
+  };
+  const toggleMute = () => {
+    const v = videoRef.current;
+    if (!v) return;
+    v.muted = !v.muted;
+    if (!v.muted) v.volume = 1;
+    setMuted(v.muted);
+  };
+
+  return (
+    <div className="relative min-w-0 overflow-hidden rounded-xl bg-black lg:min-h-0 lg:flex-1" data-rec-playback>
+      <div
+        ref={wrapRef}
+        className="relative w-full overflow-hidden"
+        style={{ touchAction: scale > 1 || isWatch ? "none" : "pan-y pinch-zoom", aspectRatio: "16 / 9", maxHeight: isWatch ? "172px" : "60vh" }}
+      >
+        <video
+          ref={videoRef}
+          key={name}
+          src={src}
+          controls={useNativeControls}
+          autoPlay
+          playsInline
+          onPlay={() => setPlaying(true)}
+          onPause={() => setPlaying(false)}
+          onTimeUpdate={(e) => {
+            setCurrentTime(e.currentTarget.currentTime);
+            if (Number.isFinite(e.currentTarget.duration)) setDuration(e.currentTarget.duration);
+          }}
+          onLoadedMetadata={(e) => setDuration(e.currentTarget.duration)}
+          onVolumeChange={(e) => setMuted(e.currentTarget.muted)}
+          onError={onError}
+          aria-label={title}
+          className="absolute inset-0 block h-full w-full object-contain"
+          style={{ transform: `translate(${tx}px, ${ty}px) scale(${scale})`, transformOrigin: "center center" }}
+        />
+      </div>
+      {!useNativeControls ? (
+        <div className="flex flex-wrap items-center gap-1 border-t border-white/10 bg-black px-2 py-1.5 text-white">
+          <Button type="button" variant="outline" size="icon-sm" aria-label={playing ? "暂停" : "播放"} onClick={togglePlay} className="border-white/25 bg-[#27272a] text-white hover:bg-[#3f3f46] hover:text-white">
+            {playing ? <Pause /> : <Play />}
+          </Button>
+          <span className="tnum px-1 text-xs text-white/85">{fmtClock(currentTime)}/{fmtClock(duration)}</span>
+          <Button type="button" variant="outline" size="sm" aria-label="后退15秒" className="px-2 text-xs border-white/25 bg-[#27272a] text-white hover:bg-[#3f3f46] hover:text-white"
+            onClick={() => { const v = videoRef.current; if (v) v.currentTime = Math.max(0, v.currentTime - 15); }}>
+            -15s
+          </Button>
+          <Button type="button" variant="outline" size="sm" aria-label="快进15秒" className="px-2 text-xs border-white/25 bg-[#27272a] text-white hover:bg-[#3f3f46] hover:text-white"
+            onClick={() => { const v = videoRef.current; if (v) v.currentTime = Math.min(v.duration || Infinity, v.currentTime + 15); }}>
+            +15s
+          </Button>
+          <div className="ml-auto flex items-center gap-1">
+            <Button type="button" variant="outline" size="icon-sm" aria-label={muted ? "取消静音" : "静音"} onClick={toggleMute} className="border-white/25 bg-[#27272a] text-white hover:bg-[#3f3f46] hover:text-white">
+              {muted ? <VolumeX /> : <Volume2 />}
+            </Button>
+            <Button type="button" variant="outline" size="icon-sm" aria-label="缩小" onClick={() => apply(scale / 1.5, tx / 1.5, ty / 1.5)} className="border-white/25 bg-[#27272a] text-white hover:bg-[#3f3f46] hover:text-white">
+              <Minus />
+            </Button>
+            <Button type="button" variant="outline" size="icon-sm" aria-label="复位缩放" onClick={() => apply(1, 0, 0)} className="border-white/25 bg-[#27272a] text-white hover:bg-[#3f3f46] hover:text-white">
+              <RotateCcw />
+            </Button>
+            <Button type="button" variant="outline" size="icon-sm" aria-label="放大" onClick={() => apply(scale * 1.5, tx, ty)} className="border-white/25 bg-[#27272a] text-white hover:bg-[#3f3f46] hover:text-white">
+              <Plus />
+            </Button>
+          </div>
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
+function RecordingCaptions({ name, videoRef }: { name: string; videoRef: React.RefObject<HTMLVideoElement> }) {
+  const controller = useRef<ReturnType<typeof attachRecordingCaptions> | null>(null);
+  const [enabled, setEnabled] = useState(false);
+  const [status, setStatus] = useState("");
+  const supported = typeof VTTCue !== "undefined";
+
+  useEffect(() => {
+    const video = videoRef.current;
+    if (!video || !supported) return;
+    const captions = attachRecordingCaptions(video, name, (on, message) => {
+      setEnabled(on);
+      setStatus(message);
+    });
+    controller.current = captions;
+    return () => {
+      controller.current = null;
+      captions.dispose();
+    };
+  }, [name, videoRef, supported]);
+
+  return (
+    <>
+      {status ? <span role="status" className="text-xs text-muted-foreground">{status}</span> : null}
+      <Button
+        type="button" size="sm" variant={enabled ? "default" : "outline"}
+        aria-pressed={enabled} aria-label="回放实时字幕" disabled={!supported}
+        title={supported ? "按录像播放进度自动识别中文字幕" : "当前浏览器不支持回放字幕"}
+        onClick={() => controller.current?.toggle()}
+      >
+        <Captions data-icon="inline-start" />{enabled ? "字幕开" : "字幕关"}
+      </Button>
+    </>
+  );
+}
+
 function FileDownload({ name }: { name: string }) {
   return (
     <a href={`/api/v1/dss/record/files/${encodeURIComponent(name)}?download=1`} download={name}
@@ -302,7 +525,7 @@ export function RecordingsPage() {
   }, []);
   const [quality, setQuality] = useState<string>("720p");
   const [audioEnabled, setAudioEnabled] = useState(true);
-  const withAudio = !isWatch && audioEnabled;
+  const withAudio = audioEnabled;
   const [durationKey, setDurationKey] = useState("open");
   const [customMinutes, setCustomMinutes] = useState("60");
   const [scheduled, setScheduled] = useState(false);
@@ -331,6 +554,7 @@ export function RecordingsPage() {
   const [fileOffset, setFileOffset] = useState(0);
   const [playName, setPlayName] = useState("");
   const [playError, setPlayError] = useState(false);
+  const videoRef = useRef<HTMLVideoElement>(null);
   const playOrigin = useRef<{ button: HTMLElement; main: HTMLElement | null; top: number } | null>(null);
   const fileListRef = useRef<HTMLUListElement | null>(null);
   const [pageSize, setPageSize] = useState(FILE_PAGE_SIZE);
@@ -865,12 +1089,10 @@ export function RecordingsPage() {
                       ) : null}
                       <Separator />
                       <RecordingChoice label="画质" options={QUALITY_OPTIONS} value={quality} onChange={setQuality} />
-                      {isWatch ? <FieldDescription>手表仅录制画面。</FieldDescription> : (
-                        <Field orientation="horizontal" className="min-h-10 justify-between">
-                          <FieldLabel htmlFor="record-audio">录制现场声音</FieldLabel>
-                          <Switch id="record-audio" checked={withAudio} onCheckedChange={setAudioEnabled} disabled={starting} />
-                        </Field>
-                      )}
+                      <Field orientation="horizontal" className="min-h-10 justify-between">
+                        <FieldLabel htmlFor="record-audio">录制现场声音（默认降噪）</FieldLabel>
+                        <Switch id="record-audio" checked={withAudio} onCheckedChange={setAudioEnabled} disabled={starting} />
+                      </Field>
                     </FieldGroup>
                   </fieldset>
                 </Panel>
@@ -937,20 +1159,23 @@ export function RecordingsPage() {
               <h2 id="recording-player-title" className="order-last w-full min-w-0 text-sm font-medium [overflow-wrap:anywhere] sm:order-none sm:w-auto sm:flex-1" title={playName}>
                 {playTitle}
               </h2>
-              <div className="ml-auto"><FileDownload name={playName} /></div>
+              <div className="ml-auto flex min-w-0 flex-wrap items-center justify-end gap-2">
+                {!playError ? <RecordingCaptions key={playName} name={playName} videoRef={videoRef} /> : null}
+                <FileDownload name={playName} />
+              </div>
             </div>
             {playError ? (
               <ErrorBlock message="无法播放此录像，请重试或下载后查看。" retryable onRetry={() => setPlayError(false)} />
             ) : (
-              <div className="relative min-w-0 overflow-hidden rounded-xl bg-black lg:min-h-0 lg:flex-1">
-                <video
-                  key={playName}
-                  src={`/api/v1/dss/record/files/${encodeURIComponent(playName)}/play`}
-                  controls autoPlay playsInline muted={isWatch} onError={() => setPlayError(true)}
-                  aria-label={playTitle}
-                  className="block max-h-[60vh] w-full object-contain lg:absolute lg:inset-0 lg:h-full lg:max-h-none"
-                />
-              </div>
+              <RecordingPlayback
+                key={playName}
+                name={playName}
+                title={playTitle}
+                src={`/api/v1/dss/record/files/${encodeURIComponent(playName)}/play`}
+                isWatch={isWatch}
+                videoRef={videoRef}
+                onError={() => setPlayError(true)}
+              />
             )}
           </section>
         ) : null}

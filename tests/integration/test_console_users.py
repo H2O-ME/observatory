@@ -105,6 +105,11 @@ def test_user_grants_and_isolation(tmp_path: Path, monkeypatch) -> None:
             assert viewer.post("/api/v1/devices/OBS-X/commands", headers=vh, json={"type": "exec"}).status_code == 403
             assert viewer.patch("/api/v1/settings", headers=vh, json={}).status_code == 403
 
+            # Playback subtitles use the same read grant as the MP4; a missing file is not a denial.
+            captions_url = "/api/v1/dss/record/files/2026-01-01_12-00-00_1-101.mp4/captions"
+            assert viewer.get(captions_url, headers=vh, params={"start_s": 520}).status_code == 410
+            assert viewer.get(captions_url, headers=vh, params={"start_s": -1}).status_code == 422
+
             # DSS recording control & file delete are granted with dss; WebDAV config stays admin-only.
             class _FakeRecMgr:
                 def start(
@@ -146,6 +151,7 @@ def test_user_grants_and_isolation(tmp_path: Path, monkeypatch) -> None:
                 ).status_code == 403
                 assert nodss_client.post("/api/v1/dss/record/stop?cid=1000043$1$0$0", headers=ndh).status_code == 403
                 assert nodss_client.delete("/api/v1/dss/record/files/a.mp4", headers=ndh).status_code == 403
+                assert nodss_client.get(captions_url, headers=ndh, params={"start_s": 520}).status_code == 403
             admin.delete(f"/api/v1/users/{no_dss_user['id']}", headers=admin_headers)
 
             # Wrong-password login for sub-user is rejected; unauthenticated /users CRUD cannot be done by sub-user.

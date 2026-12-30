@@ -19,6 +19,7 @@ pyjwt>=2.10,<3.0
 pyotp>=2.9,<3.0
 python-multipart>=0.0.20,<1.0
 httpx>=0.28,<1.0
-# Live Chinese ASR for DSS captions (model stored under /data/models; recognizers
-# only run while a viewer has captions enabled).
-vosk>=0.3.45,<0.4
+# Live Chinese ASR for DSS captions (SenseVoice int8 via sherpa-onnx; model stored
+# under /data/models; recognizers only run while a viewer has captions enabled).
+sherpa-onnx>=2.0,<3.0
+numpy>=2.0,<3.0

@@ -804,6 +804,10 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         from .console.dss import start_background_recorder
 
         start_background_recorder(settings)
+    with contextlib.suppress(Exception):
+        from .console.dss_captions import prewarm_model
+
+        await prewarm_model(app)
     task = asyncio.create_task(_housekeeping(app), name="observatory-housekeeping")
     log_event(
         log,

@@ -1196,9 +1196,9 @@ class StreamHub:
                         "-rtsp_transport",
                         "tcp",
                         "-analyzeduration",
-                        "500000",
+                        "300000",
                         "-probesize",
-                        "524288",
+                        "131072",
                         "-an",
                         "-i",
                         url,
@@ -1206,11 +1206,15 @@ class StreamHub:
                         "0:v:0",
                         "-an",
                         "-vf",
-                        f"fps={fps},scale={w}:-2",
-                        "-f",
+                        f"fps={fps},scale={w}:-2:flags=fast_bilinear",
+                        "-c:v",
                         "mjpeg",
                         "-q:v",
-                        "9",
+                        "7",
+                        "-f",
+                        "mjpeg",
+                        "-flush_packets",
+                        "1",
                         "pipe:1",
                     ]
                 cmd = [str(a) for a in cmd]
@@ -1615,6 +1619,10 @@ async def close_dss(app: Any) -> None:
     from .dss_record import manager as rec_mgr  # noqa: PLC0415
 
     with contextlib.suppress(Exception):
+        from .dss_record_captions import recording_captions
+
+        await recording_captions.close()
+    with contextlib.suppress(Exception):
         from .dss_captions import close_captions
 
         await close_captions()
@@ -1745,10 +1753,14 @@ async def _authorize_dss_ws(websocket: WebSocket) -> bool:
     settings = websocket.app.state.settings
     token = websocket.cookies.get(SESSION_COOKIE) or ""
     if not token:
-        # Fallback to header for non-cookie clients.
+        # Fallback to header for non-cookie clients, or ?token= when a browser
+        # WebView drops cross-path/SameSite cookies during the WS handshake.
         auth = websocket.headers.get("authorization", "")
         if auth.lower().startswith("bearer "):
             token = auth[7:].strip()
+        elif isinstance(websocket.query_params, dict) or hasattr(websocket, "query_params"):
+            with contextlib.suppress(Exception):
+                token = websocket.query_params.get("token", "")
     payload, _ = evaluate_session(
         token,
         secret_key=settings.secret_key,
@@ -1780,14 +1792,137 @@ async def _authorize_dss_ws(websocket: WebSocket) -> bool:
     return True
 
 
+AUDIO_ENHANCE_FILTER = "highpass=f=120,afftdn=nr=12:nf=-30,lowpass=f=7600"
+
+
+async def _send_audio_enhanced(websocket: WebSocket, queue: asyncio.Queue[bytes]) -> None:
+    """Push listening-enhanced PCM (ffmpeg afftdn chain) from raw AudioHub chunks.
+
+    One single-threaded ffmpeg process per enhanced listener. Never used for ASR
+    captions: they keep consuming the raw AudioHub branch directly.
+    """
+    ffmpeg = shutil.which("ffmpeg") or "ffmpeg"
+    cmd = [
+        ffmpeg,
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-threads",
+        "1",
+        "-filter_threads",
+        "1",
+        "-probesize",
+        "32",
+        "-analyzeduration",
+        "0",
+        "-f",
+        "s16le",
+        "-ar",
+        str(AUDIO_PCM_RATE),
+        "-ac",
+        "1",
+        "-i",
+        "pipe:0",
+        "-af",
+        AUDIO_ENHANCE_FILTER,
+        "-flush_packets",
+        "1",
+        "-f",
+        "s16le",
+        "-ar",
+        str(AUDIO_PCM_RATE),
+        "-ac",
+        "1",
+        "pipe:1",
+    ]
+    proc = await asyncio.create_subprocess_exec(
+        *cmd,
+        stdin=asyncio.subprocess.PIPE,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        limit=1024 * 1024,
+    )
+    assert proc.stdin is not None and proc.stdout is not None
+
+    async def feed() -> None:
+        silent_since: float | None = None
+        silent_reported = False
+        while True:
+            try:
+                data = await asyncio.wait_for(queue.get(), timeout=AUDIO_IDLE_READ_TIMEOUT_S)
+            except TimeoutError:
+                data = b""
+            now = time.monotonic()
+            if not data:
+                if silent_since is None:
+                    silent_since = now
+                quiet_for = now - silent_since
+                if quiet_for >= 12.0 and not silent_reported:
+                    silent_reported = True
+                    with contextlib.suppress(Exception):
+                        await websocket.send_json({"type": "status", "state": "silent"})
+                if quiet_for >= 70.0:
+                    with contextlib.suppress(Exception):
+                        await websocket.send_json({"type": "status", "state": "unavailable"})
+                        await websocket.close(code=1000)
+                    return
+                continue
+            silent_since = None
+            silent_reported = False
+            try:
+                proc.stdin.write(data)
+                await proc.stdin.drain()
+            except (BrokenPipeError, ConnectionResetError):
+                return
+
+    async def forward() -> None:
+        carry = b""
+        while True:
+            chunk = await proc.stdout.read(3200)
+            if not chunk:
+                return
+            chunk = carry + chunk
+            aligned = len(chunk) - len(chunk) % 2
+            carry = chunk[aligned:]
+            if aligned:
+                await websocket.send_bytes(chunk[:aligned])
+
+    feed_task: asyncio.Task[None] | None = None
+    fwd_task: asyncio.Task[None] | None = None
+    try:
+        await websocket.send_json({"type": "init", "format": "pcm_s16le", "sampleRate": AUDIO_PCM_RATE})
+        feed_task = asyncio.create_task(feed())
+        fwd_task = asyncio.create_task(forward())
+        done, _ = await asyncio.wait({feed_task, fwd_task}, return_when=asyncio.FIRST_COMPLETED)
+        for t in done:
+            await t
+    finally:
+        tasks = [t for t in (feed_task, fwd_task) if t is not None]
+        for t in tasks:
+            if not t.done():
+                t.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        with contextlib.suppress(Exception):
+            proc.stdin.close()
+        if proc.returncode is None:
+            with contextlib.suppress(ProcessLookupError):
+                proc.kill()
+            with contextlib.suppress(Exception):
+                await asyncio.wait_for(proc.wait(), timeout=3.0)
+
+
 @ws_router.websocket("/ws-audio/{cid}")
-async def dss_audio_ws(websocket: WebSocket, cid: str) -> None:
-    """Live audio push: PCM s16le 16 kHz mono binary frames, independent of video."""
+async def dss_audio_ws(websocket: WebSocket, cid: str, enhance: int = 0) -> None:
+    """Live audio push: PCM s16le 16 kHz mono binary frames, independent of video.
+
+    ``enhance=1`` pipes the stream through the server-side listening cleanup
+    chain (highpass + afftdn spectral denoise + lowpass). Captions always use raw.
+    """
 
     settings = websocket.app.state.settings
     if not await _authorize_dss_ws(websocket):
         return
-    if not CHANNEL_ID_RE.match(cid):
+    if not CHANNEL_ID_RE.match(cid) or enhance not in (0, 1):
         await websocket.close(code=4400)
         return
 
@@ -1825,7 +1960,7 @@ async def dss_audio_ws(websocket: WebSocket, cid: str) -> None:
             silent_reported = False
             await websocket.send_bytes(data)
 
-    task = asyncio.create_task(sender())
+    task = asyncio.create_task(_send_audio_enhanced(websocket, queue) if enhance else sender())
     recv_task: asyncio.Task[Any] | None = None
     try:
         while not task.done():
@@ -1833,9 +1968,10 @@ async def dss_audio_ws(websocket: WebSocket, cid: str) -> None:
                 recv_task = asyncio.create_task(websocket.receive_text())
             done, _ = await asyncio.wait({task, recv_task}, return_when=asyncio.FIRST_COMPLETED)
             if task in done:
-                # Retrieve sender exception so asyncio never logs "Task exception was never retrieved".
-                with contextlib.suppress(asyncio.CancelledError, Exception):
-                    task.exception()
+                if not task.cancelled() and task.exception() is not None:
+                    log.warning("dss audio sender failed cid=%s enhance=%s: %s", cid, enhance, task.exception())
+                with contextlib.suppress(Exception):
+                    await websocket.send_json({"type": "status", "state": "unavailable"})
                 if recv_task in done and not recv_task.cancelled():
                     with contextlib.suppress(asyncio.CancelledError, Exception):
                         recv_task.exception()
@@ -1855,7 +1991,11 @@ async def dss_audio_ws(websocket: WebSocket, cid: str) -> None:
             tasks_to_reap.append(recv_task)
         task.cancel()
         await asyncio.gather(*tasks_to_reap, return_exceptions=True)
-        await hub.remove_subscriber(queue)
+        try:
+            await hub.remove_subscriber(queue)
+        finally:
+            with contextlib.suppress(Exception):
+                await websocket.close(code=1000)
 
 
 @ws_router.websocket("/ws/{cid}")
@@ -2122,6 +2262,16 @@ def _stream_file_range(path: Path, request: Request, download: bool, filename: s
     if status == 206 and length > 0:
         headers["Content-Range"] = f"bytes {start}-{end}/{size}"
     return StreamingResponse(iter_chunks(), status_code=status, headers=headers)
+
+
+@router.get("/record/files/{name}/captions")
+async def dss_record_captions(
+    name: str, request: Request, response: Response, start_s: float = Query(ge=0, le=86400, allow_inf_nan=False)
+) -> dict[str, Any]:
+    from .dss_record_captions import recording_captions
+
+    response.headers["Cache-Control"] = "private, no-store"
+    return await recording_captions.window(_ensure_recorder(request), name, start_s, request)
 
 
 @router.get("/record/files/{name}/play")

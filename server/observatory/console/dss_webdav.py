@@ -392,8 +392,13 @@ class WebDavStorage:
         # Follow up to 3 redirects, validating each target against SSRF rules and
         # dropping Basic credentials once redirected to another host.
         for _hop in range(4):
-            req = client.build_request("GET", url, headers=req_headers)
-            resp = await client.send(req, stream=True)
+            try:
+                req = client.build_request("GET", url, headers=req_headers)
+                resp = await client.send(req, stream=True)
+            except (Exception, asyncio.CancelledError):
+                # Seeking or closing playback can cancel before the body generator exists.
+                await client.aclose()
+                raise
             if resp.status_code in (301, 302, 303, 307, 308):
                 loc = resp.headers.get("location") or ""
                 await resp.aclose()

@@ -15,6 +15,7 @@ import { Card, CardContent } from "@/components/ui/card";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { supportsDssMse, useDssVideo, type DssMode as Mode, type DssQuality as Quality } from "@/hooks/use-dss-playback";
 import { useViewport } from "@/hooks/use-viewport";
+import { readToken } from "@/lib/api";
 import { FLOOR_LABELS, SEGMENTS, buildFloorGroups, locateCamera, shortCamName, naturalCompare } from "@/lib/dss-campus";
 import { cn } from "@/lib/utils";
 
@@ -88,8 +89,10 @@ export function DssPage() {
   const [activeId, setActiveId] = useState<string | null>(null);
   const [lastViewedId, setLastViewedId] = useState<string | null>(null);
   const [quality, setQuality] = useState<Quality>(() => (isWatch ? "low" : "mid"));
+  // Let watches with MediaSource use low-latency fMP4 too; they can still switch
+  // to MJPEG (compatible mode), which now also mounts the independent audio control.
   const [preferredMode, setMode] = useState<Mode>(() => supportsDssMse() ? "hd-low" : "mjpeg");
-  const mode = isWatch ? "mjpeg" : preferredMode;
+  const mode = preferredMode;
   const [viewMode, setViewMode] = useState<CampusViewMode>(() => defaultCampusView(isWatch));
   const [selectedSeg, setSelectedSeg] = useState<number | null>(null);
   const [selectedFloor, setSelectedFloor] = useState<number | null>(null);
@@ -336,6 +339,7 @@ function StreamViewer({
   const [fs, setFs] = useState(false);
   const [fallbackFs, setFallbackFs] = useState(false);
   const [captionOn, setCaptionOn] = useState(false);
+  const [soundOn, setSoundOn] = useState(false);
   const [captionText, setCaptionText] = useState("");
   const [captionStatus, setCaptionStatus] = useState<string>("");
   const captionWsRef = useRef<WebSocket | null>(null);
@@ -477,7 +481,7 @@ function StreamViewer({
     };
   }, [fallbackFs]);
 
-  // Live captions via /api/v1/dss/ws-captions/{cid} (server Vosk ASR).
+  // Live captions via /api/v1/dss/ws-captions/{cid} (server streaming ASR).
   useEffect(() => {
     if (!captionOn) {
       setCaptionText("");
@@ -489,27 +493,50 @@ function StreamViewer({
     let ws: WebSocket | null = null;
     let retryTimer = 0;
     let retry = 0;
+    let tokenFallback = false;
+    let finalTimer = 0;
     setCaptionStatus("字幕接入中…");
     const connect = () => {
-      ws = new WebSocket(`${proto}//${window.location.host}/api/v1/dss/ws-captions/${encodeURIComponent(cam.id)}`);
+      const tk = tokenFallback ? readToken() : "";
+      const qs = tk ? `?token=${encodeURIComponent(tk)}` : "";
+      ws = new WebSocket(`${proto}//${window.location.host}/api/v1/dss/ws-captions/${encodeURIComponent(cam.id)}${qs}`);
       captionWsRef.current = ws;
       ws.onopen = () => { retry = 0; };
       ws.onmessage = (ev) => {
         try {
           const msg = JSON.parse(String(ev.data)) as { type?: string; text?: string; state?: string };
-          if (msg.type === "partial" || msg.type === "final") {
+          if (msg.type === "partial") {
+            window.clearTimeout(finalTimer);
             setCaptionText(String(msg.text || ""));
             setCaptionStatus("");
+          } else if (msg.type === "final") {
+            setCaptionText(String(msg.text || ""));
+            setCaptionStatus("");
+            // Keep the last final sentence readable on small screens until new speech.
+            window.clearTimeout(finalTimer);
           } else if (msg.type === "status") {
-            setCaptionStatus(msg.state === "ready" ? "" : msg.state === "model_error" ? "字幕模型不可用" : "语音识别准备中…");
+            if (msg.state === "ready") {
+              setCaptionStatus((prev) =>
+                prev === "字幕接入中…" || prev === "语音识别准备中…" || prev === "字幕重连中…" ? "" : prev,
+              );
+            } else if (msg.state === "model_error") {
+              setCaptionStatus("字幕模型不可用");
+            } else {
+              setCaptionStatus("语音识别准备中…");
+            }
           }
         } catch { /* ignore */ }
       };
-      ws.onclose = () => {
+      ws.onclose = (ev) => {
         if (closed) return;
+        if (ev.code === 4401 && !tokenFallback && readToken()) {
+          tokenFallback = true;
+          retryTimer = window.setTimeout(connect, 300);
+          return;
+        }
         retry += 1;
         if (retry > 6) {
-          setCaptionStatus("字幕连接中断");
+          setCaptionStatus("字幕连接中断，可点字幕键重试");
           return;
         }
         setCaptionStatus("字幕重连中…");
@@ -520,6 +547,7 @@ function StreamViewer({
     return () => {
       closed = true;
       window.clearTimeout(retryTimer);
+      window.clearTimeout(finalTimer);
       if (ws) {
         ws.onclose = null;
         try { ws.close(); } catch { /* ignore */ }
@@ -561,8 +589,8 @@ function StreamViewer({
       window.clearInterval(timer);
     }, 400);
     const watchdog = window.setTimeout(() => {
-      if (!imgRef.current?.naturalWidth) setImageNotice("暂未收到画面，可手动重连");
-    }, 10000);
+      if (!imgRef.current?.naturalWidth) setImageNotice("画面仍在加载，点重连可立即重试");
+    }, 22000);
     return () => {
       window.clearInterval(timer);
       window.clearTimeout(watchdog);
@@ -593,15 +621,21 @@ function StreamViewer({
     };
   }, [isOverlay]);
 
-  const captionOverlay = captionOn && (captionText || captionStatus) ? (
-    <div className="pointer-events-none absolute inset-x-0 bottom-3 flex justify-center px-4">
-      <span className="max-w-3xl rounded-md bg-black/85 px-3 py-1.5 text-center text-sm leading-relaxed text-white shadow">
-        {captionStatus && !captionText ? captionStatus : captionText}
-      </span>
+  const captionOverlay = captionOn ? (
+    <div className="pointer-events-none absolute inset-x-0 bottom-2 z-10 flex justify-center px-2 sm:bottom-3">
+      {captionText || captionStatus ? (
+        <span className="max-w-full rounded-md border border-white/15 bg-black px-2.5 py-1 text-center text-sm font-medium leading-snug text-white shadow sm:max-w-3xl sm:px-3 sm:py-1.5 sm:text-base">
+          {captionStatus || captionText}
+        </span>
+      ) : (
+        <span className="rounded bg-black px-2 py-0.5 text-xs text-white/90">字幕已开启 · 有讲话时显示</span>
+      )}
     </div>
   ) : null;
 
-  const qualityControl = (
+  const darkChip = "border-white/25 bg-[#27272a] text-white hover:bg-[#3f3f46] hover:text-white";
+
+  const qualityControl = (dark = false) => (
     <ToggleGroup
       aria-label="画质"
       value={[quality]}
@@ -609,27 +643,41 @@ function StreamViewer({
         const v = vals[0];
         if (v === "low" || v === "mid" || v === "hd") onQualityChange(v);
       }}
-      className="h-8 shrink-0"
+      className={cn("h-8 shrink-0", dark && "bg-[#27272a]")}
     >
       {PRESETS.map((p) => (
-        <ToggleGroupItem key={p.key} value={p.key} className="h-6 px-2 text-xs">{p.label}</ToggleGroupItem>
+        <ToggleGroupItem
+          key={p.key}
+          value={p.key}
+          className={cn("h-6 px-2 text-xs", dark && "text-white/80 aria-pressed:border-white/40 aria-pressed:bg-[#52525b] aria-pressed:text-white")}
+        >
+          {p.label}
+        </ToggleGroupItem>
       ))}
     </ToggleGroup>
   );
 
-  const zoomControls = (
+  const zoomControls = (dark = false) => (
     <div className="flex items-center gap-0.5">
-      <Button variant="ghost" size="icon-sm" aria-label="缩小" title="缩小" onClick={() => apply(scale / 1.5, tx / 1.5, ty / 1.5)}><Minus /></Button>
-      <Button variant="ghost" size="sm" aria-label="复位缩放" title="复位缩放" className="tnum px-1.5" onClick={() => apply(1, 0, 0)}>{scale.toFixed(1)}×</Button>
-      <Button variant="ghost" size="icon-sm" aria-label="放大" title="放大" onClick={() => apply(scale * 1.5, tx, ty)}><Plus /></Button>
+      <Button variant="ghost" size="icon-sm" aria-label="缩小" title="缩小" onClick={() => apply(scale / 1.5, tx / 1.5, ty / 1.5)} className={dark ? darkChip : undefined}><Minus /></Button>
+      <Button variant="ghost" size="sm" aria-label="复位缩放" title="复位缩放" className={cn("tnum px-1.5", dark && darkChip)} onClick={() => apply(1, 0, 0)}>{scale.toFixed(1)}×</Button>
+      <Button variant="ghost" size="icon-sm" aria-label="放大" title="放大" onClick={() => apply(scale * 1.5, tx, ty)} className={dark ? darkChip : undefined}><Plus /></Button>
     </div>
   );
 
   const mediaSurface = (
     <div
       ref={wrapRef}
-      className="relative min-h-0 w-full flex-1 overflow-hidden bg-black select-none"
-      style={{ touchAction: isWatch && !isOverlay ? "pan-y pinch-zoom" : "none", aspectRatio: !desktop && !isOverlay ? "16 / 9" : undefined, flex: !desktop && !isOverlay ? "0 0 auto" : undefined }}
+      className={cn(
+        "relative overflow-hidden bg-black select-none",
+        isOverlay ? "h-full w-full flex-1" : desktop ? "min-h-0 w-full flex-1" : "ratio-16-9 w-full shrink-0",
+      )}
+      style={{
+        touchAction: isWatch && !isOverlay ? "pan-y pinch-zoom" : "none",
+        aspectRatio: !isOverlay ? "16 / 9" : undefined,
+        height: !isOverlay && !desktop ? undefined : isOverlay ? "100%" : undefined,
+        maxHeight: !isOverlay && isWatch ? "172px" : undefined,
+      }}
     >
       {useVideo ? (
         <video
@@ -672,18 +720,18 @@ function StreamViewer({
     </div>
   );
 
-  const siblingStrip = siblings.length > 1 && onSelectSibling ? (
+  const renderSiblingStrip = (dark = false) => siblings.length > 1 && onSelectSibling ? (
     <div className="scroll-x flex min-w-0 items-center gap-1" role="group" aria-label="同组通道">
       {siblings.map((c) => (
         <Button
           key={c.id}
           ref={c.id === cam.id ? selectedSibling : undefined}
-          variant={c.id === cam.id ? "secondary" : "ghost"}
+          variant={c.id === cam.id ? "default" : dark ? "outline" : "outline"}
           size="sm"
           aria-pressed={c.id === cam.id}
           onClick={() => onSelectSibling(c.id)}
           title={shortName(c)}
-          className="shrink-0"
+          className={cn("shrink-0", dark && (c.id === cam.id ? "border-white/50 bg-[#52525b] text-white hover:bg-[#52525b]" : darkChip))}
         >
           <span className="max-w-32 truncate">{shortName(c)}</span>
         </Button>
@@ -698,47 +746,50 @@ function StreamViewer({
       <div
         data-testid="dss-player-overlay"
         className="app-vh fixed top-0 right-0 bottom-0 left-0 z-50 flex w-full flex-col bg-black"
+        style={{ height: "100vh" }}
       >
-        <div className="flex shrink-0 flex-wrap items-center gap-2 bg-black px-3 py-2 text-white">
-          <Button variant="ghost" size="icon-sm" aria-label="退出全屏" title="退出全屏 (Esc)" onClick={() => setFallbackFs(false)} className="text-white hover:bg-white/15 hover:text-white">
+        <div className="flex shrink-0 flex-wrap items-center gap-2 bg-black px-2 py-1.5 text-white sm:px-3 sm:py-2">
+          <Button variant="ghost" size="icon-sm" aria-label="退出全屏" title="退出全屏 (Esc)" onClick={() => setFallbackFs(false)} className={cn(darkChip, "border-transparent bg-transparent")}>
             <X />
           </Button>
           <div className="min-w-0">
             <div className="truncate text-sm font-semibold">{shortName(cam)}</div>
             <div className="hidden truncate text-xs text-white/70 sm:block">{branchOf(cam)}</div>
           </div>
-          <div className="ml-auto flex flex-wrap items-center gap-2">
-            <div className="hidden sm:block">{qualityControl}</div>
+          <div className="ml-auto flex flex-wrap items-center gap-1.5 sm:gap-2">
+            <div className="hidden sm:block">{qualityControl(true)}</div>
             <Button
-              variant={captionOn ? "secondary" : "ghost"} size="sm"
+              variant={captionOn ? "default" : "outline"} size="sm"
               aria-pressed={captionOn}
+              aria-label={captionOn ? "关闭字幕" : "开启字幕"}
               onClick={() => setCaptionOn((v) => !v)}
               title="实时语音字幕"
-              className="text-white hover:bg-white/15 hover:text-white"
+              className={cn(captionOn ? "border-[#10b981] bg-[#064e3b] text-white hover:bg-[#065f46] hover:text-white" : darkChip, "px-2")}
             >
-              <Captions className="size-4" />
-              <span className="hidden md:inline">{captionOn ? "字幕开" : "字幕"}</span>
+              <Captions className="size-4 shrink-0" />
+              <span>{captionOn ? "字幕开" : "字幕"}</span>
             </Button>
-            {mode === "hd-low" ? <DssAudioControl camId={cam.id} active={true} overlay={true} /> : null}
-            <Button variant="ghost" size="icon-sm" aria-label="退出全屏" title="退出全屏" onClick={() => setFallbackFs(false)} className="text-white hover:bg-white/15 hover:text-white">
+            <DssAudioControl camId={cam.id} active={true} overlay={true} initialEnabled={soundOn} onEnabledChange={setSoundOn} />
+            <Button variant="ghost" size="icon-sm" aria-label="退出全屏" title="退出全屏" onClick={() => setFallbackFs(false)} className={cn(darkChip, "border-transparent bg-transparent")}>
               <Minimize />
             </Button>
           </div>
         </div>
 
-        <div className="min-h-0 flex-1">{mediaSurface}</div>
+        <div className="relative min-h-0 w-full flex-1 overflow-hidden">{mediaSurface}</div>
 
-        <div className="flex shrink-0 flex-wrap items-center gap-2 bg-black px-3 py-2 text-white">
-          <div className="sm:hidden">{qualityControl}</div>
-          {mode === "hd-low" ? null : null}
-          {siblingStrip ? <div className="min-w-0 flex-1 overflow-hidden">{siblingStrip}</div> : null}
-          <div className="ml-auto flex items-center gap-2">
-            <DssQuickRecordButton key={cam.id} cid={cam.id} isWatch={isWatch} />
-            {zoomControls}
-            <Button variant="ghost" size="icon-sm" aria-label="重连" title="重新连接" onClick={() => setNonce((n) => n + 1)} className="text-white hover:bg-white/15 hover:text-white">
-              <RefreshCw />
-            </Button>
+        <div className="flex shrink-0 flex-col gap-1.5 bg-black px-2 py-1.5 text-white sm:px-3 sm:py-2">
+          <div className="flex flex-wrap items-center gap-1.5">
+            <div className="sm:hidden">{qualityControl(true)}</div>
+            <div className="ml-auto flex flex-wrap items-center gap-1.5">
+              <DssQuickRecordButton key={cam.id} cid={cam.id} isWatch={isWatch} />
+              {zoomControls(true)}
+              <Button variant="ghost" size="icon-sm" aria-label="重连" title="重新连接" onClick={() => setNonce((n) => n + 1)} className={darkChip}>
+                <RefreshCw />
+              </Button>
+            </div>
           </div>
+          {renderSiblingStrip(true) ? <div className="w-full overflow-hidden">{renderSiblingStrip(true)}</div> : null}
         </div>
       </div>,
       document.body,
@@ -746,7 +797,7 @@ function StreamViewer({
   }
 
   return (
-    <Card size="sm" className="h-full min-h-0 gap-0 overflow-hidden py-0" data-testid="dss-player">
+    <Card size="sm" data-dss-player className="h-full min-h-0 gap-0 overflow-hidden py-0" data-testid="dss-player">
       <div ref={playerRef} className="flex min-w-0 items-center gap-2 border-b border-border px-2 py-1.5">
         <Button variant="ghost" size="icon-sm" onClick={onClose} aria-label="返回列表" title="返回列表">
           <ChevronLeft />
@@ -757,8 +808,8 @@ function StreamViewer({
         </div>
         <div className="ml-auto flex items-center gap-1">
           <Button
-            variant={captionOn ? "secondary" : "ghost"} size="icon-sm"
-            aria-label="字幕" title="实时语音字幕" aria-pressed={captionOn}
+            variant={captionOn ? "default" : "outline"} size="icon-sm"
+            aria-label={captionOn ? "关闭字幕" : "开启字幕"} title="实时语音字幕" aria-pressed={captionOn}
             onClick={() => setCaptionOn((v) => !v)}
           >
             <Captions />
@@ -771,29 +822,29 @@ function StreamViewer({
 
       {mediaSurface}
 
-      <div className="flex shrink-0 flex-wrap items-center gap-2 px-2 py-2">
-        {mode === "hd-low" ? <DssAudioControl camId={cam.id} active={true} overlay={false} /> : null}
+      <div className="flex shrink-0 flex-wrap items-center gap-1.5 px-2 py-1.5 sm:gap-2 sm:px-2 sm:py-2">
+        <DssAudioControl camId={cam.id} active={true} overlay={false} initialEnabled={soundOn} onEnabledChange={setSoundOn} />
         <DssQuickRecordButton key={cam.id} cid={cam.id} isWatch={isWatch} />
-        {qualityControl}
-        {!isWatch && supportsDssMse() ? (
+        {qualityControl()}
+        {supportsDssMse() ? (
           <Button
-            variant="ghost" size="sm" onClick={() => onModeChange(mode === "hd-low" ? "mjpeg" : "hd-low")}
-            title={mode === "hd-low" ? "切换到兼容模式（无声音）" : "切换到低延迟模式"}
+            variant="outline" size="sm" onClick={() => onModeChange(mode === "hd-low" ? "mjpeg" : "hd-low")}
+            title={mode === "hd-low" ? "切换到兼容模式（MJPEG 画面，仍可独立开声音）" : "切换到低延迟模式"}
+            className="px-2"
           >
-            {mode === "hd-low" ? "兼容模式" : "低延迟模式"}
+            {mode === "hd-low" ? "兼容模式" : "低延迟"}
           </Button>
         ) : null}
-        <div className="ml-auto flex items-center gap-1">
-          {zoomControls}
-          <Button variant="ghost" size="icon-sm" aria-label="重连" title="重新连接" onClick={() => setNonce((n) => n + 1)}><RefreshCw /></Button>
+        <div className="ml-auto flex items-center gap-0.5 sm:gap-1">
+          {zoomControls(false)}
+          <Button variant="outline" size="icon-sm" aria-label="重连" title="重新连接" onClick={() => setNonce((n) => n + 1)}><RefreshCw /></Button>
         </div>
       </div>
 
-      {siblingStrip ? (
-        <div className="border-t border-border px-2 py-1.5">
-          {siblingStrip}
-        </div>
-      ) : null}
+      {(() => {
+        const s = renderSiblingStrip(false);
+        return s ? <div className="border-t border-border px-2 py-1.5">{s}</div> : null;
+      })()}
       <CardContent className="hidden" />
     </Card>
   );

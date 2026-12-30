@@ -2,60 +2,15 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { Loader2, Sparkles, Volume2, VolumeX } from "lucide-react";
 
 import { Button } from "@/components/ui/button";
+import { readToken } from "@/lib/api";
 import { cn } from "@/lib/utils";
 
-/** WebAudio speech chain: rumble HPF -> presence EQ -> compressor (AGC) -> gain.
- * Uses only BiquadFilterNode/DynamicsCompressorNode/GainNode (Chromium 81 compatible,
- * no AudioWorklet). */
-interface SpeechChain {
-  input: GainNode;
-  hpf: BiquadFilterNode;
-  presence: BiquadFilterNode;
-  lpf: BiquadFilterNode;
-  comp: DynamicsCompressorNode;
-  agc: GainNode;
-  output: GainNode;
-}
-
-function buildSpeechChain(ctx: AudioContext): SpeechChain {
-  const input = ctx.createGain();
-  const hpf = ctx.createBiquadFilter();
-  hpf.type = "highpass";
-  hpf.frequency.value = 110; // cut fan/AC rumble below 110Hz
-  hpf.Q.value = 0.7;
-
-  const presence = ctx.createBiquadFilter();
-  presence.type = "peaking";
-  presence.frequency.value = 2800; // speech intelligibility band
-  presence.Q.value = 1.0;
-  presence.gain.value = 3.5;
-
-  const lpf = ctx.createBiquadFilter();
-  lpf.type = "lowpass";
-  lpf.frequency.value = 6500; // suppress hiss above speech band
-  lpf.Q.value = 0.7;
-
-  const comp = ctx.createDynamicsCompressor();
-  comp.threshold.value = -30;
-  comp.knee.value = 18;
-  comp.ratio.value = 5;
-  comp.attack.value = 0.008;
-  comp.release.value = 0.18;
-
-  const agc = ctx.createGain();
-  agc.gain.value = 2.2; // make quiet speech clearly audible; compressor caps peaks
-
-  const output = ctx.createGain();
-  output.gain.value = 1.0;
-
-  input.connect(hpf);
-  hpf.connect(presence);
-  presence.connect(lpf);
-  lpf.connect(comp);
-  comp.connect(agc);
-  agc.connect(output);
-  return { input, hpf, presence, lpf, comp, agc, output };
-}
+/** Listening audio is raw PCM s16le 16kHz mono from /api/v1/dss/ws-audio/{cid}.
+ * "降噪增强" switches to the server-side ffmpeg branch (?enhance=1: highpass +
+ * afftdn spectral denoise + lowpass) instead of filtering in the browser; ASR
+ * captions always consume the raw branch. Measured on real classroom audio:
+ * browser-side compressor/AGC crushed speech and raised the noise floor, while
+ * afftdn lowered the floor ~9dB without touching speech. */
 
 type AudioState = "off" | "connecting" | "live" | "quiet" | "unavailable";
 
@@ -66,17 +21,33 @@ const BAR_ACTIVE = "#10b981";
 const BAR_LOUD = "#f59e0b";
 const BAR_IDLE_BG = "rgba(113, 113, 122, 0.25)";
 
+/** Level thresholds for the live/quiet indicator (normalized RMS 0..1). */
+const SIGNAL_THRESHOLD = 0.0055;
+/** Keep the "现场有声" state briefly across short pauses so the label does not
+ * flicker back and forth during normal speech. */
+const SIGNAL_HOLD_MS = 2500;
+
 export function DssAudioControl({
   camId,
   active,
   overlay = false,
+  initialEnabled = false,
+  onEnabledChange,
 }: {
   camId: string;
   active: boolean;
   overlay?: boolean;
+  initialEnabled?: boolean;
+  onEnabledChange?: (on: boolean) => void;
 }) {
-  const [enabled, setEnabled] = useState(false);
+  const [enabled, setEnabled] = useState(initialEnabled);
   const [enhance, setEnhance] = useState(true);
+  const onEnabledChangeRef = useRef(onEnabledChange);
+  onEnabledChangeRef.current = onEnabledChange;
+  const reportEnabled = useCallback((on: boolean) => {
+    setEnabled(on);
+    onEnabledChangeRef.current?.(on);
+  }, []);
   const [state, setState] = useState<AudioState>("off");
   const [levels, setLevels] = useState<number[]>(() => new Array(BARS).fill(8));
   const [peakDb, setPeakDb] = useState<number | null>(null);
@@ -85,7 +56,6 @@ export function DssAudioControl({
   const ctxRef = useRef<AudioContext | null>(null);
   const gainRef = useRef<GainNode | null>(null);
   const analyserRef = useRef<AnalyserNode | null>(null);
-  const chainRef = useRef<SpeechChain | null>(null);
   const enhRef = useRef(true);
   enhRef.current = enhance;
   const ringNodeRef = useRef<AudioBufferSourceNode | null>(null);
@@ -99,6 +69,8 @@ export function DssAudioControl({
   const userWantsSoundRef = useRef(false);
   const gotAudioFrameRef = useRef(false);
   const lastSignalTimeRef = useRef<number>(0);
+  const emaRmsRef = useRef(0);
+  const tokenFallbackRef = useRef(false);
 
   const stopAudio = useCallback(() => {
     activePlaybackRef.current = false;
@@ -136,7 +108,6 @@ export function DssAudioControl({
     }
     ringBufRef.current = null;
     ringLenRef.current = 0;
-    chainRef.current = null;
     for (const ref of [gainRef, analyserRef]) {
       if (ref.current) {
         try {
@@ -158,18 +129,20 @@ export function DssAudioControl({
     gotAudioFrameRef.current = false;
     lastSignalTimeRef.current = 0;
     writtenTotalRef.current = 0;
+    emaRmsRef.current = 0;
   }, []);
 
   // Reset only when switching camera or mode (NOT on window blur/visibility change).
+  const resumeOnMountRef = useRef(initialEnabled);
   useEffect(() => {
     stopAudio();
     userWantsSoundRef.current = false;
-    setEnabled(false);
+    reportEnabled(false);
     setState("off");
     setPeakDb(null);
     setLevels(new Array(BARS).fill(8));
     return () => stopAudio();
-  }, [camId, active, stopAudio]);
+  }, [camId, active, stopAudio, reportEnabled]);
 
   // Keep AudioContext running when tab becomes visible again (some mobile browsers suspend it).
   useEffect(() => {
@@ -211,18 +184,26 @@ export function DssAudioControl({
           let sq = 0;
           for (let i = 0; i < timeBuf.length; i++) sq += timeBuf[i] * timeBuf[i];
           const rms = Math.sqrt(sq / timeBuf.length);
+          // Smooth RMS: fast attack, slow release. Prevents the live/quiet label
+          // from flapping while background noise hovers around the threshold.
+          const prevEma = emaRmsRef.current;
+          const ema = rms > prevEma ? prevEma * 0.35 + rms * 0.65 : prevEma * 0.82 + rms * 0.18;
+          emaRmsRef.current = ema;
           const isPlaying = activePlaybackRef.current && ctxRef.current?.state === "running";
-          const hasSignal = Boolean(isPlaying && rms > 0.004);
+          const hasSignal = Boolean(isPlaying && ema > SIGNAL_THRESHOLD);
           if (hasSignal) lastSignalTimeRef.current = now;
+          const sinceSignal = lastSignalTimeRef.current > 0 ? now - lastSignalTimeRef.current : Infinity;
+          const live = hasSignal || Boolean(isPlaying && sinceSignal < SIGNAL_HOLD_MS);
           setLevels(next);
-          setPeakDb(
-            hasSignal ? Math.max(-60, Math.min(0, Math.round(20 * Math.log10(Math.max(rms, 0.001))))) : null,
-          );
+          if (hasSignal) {
+            setPeakDb(Math.max(-60, Math.min(0, Math.round(20 * Math.log10(Math.max(rms, 0.001))))));
+          } else if (!live) {
+            setPeakDb(null);
+          }
           setState((s) => {
             if (s === "unavailable") return s;
-            if (hasSignal || (isPlaying && now - lastSignalTimeRef.current < 1200)) return "live";
-            if (gotAudioFrameRef.current && now - lastSignalTimeRef.current > 900) return "quiet";
-            if (lastSignalTimeRef.current > 0) return "quiet";
+            if (live) return "live";
+            if (gotAudioFrameRef.current || lastSignalTimeRef.current > 0) return "quiet";
             return s;
           });
         }
@@ -256,7 +237,7 @@ export function DssAudioControl({
     const jitterSamples = Math.floor(0.14 * outSr);
     const maxLagSamples = Math.floor(1.0 * outSr);
 
-    if (lagSamples < Math.floor(0.03 * outSr) || lagSamples > maxLagSamples || lagSamples < 0) {
+    if (lagSamples < 0 || lagSamples > maxLagSamples) {
       // On any underrun (network stall / reconnect gap) or burst backlog, wipe the ENTIRE
       // ring buffer so the read head can NEVER hit stale audio written one ring-wrap ago
       // (which caused repeating audio segments and jumping dB bars).
@@ -297,7 +278,7 @@ export function DssAudioControl({
   const startSound = useCallback(() => {
     stopAudio();
     userWantsSoundRef.current = true;
-    setEnabled(true);
+    reportEnabled(true);
     setState("connecting");
     setPeakDb(null);
 
@@ -307,7 +288,7 @@ export function DssAudioControl({
         (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
       if (!Ctor) {
         setState("unavailable");
-        setEnabled(false);
+        reportEnabled(false);
         return;
       }
       const ctx = new Ctor();
@@ -333,9 +314,6 @@ export function DssAudioControl({
       node.loopEnd = ringLen / sr;
       ringNodeRef.current = node;
 
-      const rawGain = ctx.createGain();
-      rawGain.gain.value = 1.0;
-      const chain = buildSpeechChain(ctx);
       const gain = ctx.createGain();
       gain.gain.value = 1.0;
       const analyser = ctx.createAnalyser();
@@ -343,23 +321,22 @@ export function DssAudioControl({
       analyser.smoothingTimeConstant = 0.6;
       gainRef.current = gain;
       analyserRef.current = analyser;
-      chainRef.current = chain;
 
-      node.connect(rawGain);
-      rawGain.connect(chain.input);
-      if (enhRef.current) {
-        chain.output.connect(gain);
-      } else {
-        rawGain.connect(gain);
-      }
+      node.connect(gain);
       gain.connect(analyser);
       analyser.connect(ctx.destination);
-      (chain as SpeechChain & { _raw?: GainNode })._raw = rawGain;
       node.start(t0Ref.current);
       activePlaybackRef.current = true;
 
       const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
-      const wsUrl = `${proto}//${window.location.host}/api/v1/dss/ws-audio/${encodeURIComponent(camId)}`;
+      const params: string[] = [];
+      if (enhRef.current) params.push("enhance=1");
+      if (tokenFallbackRef.current) {
+        const tk = readToken();
+        if (tk) params.push(`token=${encodeURIComponent(tk)}`);
+      }
+      const qs = params.length ? `?${params.join("&")}` : "";
+      const wsUrl = `${proto}//${window.location.host}/api/v1/dss/ws-audio/${encodeURIComponent(camId)}${qs}`;
       const ws = new WebSocket(wsUrl);
       ws.binaryType = "arraybuffer";
       wsRef.current = ws;
@@ -385,9 +362,18 @@ export function DssAudioControl({
         gotAudioFrameRef.current = true;
         writePcmIntoRing(ab);
       };
-      ws.onclose = () => {
+      ws.onclose = (ev) => {
         if (!userWantsSoundRef.current || wsRef.current !== ws) return;
         wsRef.current = null;
+        // Session cookie missing on WS handshake: retry once with bearer token query.
+        if (ev.code === 4401 && !tokenFallbackRef.current && readToken()) {
+          tokenFallbackRef.current = true;
+          reconnectTimerRef.current = window.setTimeout(() => {
+            reconnectTimerRef.current = undefined;
+            if (userWantsSoundRef.current) startSound();
+          }, 200);
+          return;
+        }
         setState("unavailable");
         retryRef.current += 1;
         if (retryRef.current <= 5) {
@@ -408,40 +394,42 @@ export function DssAudioControl({
     } catch {
       setState("unavailable");
     }
-  }, [camId, stopAudio, writePcmIntoRing]);
+  }, [camId, stopAudio, writePcmIntoRing, reportEnabled]);
+
+  // Re-mount from the fullscreen Portal swap resumes sound when it was already on.
+  useEffect(() => {
+    if (resumeOnMountRef.current) {
+      resumeOnMountRef.current = false;
+      startSound();
+    }
+  }, [startSound]);
 
   const toggle = useCallback(() => {
     if (enabled) {
       userWantsSoundRef.current = false;
+      tokenFallbackRef.current = false;
       stopAudio();
-      setEnabled(false);
+      reportEnabled(false);
       setState("off");
       setPeakDb(null);
       setLevels(new Array(BARS).fill(8));
     } else {
+      tokenFallbackRef.current = false;
       startSound();
     }
   }, [enabled, startSound, stopAudio]);
 
-  const toggleEnhance = useCallback((next: boolean) => {
-    setEnhance(next);
-    enhRef.current = next;
-    const ctx = ctxRef.current;
-    const chain = chainRef.current as (SpeechChain & { _raw?: GainNode }) | null;
-    const gain = gainRef.current;
-    if (!ctx || !chain || !gain || !chain._raw) return;
-    try {
-      chain.output.disconnect(gain);
-    } catch { /* not connected */ }
-    try {
-      chain._raw.disconnect(gain);
-    } catch { /* not connected */ }
-    if (next) {
-      chain.output.connect(gain);
-    } else {
-      chain._raw.connect(gain);
-    }
-  }, []);
+  const toggleEnhance = useCallback(
+    (next: boolean) => {
+      setEnhance(next);
+      enhRef.current = next;
+      if (enabled) {
+        // The enhanced/raw choice selects a different server stream: reopen it.
+        startSound();
+      }
+    },
+    [enabled, startSound],
+  );
 
   const label =
     !enabled
@@ -474,55 +462,80 @@ export function DssAudioControl({
               : label + "，点击关闭"
         }
         onClick={toggle}
-        className={cn("gap-1.5", enabled && !overlay && "bg-primary text-primary-foreground")}
+        className={cn(
+          "gap-1.5",
+          enabled && !overlay && "bg-primary text-primary-foreground",
+          overlay && !enabled && "border-white/25 bg-[#27272a] text-white hover:bg-[#3f3f46] hover:text-white",
+          overlay && enabled && "border-[#10b981] bg-[#064e3b] text-white hover:bg-[#065f46] hover:text-white",
+        )}
       >
-      {!enabled ? (
-        <VolumeX className="size-3.5 shrink-0" />
-      ) : state === "connecting" ? (
-        <Loader2 className="size-3.5 shrink-0 animate-spin" />
-      ) : (
-        <Volume2 className="size-3.5 shrink-0" style={isLive ? { color: BAR_ACTIVE } : undefined} />
-      )}
-      <span className="whitespace-nowrap">{label}</span>
-      <span className="flex h-4 items-end gap-[2px]" aria-hidden="true">
-        {levels.map((v, i) => {
-          const h = isLive ? v : enabled && state === "quiet" ? 15 : 12;
-          return (
-            <span
-              key={i}
-              data-bar={i}
-              className="block w-[3px] rounded-sm transition-all duration-75"
-              style={{
-                height: `${h}%`,
-                minHeight: "2px",
-                backgroundColor: !enabled
-                  ? BAR_IDLE_BG
-                  : state === "quiet"
-                    ? "rgba(113, 113, 122, 0.5)"
-                    : v > 78
-                      ? BAR_LOUD
-                      : BAR_ACTIVE,
-              }}
-            />
-          );
-        })}
-      </span>
-      {isLive && peakDb !== null ? (
-        <span className="hidden w-9 text-right text-[10px] tabular-nums opacity-75 md:inline">{peakDb}dB</span>
-      ) : null}
+        {!enabled ? (
+          <VolumeX className="size-3.5 shrink-0" />
+        ) : state === "connecting" ? (
+          <Loader2 className="size-3.5 shrink-0 animate-spin" />
+        ) : (
+          <Volume2 className="size-3.5 shrink-0" style={isLive ? { color: BAR_ACTIVE } : undefined} />
+        )}
+        {/* Fixed-width label keeps the button from resizing between 3/4-char states. */}
+        <span className="w-14 shrink-0 whitespace-nowrap text-left">{label}</span>
+        <span className="flex h-4 shrink-0 items-end gap-[2px]" aria-hidden="true">
+          {levels.map((v, i) => {
+            const h = isLive ? v : enabled && state === "quiet" ? 15 : 12;
+            return (
+              <span
+                key={i}
+                data-bar={i}
+                className="block w-[3px] rounded-sm transition-all duration-75"
+                style={{
+                  height: `${h}%`,
+                  minHeight: "2px",
+                  backgroundColor: !enabled
+                    ? BAR_IDLE_BG
+                    : state === "quiet"
+                      ? "rgba(113, 113, 122, 0.5)"
+                      : v > 78
+                        ? BAR_LOUD
+                        : BAR_ACTIVE,
+                }}
+              />
+            );
+          })}
+        </span>
+        {/* Reserve the dB slot at all times while enabled so live/quiet flips never resize. */}
+        {enabled ? (
+          <span
+            className={cn(
+              "hidden w-9 shrink-0 text-right text-[10px] tabular-nums opacity-75 md:inline-block",
+              (!isLive || peakDb === null) && "invisible",
+            )}
+            aria-hidden="true"
+          >
+            {peakDb === null ? "-00dB" : `${peakDb}dB`}
+          </span>
+        ) : null}
       </Button>
       {enabled ? (
         <Button
           type="button"
           size="sm"
-          variant={enhance ? "secondary" : "outline"}
+          variant={enhance ? "default" : "outline"}
           aria-pressed={enhance}
-          title="语音增强：去除低频环境噪音、提升人声清晰度并自动均衡音量"
+          aria-label={enhance ? "降噪增强已开启，点击关闭" : "降噪增强已关闭，点击开启"}
+          data-enhance={enhance ? "on" : "off"}
+          title={
+            enhance
+              ? "服务端降噪增强已开启（高通+频谱降噪+低通，仅影响试听；字幕始终使用原始音频），点击切回原声"
+              : "降噪增强已关闭：当前为原声，点击开启服务端降噪增强"
+          }
           onClick={() => toggleEnhance(!enhance)}
-          className="gap-1 px-2"
+          className={cn(
+            "gap-1 px-2",
+            overlay && enhance && "border-[#10b981] bg-[#064e3b] text-white hover:bg-[#065f46] hover:text-white",
+            overlay && !enhance && "border-white/25 bg-[#27272a] text-white hover:bg-[#3f3f46] hover:text-white",
+          )}
         >
-          <Sparkles className="size-3" />
-          <span className="hidden lg:inline">降噪增强</span>
+          <Sparkles className="size-3 shrink-0" />
+          <span className="whitespace-nowrap">{enhance ? "降噪开" : "降噪关"}</span>
         </Button>
       ) : null}
     </div>

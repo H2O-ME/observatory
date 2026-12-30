@@ -140,16 +140,12 @@ export function DssQuickRecordButton({ cid, isWatch }: { cid: string; isWatch: b
 
   // Independent recording parameters (persisted per browser, never tied to live quality).
   const [recQuality, setRecQuality] = useState<"720p" | "1080p">("720p");
-  const [withAudio, setWithAudio] = useState(() => !isWatch);
+  const [withAudio, setWithAudio] = useState(true);
   const [durationPreset, setDurationPreset] = useState<string>("unlimited");
   const [customMinutes, setCustomMinutes] = useState("15");
   const [schedule, setSchedule] = useState(false);
   const [startAtLocal, setStartAtLocal] = useState(datetimeLocalNow);
   const request = useRef<AbortController | null>(null);
-
-  useEffect(() => {
-    setWithAudio(!isWatch);
-  }, [isWatch]);
 
   const refresh = useCallback(async () => {
     if (request.current) return;
@@ -219,7 +215,7 @@ export function DssQuickRecordButton({ cid, isWatch }: { cid: string; isWatch: b
     return {
       cid,
       quality: recQuality,
-      with_audio: isWatch ? false : withAudio,
+      with_audio: withAudio,
       duration_s: effectiveDurationS,
       start_at_ms: startAtMs ?? null,
     };
@@ -239,7 +235,7 @@ export function DssQuickRecordButton({ cid, isWatch }: { cid: string; isWatch: b
         method: "POST",
         credentials: "include",
         headers: { "Content-Type": "application/json" },
-        body: stopping ? undefined : JSON.stringify(body ?? { cid, quality: "720p", with_audio: !isWatch }),
+        body: stopping ? undefined : JSON.stringify(body ?? { cid, quality: "720p", with_audio: true }),
       });
       const result = await r.json().catch(() => null);
       if (!r.ok || result?.data?.errors?.length) {
@@ -327,12 +323,11 @@ export function DssQuickRecordButton({ cid, isWatch }: { cid: string; isWatch: b
 
             <Field className="flex-row items-center justify-between gap-3">
               <FieldLabel htmlFor={`rec-audio-${cid}`} className="text-xs">
-                录制音频{isWatch ? "（手表默认关闭）" : ""}
+                录制音频（默认开启降噪）
               </FieldLabel>
               <Switch
                 id={`rec-audio-${cid}`}
-                checked={isWatch ? false : withAudio}
-                disabled={isWatch}
+                checked={withAudio}
                 onCheckedChange={(v) => setWithAudio(Boolean(v))}
               />
             </Field>
@@ -399,7 +394,7 @@ export function DssQuickRecordButton({ cid, isWatch }: { cid: string; isWatch: b
 
           <div className="mt-3 flex flex-wrap items-center justify-between gap-2 border-t border-border pt-3">
             <span className="min-w-0 text-xs text-muted-foreground">
-              {recQuality} · {!isWatch && withAudio ? "含音频" : "无音频"} · {durationLabel}
+              {recQuality} · {withAudio ? "含音频（降噪）" : "无音频"} · {durationLabel}
             </span>
             {task ? (
               <Button size="sm" variant="outline" disabled={busy} onClick={() => void submit("primary")}>

@@ -714,3 +714,27 @@
     animation-duration: 0.16s;
   }
 }
+
+/* Live player control bars: the global coarse-pointer 44px min-height squeezes
+   audio + record + quality + zoom into overlapping rows on 454px watch screens.
+   Unlayered + higher specificity so it wins over both button variants and the
+   coarse media rule, while keeping a comfortable >=32px tap row. */
+@media (max-width: 480px) and (max-height: 560px), (max-width: 340px) {
+  [data-dss-player],
+  [data-dss-player-overlay],
+  [data-rec-playback],
+  [data-dss-player-overlay] button,
+  [data-rec-playback] button {
+    --control-height: 2rem;
+  }
+}
+[data-dss-player] button:not([data-slot="switch"]),
+[data-dss-player] [role="button"]:not([data-slot="toggle-group-item"]),
+[data-dss-player] [data-slot="toggle-group-item"],
+[data-rec-playback] button:not([data-slot="switch"]),
+[data-dss-player-overlay] button:not([data-slot="switch"]) {
+  min-height: 30px;
+}
+[data-dss-player] [data-slot="toggle-group-item"] {
+  min-height: 24px;
+}
