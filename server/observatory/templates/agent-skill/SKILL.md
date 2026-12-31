@@ -55,7 +55,7 @@ OBS_ALLOW_HTTP=1      # 仅本地 http 调试；默认强制 https（Bearer 不�
 | 方法 路径 | 用途 |
 |---|---|
 | `POST /api/v1/devices/{uid}/commands` | 下发：`{"type":"…","payload":{…},"confirm":bool}` |
-| `GET /api/v1/devices/{uid}/commands/{id}?wait_s=60` | 查询回执；带 `wait_s`（0..240）时服务端等到终态再返回（**终态集合：ok/error/timeout/cancelled/failed/unconfirmed**） |
+| `GET /api/v1/devices/{uid}/commands/{id}?wait_s=60` | 查询回执；`wait_s` 为 query 参数（0..240 秒），服务端等到终态再返回（**终态集合：ok/error/timeout/cancelled/failed/unconfirmed**） |
 | `GET /api/v1/devices/{uid}/commands?limit=50` | 命令流水 |
 
 命令类型与 payload：
@@ -65,13 +65,16 @@ OBS_ALLOW_HTTP=1      # 仅本地 http 调试；默认强制 https（Bearer 不�
   stdout_truncated,stderr_truncated,duration_ms,timed_out}`；超时
   `ok=false, error_code="TIMEOUT"`，`result` 里带已捕获的部分输出。
   stdout 截断 256KB。锁屏/无人登录也可执行；设备低于 0.3.18 回 `UNSUPPORTED`。
-  - **免轮询同步等待**：`POST .../commands` 顶层带 `"wait_s": 60`（0..240 秒），服务端直接等终态再返回；
-    不带或超时未终态时返回当前状态，调用方可用 `GET .../commands/{id}?wait_s=60` 继续等服务端回执。
-  - **脚本下发防转义坑**：本地用 CLI 时优先用 `exec <设备> --ps "<PowerShell原文>" --yes` 或
-    `exec <设备> --file local.ps1 --yes`（自动 `-EncodedCommand`，超长自动暂存 `.ps1` 并在执行后自删）；
-    也可 `run <设备> local.ps1 --yes` 上传本地 `.ps1/.bat/.cmd` 执行后清理远端临时文件。
-  - **注意 `exec` 的承载 shell 是 `cmd.exe /c`**：内联写 `powershell -Command` 要整体加双引号、内部用单引号；
-    用 `--ps` 就完全不碰这层引号。
+  - **免轮询同步等待（wait_s）**：`POST .../commands` 在**顶层 body** 带 `"wait_s": 60`
+    （范围 0..240 秒，与 `type`/`payload`/`confirm` 同级，**不要塞进 `payload`**），
+    服务端直接等终态再返回；不带、传 0 或到期未终态时返回当前状态，调用方可用
+    `GET .../commands/{id}?wait_s=60`（**query 参数**，同样 0..240 秒）继续等服务端回执。
+  - **脚本下发防转义坑**：本地用 CLI 优先用 `obs.py exec <设备> --ps "<PowerShell原文>" --yes`
+    或 `obs.py exec <设备> --file local.ps1 --yes`（内部自动转码/暂存，超长自动暂存 `.ps1`
+    并在执行后自删）；也可 `obs.py run <设备> local.ps1 --yes` 上传本地 `.ps1/.bat/.cmd`
+    执行后清理远端临时文件。不要让用户在 `cmd` 引号里手工嵌套脚本。
+  - **注意 `exec` 的承载 shell 是 `cmd.exe /c`**：内联写 `powershell -Command` 要整体加双引号、
+    内部用单引号；用 `--ps` 就完全不碰这层引号。
 - `screenshot` / `collect_now` — 立即截屏（payload 留空）。
 - `sysinfo` — 系统信息快照。
 - `log_tail` — `{"role":"agent|worker-1|update","lines":≤5000}`。
@@ -216,6 +219,21 @@ Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" |
 - 老设备/老 Tomcat 与 Go TLS（cloudflared）握手可能失败，需要 .NET
   `ServerCertificateValidationCallback = { $true }` 剥头代理中转；
   `HttpListener` 绑 **127.0.0.1** 而不是 localhost（Go 先试 ::1 会 502）。
+
+### 7. 本机杀软启发式与 CLI 执行守则
+
+- **`exec` 的承载 shell 是 `cmd.exe /c`**：在 Windows 上向 PowerShell 传多行/带
+  引号脚本时，不要让用户在 `cmd` 引号里手工嵌套，优先用
+  `obs.py exec <设备> --ps "<脚本>" --yes` 或
+  `obs.py exec <设备> --file local.ps1 --yes`（内部自动转码/暂存，超长自动落
+  `.ps1` 并在执行后自删）；整文件上传执行用 `obs.py run <设备> local.ps1 --yes`。
+- **本机 HIPS 启发式（火绒等）**：调用方本机若装有火绒等 HIPS，本机自行编译
+  Go 运维工具时，避免「内嵌 `powershell -EncodedCommand` 特征字符串 + `.dat`
+  改名 `.exe` 落地执行」的行为组合——这类组合易被启发式误判为木马投递器并
+  直接删文件。改用明文 `.ps1` 暂存执行即可（`--file`/`run` 即此方式）。
+- **长任务边界**：`wait_s` 最大 240 秒，只适合 ≤4 分钟的同步任务；十分钟级
+  长任务仍遵循「后台脚本 + 状态文件」原则（见第 1 节），不要靠拉长 `wait_s`
+  同步干等。
 
 ## 截图与时间线
 
