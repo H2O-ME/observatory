@@ -190,6 +190,20 @@ def test_lockscreen_setting_off_blocks_even_stale_ok_report() -> None:
     assert snap["capabilities"]["control_input"] is True
 
 
+def test_lockscreen_setting_off_blocks_secure_desktop_video_but_keeps_input() -> None:
+    """安全桌面同样受「锁屏画面采集」开关约束：关闭时只保留仅输入触控板。"""
+
+    snap = _ctx().snapshot(
+        _go_device(
+            {"state": "ok", "at_ms": NOW, "session_state": "SECURE_DESKTOP", "desktop": "Winlogon"},
+            settings={"lockscreen_capture_enabled": False},
+        )
+    )
+    assert snap["capabilities"]["screenshot"] is False
+    assert snap["capabilities"]["control"] is False
+    assert snap["capabilities"]["control_input"] is True
+
+
 def test_blocked_reason_is_not_fake_process_down_message() -> None:
     snap = _ctx().snapshot(
         _go_device(

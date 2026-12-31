@@ -299,7 +299,7 @@ def _lockscreen_policy_allows(device: DeviceState, capture: Mapping[str, Any] | 
     if capture is None or bool((device.settings or {}).get("lockscreen_capture_enabled", True)):
         return True
     session_state = str(capture.get("session_state") or "").upper()
-    return session_state not in {"LOCKED", "LOGON_UI"}
+    return session_state not in {"LOCKED", "LOGON_UI", "SECURE_DESKTOP"}
 
 
 def _capabilities(

@@ -316,115 +316,112 @@ def _watchdog_block() -> str:
     )[0]
 
 
-def _watchdog_cmd(text: str) -> str:
-    """从 here-string 里取出 .cmd 正文（含换行，便于与独立脚本比对）。"""
-
-    return text.split("return @'\n", 1)[1].split("\n'@", 1)[0]
-
-
-def test_watchdog_task_is_system_boot_and_periodic() -> None:
-    """真名、SYSTEM、开机触发 + 周期巡检：缺一个断联就救不回来。"""
-
-    block = _watchdog_block()
-    assert "'Observatory'" in block, "任务必须真名，绝不伪装成系统维护"
-    assert "Observatory Agent Watchdog" not in block, "任务名要短，就叫 Observatory"
-    assert "<BootTrigger>" in block, "无人登录的机房不能靠 LogonTrigger"
-    assert "<Delay>PT30S</Delay>" in block
-    assert "<Interval>PT2M</Interval>" in block
-    assert "<UserId>S-1-5-18</UserId>" in block
-    assert "<RunLevel>HighestAvailable</RunLevel>" in block
-    assert "<StartWhenAvailable>true</StartWhenAvailable>" in block
-    assert "<MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>" in block
-    assert "伪装" not in block.split("function Get-WatchdogCmdText", 1)[1].split("function Get-WatchdogTaskXml", 1)[0]
-
-
-def test_watchdog_cmd_heals_start_type_before_starting() -> None:
-    """Start=4 时 sc start 返回 1058；必须先 sc config start= auto 再拉起。"""
-
-    cmd = _watchdog_cmd(_watchdog_block())
-    assert "reg query" in cmd and "/v Start" in cmd
-    assert 'if /i not "%START_TYPE%"=="0x2"' in cmd, "3(manual)/4(disabled) 都要治"
-    assert "sc config %SVC% start= auto" in cmd
-    assert "sc start %SVC%" in cmd
-    assert cmd.index("sc config %SVC% start= auto") < cmd.index("sc start %SVC%"), "顺序不能反"
-    assert '>>"%LOG%"' in cmd, "不能全静默，出错要留痕"
-    assert ">>\"%LOG%\" echo" in cmd
-    assert "1056" in cmd, "already-running 竞态要标注为可忽略"
-    # 不吞权限、不碰 360：只用系统内置工具，且动作只在自有目录。
-    for forbidden in ("360Safe", "WhiteList.dat", "Stop-Process", "reg add", "certutil", "powershell -enc"):
-        assert forbidden not in cmd, forbidden
-
-
-def test_watchdog_cmd_is_idempotent_and_quiet_when_healthy() -> None:
-    cmd = _watchdog_cmd(_watchdog_block())
-    # 正常状态（0x2 + RUNNING）两个动作都不执行 → 不写日志、不重复 StartService。
-    assert 'if /i not "%START_TYPE%"=="0x2" (' in cmd
-    assert "if errorlevel 1 (" in cmd
-    assert cmd.count("sc config %SVC% start= auto") == 1, "配置自愈只出现一次"
-    assert cmd.count("sc start %SVC%") == 1
-
-
-def test_watchdog_uses_ascii_cmd_and_utf16_xml() -> None:
-    block = _watchdog_block()
-    assert "-Encoding ASCII" in block, "cmd 必须全 ASCII，避免 ANSI 解码出中文乱码"
-    assert "-Encoding Unicode" in block, "schtasks /XML 要求 UTF-16"
-    assert "[System.Security.SecurityElement]::Escape" in block, "路径需 XML 转义"
-
-
-def test_watchdog_failure_never_breaks_main_install() -> None:
-    """360 可能当场拦 schtasks：加固项失败不能把已装好的服务带成安装失败。"""
-
-    block = _watchdog_block()
-    installer = block.split("function Install-Watchdog", 1)[1].split("function Remove-Watchdog", 1)[0]
-    assert "catch" in installer
-    assert "服务本身不受影响" in installer
-    assert "throw" not in installer, "Install-Watchdog 不得抛异常"
-
-
-def test_watchdog_removed_before_service_stop_and_on_uninstall() -> None:
-    """否则 2 分钟周期任务会在停服/删除服务窗口把服务又拉起来。"""
+def test_watchdog_task_creation_is_fully_removed() -> None:
+    """0.3.61：计划任务守护会触发 Defender Persistence.A!ml，模板零 schtasks 创建。"""
 
     text = _install_script()
-    uninstall = text.split("function Uninstall-Agent", 1)[1].split("# -------------------------------------------------------------------- main --", 1)[0]
-    assert "Remove-Watchdog" in uninstall
-    # 注释里也提到 Stop-Existing，用带缩进的调用行定位真实调用点。
+    for forbidden in (
+        "schtasks.exe /Create",
+        "/Create",
+        "Install-Watchdog",
+        "WatchdogOnly",
+        "Get-WatchdogTaskXml",
+        "Get-WatchdogCmdText",
+    ):
+        assert forbidden not in text, forbidden
+    for marker in ("<BootTrigger>", "<Interval>PT2M</Interval>", "S-1-5-18", "HighestAvailable"):
+        assert marker not in text, marker
+    assert "ScheduledTask" not in text
+
+
+def test_watchdog_cleanup_kept_for_legacy_tasks() -> None:
+    """只保留清理历史任务的 Remove-Watchdog，并且仍然先于停服执行。"""
+
+    text = _install_script()
+    block = _watchdog_block()
+    assert "function Remove-Watchdog" in block
+    assert "schtasks.exe /Query /TN $WatchdogTaskName" in block
+    assert "schtasks.exe /Delete /TN $WatchdogTaskName /F" in block
+    assert "schtasks.exe /Create" not in block
+    assert "Install-Watchdog" not in block
+
+    uninstall = text.split("function Uninstall-Agent", 1)[1].split(
+        "# -------------------------------------------------------------------- main --", 1
+    )[0]
     assert uninstall.index("Remove-Watchdog") < uninstall.index("\n    Stop-Existing")
-    main = text.split("# -------------------------------------------------------------------- main --", 1)[1]
-    assert main.index("Remove-Watchdog") < main.index("Install-Files -PackagePath"), "重装前先摘旧任务"
-    assert "Install-Watchdog" in main, "安装流程必须注册"
+    install_files = text.split("function Install-Files", 1)[1].split("function Invoke-AgentBounded", 1)[0]
+    assert (
+        install_files.index("Expand-Archive")
+        < install_files.index("Remove-Watchdog")
+        < install_files.index("Stop-Existing")
+    ), "重装前必须先摘旧任务再停旧服务"
 
 
-def test_watchdog_only_mode_for_existing_devices() -> None:
-    """存量设备远程补装：不下载包、不注册服务、不改版本。"""
-
+def test_watchdog_only_mode_and_creation_flow_removed_from_main() -> None:
     text = _install_script()
     header = text.split("[CmdletBinding()]", 1)[1].split("$ErrorActionPreference", 1)[0]
-    assert "$WatchdogOnly" in header
+    assert "$WatchdogOnly" not in header
     elevation = text.split("function Request-Elevation", 1)[1].split("function Stop-Existing", 1)[0]
-    assert "'-WatchdogOnly'" in elevation, "提权后不能丢，否则会走成完整安装"
+    assert "'-WatchdogOnly'" not in elevation
     main = text.split("# -------------------------------------------------------------------- main --", 1)[1]
-    # 只截提权完成之后的分支区（前面的提权判断里也有一句 if ($Uninstall)）。
-    branch = main.split("if ($WatchdogOnly) {", 1)[1].split("\n}\n", 1)[0]
-    assert "Install-Watchdog" in branch
-    assert "exit 0" in branch
-    for forbidden in ("Install-Files", "Install-Service", "Resolve-BaseUrl", "Get-PackageWithFailover"):
-        assert forbidden not in branch, forbidden
-    assert main.index("if ($WatchdogOnly) {") < main.index("if ($Uninstall) {\n    Write-Step '开始卸载'")
+    assert "Install-Watchdog" not in main
+    assert "-WatchdogOnly" not in main
+    assert "Install-Files -PackagePath $packagePath" in main
+    assert "Install-Service" in main
 
 
-def test_standalone_watchdog_script_matches_installer() -> None:
-    """两份脚本必须逐字一致，否则存量设备与新装机行为会漂移。"""
+def test_standalone_watchdog_script_is_cleanup_only() -> None:
+    """独立脚本同步退役：不再创建任务，保留旧任务清理入口。"""
 
     standalone = (REPO_ROOT / "tools/install-watchdog.ps1").read_text(encoding="utf-8")
-    block = _watchdog_block()
-    cmd_installer = _watchdog_cmd(block)
-    cmd_standalone = standalone.split("$WatchdogCmd = @'\n", 1)[1].split("\n'@", 1)[0]
-    assert cmd_standalone == cmd_installer, "watchdog.cmd 正文两份必须完全相同"
-    for marker in ("<BootTrigger>", "<Interval>PT2M</Interval>", "S-1-5-18", "HighestAvailable"):
-        assert marker in standalone, marker
-    assert "'Observatory'" in standalone
-    assert "Observatory Agent Watchdog" not in standalone
-    assert "-Remove" in standalone, "要留可回滚的删除入口"
+    assert "schtasks.exe /Create" not in standalone
+    assert "/Create" not in standalone
+    assert "Install-Watchdog" not in standalone
+    assert "schtasks.exe /Delete /TN $TaskName /F" in standalone
+    assert "-Remove" in standalone
+    assert "已废弃" in standalone
+
+
+def test_watchdog_removal_before_service_start_order_unchanged() -> None:
+    """Remove-Watchdog 仍在 Install-Files 解压校验之后、Stop-Existing 之前。"""
+
+    text = _install_script()
+    main = text.split("# -------------------------------------------------------------------- main --", 1)[1]
+    flow = main.split("$AgentVersion = $targetVersion", 1)[1]
+    files = flow.index("Install-Files -PackagePath $packagePath")
+    service = flow.index("Install-Service")
+    assert files < service
+    assert "Install-Watchdog" not in flow
+
+
+def test_stop_existing_only_kills_updater_from_known_paths() -> None:
+    """updater 也必须按路径过滤：只杀安装目录或 TEMP 下的 observatory-updater。"""
+
+    text = _install_script()
+    stop = text.split("function Stop-Existing", 1)[1].split("function Install-Files", 1)[0]
+    updater = stop.split("observatory-updater", 1)[1]
+    assert "Where-Object" in updater
+    assert "StartsWith($prefix, [System.StringComparison]::OrdinalIgnoreCase)" in updater
+    assert "StartsWith($tempPrefix, [System.StringComparison]::OrdinalIgnoreCase)" in updater
+    assert "Stop-Process -Id $_.Id -Force" in updater
+    assert updater.index("Where-Object") < updater.index("ForEach-Object")
+    assert "Get-Process -Name 'observatory-updater' -ErrorAction SilentlyContinue | Where-Object" in stop
+
+
+def test_installer_logs_do_not_echo_urls_or_domains() -> None:
+    """安装日志只写「线路 N」与状态，不落完整 URL/域名；控制台提示保留。"""
+
+    text = _install_script()
+    for line in text.splitlines():
+        if "Write-Step" in line or "Write-Fail" in line:
+            assert "$candidate" not in line, line
+            assert "$url" not in line, line
+            assert "$BaseUrls" not in line, line
+    assert "从线路 $index 下载 $Path" in text
+    assert "线路 $index 连接成功" in text
+    assert "线路 $index 无法连接" in text
+    assert "服务器 : $(@($BaseUrls).Count) 条线路" in text
+    assert "控制台   : 请打开控制台查看该设备" in text
 
 
 def test_script_parameters_are_declared() -> None:
@@ -432,8 +429,9 @@ def test_script_parameters_are_declared() -> None:
 
     text = _install_script()
     header = text.split("[CmdletBinding()]", 1)[1].split("$ErrorActionPreference", 1)[0]
-    for name in ("BaseUrls", "Package", "Uninstall", "Insecure", "Quiet", "NoStart", "EnrollCode", "WatchdogOnly"):
+    for name in ("BaseUrls", "Package", "Uninstall", "Insecure", "Quiet", "NoStart", "EnrollCode"):
         assert f"${name}" in header, name
+    assert "$WatchdogOnly" not in header
 
 
 # --------------------------------------------------- 安装器 UX（窗口/等待/退出） ---
@@ -484,36 +482,6 @@ def test_usb_builder_generates_elevating_cmds() -> None:
     assert "\npause\n" not in source, "生成的 .cmd 不得再要求按任意键"
 
 
-def test_watchdog_registers_before_service_start() -> None:
-    """慢步骤（schtasks 可被主防拖住）必须在「服务已启动」之前完成。"""
-
-    text = _install_script()
-    main = text.split("# -------------------------------------------------------------------- main --", 1)[1]
-    flow = main.split("$AgentVersion = $targetVersion", 1)[1]
-    files = flow.index("Install-Files -PackagePath $packagePath")
-    watchdog = flow.index("Install-Watchdog")
-    service = flow.index("Install-Service")
-    assert files < watchdog < service, "顺序必须是 装文件 → 注册守护 → 启服务"
-    # 停旧服务/移除守护必须在解压校验通过之后，坏包不能先把旧安装删了。
-    install_files = text.split("function Install-Files", 1)[1].split("function Invoke-AgentBounded", 1)[0]
-    assert (
-        install_files.index("Expand-Archive")
-        < install_files.index("Remove-Watchdog")
-        < install_files.index("Stop-Existing")
-    )
-
-
-def test_install_watchdog_registration_is_bounded() -> None:
-    """schtasks 被安全软件拦着时不会自己超时：注册必须有界且给进度。"""
-
-    block = _watchdog_block()
-    installer = block.split("function Install-Watchdog", 1)[1].split("function Remove-Watchdog", 1)[0]
-    assert "正在注册服务守护任务" in installer, "慢步骤要有进度输出"
-    assert "Wait-Process" in installer and "-Timeout 20" in installer, "不能无界等待"
-    assert "& schtasks.exe /Create" not in installer, "老实现会无限期阻塞"
-    assert "超时" in installer, "超时要明确告知（只警告，不 kill）"
-
-
 def test_device_uid_poll_does_not_stall_install() -> None:
     """device_uid 只用于成功横幅：最多等 1 秒，取不到就提示去控制台看。"""
 
@@ -534,8 +502,9 @@ def test_remote_elevation_forwards_parameters() -> None:
     assert "[scriptblock]::Create" in remote, "下载后要带参数调用脚本块"
     assert "-EnrollCodeB64 '{0}'" in remote
     assert "-BaseUrls '{0}'" in remote
-    for flag in ("-Insecure", "-Quiet", "-NoStart", "-Offline", "-Online", "-Uninstall", "-WatchdogOnly"):
+    for flag in ("-Insecure", "-Quiet", "-NoStart", "-Offline", "-Online", "-Uninstall"):
         assert f"'{flag}'" in remote, flag
+    assert "-WatchdogOnly" not in remote
 
 
 def test_agent_invocations_are_bounded() -> None:
@@ -550,15 +519,6 @@ def test_agent_invocations_are_bounded() -> None:
     )[0]
     assert "-TimeoutSeconds 60" in install_service, "--install 必须有界"
     assert "允许运行" in install_service, "超时报错要指向杀软放行，不能让现场猜"
-
-
-def test_watchdog_success_is_verified_by_query() -> None:
-    """schtasks 偶发打印「成功」却返回非 0 退出码（0.3.26 真机）：成败以 /Query 实证为准。"""
-
-    block = _watchdog_block()
-    installer = block.split("function Install-Watchdog", 1)[1].split("function Remove-Watchdog", 1)[0]
-    assert "& schtasks.exe /Query /TN" in installer
-    assert installer.index("schtasks.exe /Query") < installer.index("看门狗任务注册失败"), "查询结果优先于退出码"
 
 
 def test_banner_warns_about_antivirus_prompts() -> None:

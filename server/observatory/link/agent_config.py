@@ -13,6 +13,7 @@ import logging
 from collections.abc import Mapping
 from typing import Any, Awaitable, Callable
 
+from ..core.config import default_agent_base_url
 from ..core.settings_spec import DEFAULT_SETTINGS, agent_view
 
 log = logging.getLogger(__name__)
@@ -20,10 +21,18 @@ log = logging.getLogger(__name__)
 AgentConfigProvider = Callable[[Any, Any, dict[str, Any]], Awaitable[dict[str, Any]]]
 
 
+def _with_default_route_cf_base_url(config: dict[str, Any]) -> dict[str, Any]:
+    """Fill ``route_cf_base_url`` when empty so new clients get a usable upload base."""
+
+    value = str(config.get("route_cf_base_url") or "").strip()
+    config["route_cf_base_url"] = value or default_agent_base_url()
+    return config
+
+
 def fallback_agent_config() -> dict[str, Any]:
     """Safe projection of server defaults (no DB, no secrets)."""
 
-    return agent_view(dict(DEFAULT_SETTINGS))
+    return _with_default_route_cf_base_url(agent_view(dict(DEFAULT_SETTINGS)))
 
 
 async def build_agent_config(app: Any, identity_or_settings: Any) -> dict[str, Any]:
@@ -55,7 +64,7 @@ async def build_agent_config(app: Any, identity_or_settings: Any) -> dict[str, A
     except Exception as exc:  # noqa: BLE001 - link must survive a settings read failure
         log.warning("agent config provider failed (%s); using safe defaults", exc)
         return fallback_agent_config()
-    return dict(config or {})
+    return _with_default_route_cf_base_url(dict(config or {}))
 
 
 __all__ = ["AgentConfigProvider", "build_agent_config", "fallback_agent_config"]

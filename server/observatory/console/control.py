@@ -22,6 +22,7 @@ import json
 import logging
 import secrets
 import threading
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any, Iterable
 
@@ -63,6 +64,45 @@ CLOSE_TTL = 4408
 CLOSE_AGENT_ENDED = 4411
 #: WebSocket 关闭原因最多 123 字节 UTF-8。
 _MAX_CLOSE_REASON_BYTES = 120
+
+#: 画面模式（video=true）下无法出帧的采屏/会话状态。能力位仍可能为 true
+#: （典型：Go 上报 capture.state=ok 但 session_state=SECURE_DESKTOP），必须在
+#: 授权前按 snapshot 的真实 capture 字段快速失败，否则会 200 + WS ready 却 0 帧。
+_VIDEO_BLOCKING_CAPTURE_STATES = frozenset({"blocked", "locked", "no_session"})
+_VIDEO_BLOCKING_SESSION_STATES = frozenset({"SECURE_DESKTOP"})
+_VIDEO_BLOCKING_ERROR_KINDS = frozenset({"secure_desktop"})
+_GENERIC_SNAPSHOT_REASONS = frozenset({"实时链路已连接", "轮询链路已连接"})
+
+
+def _video_capture_blocked_reason(snapshot: dict[str, Any]) -> str | None:
+    """Return a user-facing reason when video=true cannot actually produce frames.
+
+    Only inspects snapshot fields already produced by ``presence`` (``capture.state``,
+    ``capture.session_state``, ``capture.error_kind``, ``reason``); never derives a
+    second capability model. Touchpad mode (video=false) deliberately bypasses it.
+    """
+
+    capture = snapshot.get("capture")
+    if not isinstance(capture, Mapping):
+        return None
+    capture_state = str(capture.get("state") or "").strip().lower()
+    session_state = str(capture.get("session_state") or "").strip().upper()
+    error_kind = str(capture.get("error_kind") or "").strip().lower()
+    if (
+        capture_state not in _VIDEO_BLOCKING_CAPTURE_STATES
+        and session_state not in _VIDEO_BLOCKING_SESSION_STATES
+        and error_kind not in _VIDEO_BLOCKING_ERROR_KINDS
+    ):
+        return None
+    detail = str(capture.get("reason") or "").strip()
+    if detail:
+        return detail
+    reason = str(snapshot.get("reason") or "").strip()
+    if reason and reason not in _GENERIC_SNAPSHOT_REASONS:
+        return reason
+    if session_state == "SECURE_DESKTOP" or error_kind == "secure_desktop":
+        return "当前处于安全桌面，无法采集实时画面，请改用触控板模式"
+    return reason or "设备当前不可实时控制"
 
 
 @dataclass
@@ -372,6 +412,10 @@ async def create_control_grant(
         if not video:
             raise AppError.unsupported("触控板模式需要受控端 0.3.29 或更高版本，且必须有已登录的桌面会话")
         raise AppError.unsupported(str(snapshot.get("reason") or "设备当前不可实时控制"))
+    if video:
+        blocked_reason = _video_capture_blocked_reason(snapshot)
+        if blocked_reason:
+            raise AppError.unsupported(blocked_reason)
     agent_session = get_links(request).get(target.id)
     if agent_session is None:
         raise AppError.unsupported("设备没有活动链路")
@@ -451,7 +495,7 @@ async def revoke_control_grant(
         action=audit.ACTION_CONTROL_GRANT,
         device=device,
         ip=client_ip(request),
-        detail={"stage": "revoked", "token": token},
+        detail={"stage": "revoked", "token_hint": token[:8]},
     )
     return stamp({"ok": True, "message": "已结束控制会话"})
 

@@ -63,3 +63,32 @@ def test_agent_visible_and_secret_sets_are_disjoint() -> None:
     assert AGENT_VISIBLE_KEYS.isdisjoint(SECRET_KEYS)
     assert "archive_token" in SECRET_KEYS
     assert "archive_token" not in AGENT_VISIBLE_KEYS
+
+
+def test_route_cf_base_url_is_agent_visible_and_defaulted() -> None:
+    """route_cf_base_url 下发非空默认值，且默认域名只从 core.config 读取。"""
+
+    import asyncio
+    from types import SimpleNamespace
+
+    from observatory.core.config import DEFAULT_AGENT_HOSTS
+    from observatory.core.settings_spec import AGENT_VISIBLE_KEYS, agent_view
+    from observatory.link.agent_config import build_agent_config, fallback_agent_config
+
+    expected = "https://" + DEFAULT_AGENT_HOSTS.split(",", 1)[0].strip()
+    assert "route_cf_base_url" in AGENT_VISIBLE_KEYS
+    assert normalize("route_cf_base_url", "") == ""
+    assert normalize("route_cf_base_url", " https://cf.example.test ") == "https://cf.example.test"
+
+    view = agent_view({"route_cf_base_url": ""})
+    assert view["route_cf_base_url"] == expected
+    explicit = agent_view({"route_cf_base_url": "https://cf.example.test"})
+    assert explicit["route_cf_base_url"] == "https://cf.example.test"
+
+    fallback = fallback_agent_config()
+    assert fallback["route_cf_base_url"] == expected
+    assert "archive_token" not in fallback
+
+    app = SimpleNamespace(state=SimpleNamespace())
+    built = asyncio.run(build_agent_config(app, {}))
+    assert built["route_cf_base_url"] == expected

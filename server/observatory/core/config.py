@@ -19,7 +19,7 @@ from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 PRODUCT = "Observatory"
-FALLBACK_VERSION = "0.3.67"
+FALLBACK_VERSION = "0.3.68"
 VERSION_RE = re.compile(r"^\d+\.\d+\.\d+$")
 
 #: Lowest agent build that may replace itself through the v3 update path (A3/A18).
@@ -29,6 +29,17 @@ MIN_SELF_UPDATE_VERSION = "0.3.0"
 
 DEFAULT_CONSOLE_HOST = "control.tianhw.top"
 DEFAULT_AGENT_HOSTS = "observatory.123423.xyz,control.tianhw.top"
+
+
+def default_agent_base_url() -> str:
+    """Default agent-facing origin derived from ``DEFAULT_AGENT_HOSTS``.
+
+    Used to fill ``route_cf_base_url`` when the stored value is empty; keeping
+    the hostname here (A23) means settings_spec/agent_config never hardcode it.
+    """
+
+    first = next((part.strip() for part in DEFAULT_AGENT_HOSTS.split(",") if part.strip()), "")
+    return f"https://{first}" if first else ""
 
 
 def _default_data_dir() -> Path:
@@ -348,6 +359,7 @@ __all__ = [
     "Settings",
     "VERSION_RE",
     "can_self_update",
+    "default_agent_base_url",
     "get_settings",
     "is_newer",
     "parse_version",

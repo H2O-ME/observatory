@@ -29,10 +29,7 @@ param(
     [switch]$Uninstall,
     [switch]$Insecure,
     [switch]$Quiet,
-    [switch]$NoStart,
-    # 只注册/刷新服务守护任务，不装 agent、不改版本、不动服务。供存量设备通过
-    # 控制台 exec（SYSTEM）远程补装：与安装流程共用同一份 watchdog 逻辑，避免漂移。
-    [switch]$WatchdogOnly
+    [switch]$NoStart
 )
 
 $ErrorActionPreference = 'Stop'
@@ -87,6 +84,22 @@ function Write-Fail {
     $line = "[$(Get-Date -Format 'HH:mm:ss')] 错误: $Message"
     Write-Host $line -ForegroundColor Red
     try { Add-Content -LiteralPath $script:LogPath -Value $line -Encoding UTF8 } catch { }
+}
+
+function Format-SafeError {
+    <# 安装日志不落完整 URL/域名：把异常文本里出现的服务器地址与主机名替换成「服务器」。 #>
+    param([string]$Message)
+    $text = [string]$Message
+    foreach ($url in $BaseUrls) {
+        $candidate = ([string]$url).TrimEnd('/')
+        if (-not $candidate) { continue }
+        $text = $text.Replace($candidate, '服务器')
+        try {
+            $hostName = ([uri]$candidate).Host
+            if ($hostName) { $text = $text.Replace($hostName, '服务器') }
+        } catch { }
+    }
+    return $text
 }
 
 # ------------------------------------------------------- 下载进度可视化 -------
@@ -224,7 +237,7 @@ function Get-RemoteFile {
     try {
         $response = $request.GetResponse()
     } catch {
-        throw "下载 $Url 失败: $($_.Exception.Message)"
+        throw ("下载失败: " + (Format-SafeError $_.Exception.Message))
     }
     try {
         $total = [long]$response.ContentLength
@@ -285,17 +298,20 @@ function Get-PackageWithFailover {
         [long]$ExpectedSize = 0
     )
     $errors = @()
+    $index = 0
     foreach ($url in $BaseUrls) {
+        $index++
         $candidate = $url.TrimEnd('/')
         try {
-            Write-Step "从 $candidate 下载 $Path"
+            Write-Step "从线路 $index 下载 $Path"
             return (Get-RemoteFile -Url "$candidate$Path" -OutFile $OutFile -ExpectedSize $ExpectedSize -Label '安装包')
         } catch {
-            $errors += "$candidate -> $($_.Exception.Message)"
-            Write-Step "这条线路失败：$($_.Exception.Message)"
+            $safeError = Format-SafeError $_.Exception.Message
+            $errors += "线路 $index -> $safeError"
+            Write-Step "线路 $index 失败：$safeError"
         }
     }
-    throw ("所有服务器地址都无法下载安装包:`n  " + ($errors -join "`n  "))
+    throw ("所有服务器线路都无法下载安装包:`n  " + ($errors -join "`n  "))
 }
 
 # ------------------------------------------------------- U 盘离线包发现 -------
@@ -389,12 +405,12 @@ function Find-LocalPackage {
     $ordered = $candidates | Sort-Object `
         @{ Expression = { if ($_.Version) { [version]$_.Version } else { [version]'0.0.0' } }; Descending = $true }, `
         @{ Expression = { $_.Size }; Descending = $true }
-    foreach ($candidate in $ordered) {
-        if (Test-AgentPackageZip $candidate.Path) {
-            Write-Step "发现本地安装包：$($candidate.Path)（版本 $(if ($candidate.Version) { $candidate.Version } else { '未知' })，不再下载）"
-            return [pscustomobject]@{ Path = $candidate.Path; Version = $candidate.Version; TempDir = '' }
+    foreach ($entry in $ordered) {
+        if (Test-AgentPackageZip $entry.Path) {
+            Write-Step "发现本地安装包：$($entry.Path)（版本 $(if ($entry.Version) { $entry.Version } else { '未知' })，不再下载）"
+            return [pscustomobject]@{ Path = $entry.Path; Version = $entry.Version; TempDir = '' }
         }
-        $nested = Expand-NestedAgentPackage $candidate.Path
+        $nested = Expand-NestedAgentPackage $entry.Path
         if ($nested) {
             return [pscustomobject]@{ Path = $nested.Path; Version = (Get-VersionFromName (Split-Path -Leaf $nested.Path)); TempDir = $nested.TempDir }
         }
@@ -410,10 +426,10 @@ function Show-Banner {
     Write-Host "     版本号 : $AgentVersion" -ForegroundColor Green
     Write-Host "     目标机 : $env:COMPUTERNAME" -ForegroundColor Gray
     Write-Host "     安装到 : $InstallDir" -ForegroundColor Gray
-    Write-Host "     服务器 : $($BaseUrls -join '  |  ')" -ForegroundColor Gray
+    Write-Host "     服务器 : $(@($BaseUrls).Count) 条线路" -ForegroundColor Gray
     Write-Host '  ==================================================' -ForegroundColor DarkGray
     Write-Host ''
-    # 0.3.26 真机教训：360 极智守护拦「创建计划任务/写 DLL」且挂起未签名 exe，
+    # 0.3.26 真机教训：杀软可能拦截文件释放或服务注册、挂起未签名 exe，
     # 被阻止/被挂起分别表现为安装失败与永久卡死。提前一句话能省一次现场返工。
     Write-Host '  注意：若杀毒软件（360 等）在安装中弹窗，请选择「允许运行」——' -ForegroundColor Yellow
     Write-Host '  选「阻止」或长时间不响应会导致安装失败或卡死。' -ForegroundColor Yellow
@@ -429,14 +445,16 @@ function Test-Admin {
 function Resolve-BaseUrl {
     <# 返回第一个能成功访问 /api/v1/health 的地址；全部失败返回 $null。 #>
     if (-not $BaseUrls -or $BaseUrls.Count -eq 0) { return $null }
+    $index = 0
     foreach ($url in $BaseUrls) {
+        $index++
         $candidate = $url.TrimEnd('/')
         try {
             $health = Invoke-RestMethod -Uri "$candidate/api/v1/health" -TimeoutSec 8 -UseBasicParsing
-            Write-Step "连接成功: $candidate (服务器版本 $($health.version))"
+            Write-Step "线路 $index 连接成功（服务器版本 $($health.version)）"
             return $candidate
         } catch {
-            Write-Step "无法连接 $candidate : $($_.Exception.Message)"
+            Write-Step "线路 $index 无法连接：$(Format-SafeError $_.Exception.Message)"
         }
     }
     return $null
@@ -447,7 +465,9 @@ function Invoke-WithFailover {
         [string]$Path,
         [string]$OutFile = ''
     )
+    $index = 0
     foreach ($url in $BaseUrls) {
+        $index++
         $candidate = $url.TrimEnd('/')
         try {
             if ($OutFile) {
@@ -457,7 +477,7 @@ function Invoke-WithFailover {
             }
             return $candidate
         } catch {
-            Write-Step "请求失败 $candidate$Path : $($_.Exception.Message)"
+            Write-Step "线路 $index 请求失败 $Path : $(Format-SafeError $_.Exception.Message)"
         }
     }
     throw "所有服务器地址都不可达: $Path"
@@ -496,7 +516,6 @@ function Request-Elevation {
         #   * -Uninstall 丢失 → 普通用户请求卸载会掉进安装分支（重装一台本想卸掉的机器）；
         #   * 显式 -BaseUrls 丢失 → 自定义/内网地址被脚本内置地址覆盖。
         if ($Uninstall) { $arguments += '-Uninstall' }
-        if ($WatchdogOnly) { $arguments += '-WatchdogOnly' }
         # 只在这个参数是被显式传入时才转发（否则保留脚本内置默认地址）。
         # PowerShell 的 argument-mode 逗号语法把 `-BaseUrls a,b` 绑定成 [string[]]，
         # 所以多线路用逗号拼成一个参数；重复出现 `-BaseUrls` 会报"指定了多次"。
@@ -521,7 +540,7 @@ function Request-Elevation {
 
     $primary = Resolve-BaseUrl
     if (-not $primary) {
-        Write-Fail '两个域名都不可达，无法继续安装。请检查网络或代理。'
+        Write-Fail '所有服务器线路都不可达，无法继续安装。请检查网络或代理。'
         exit 3
     }
     # 提权子进程从服务器重新下载脚本（脚本本身不含任何凭据）。
@@ -543,7 +562,6 @@ function Request-Elevation {
     if ($Offline) { $forward += '-Offline' }
     if ($Online) { $forward += '-Online' }
     if ($Uninstall) { $forward += '-Uninstall' }
-    if ($WatchdogOnly) { $forward += '-WatchdogOnly' }
     $childCommand = "`$ProgressPreference='SilentlyContinue'; `$src = (iwr '$childUrl' -UseBasicParsing).Content; & ([scriptblock]::Create(`$src)) $($forward -join ' ')"
     if ($Insecure) {
         $childCommand = "`$ProgressPreference='SilentlyContinue'; [System.Net.ServicePointManager]::ServerCertificateValidationCallback = { `$true }; " + $childCommand
@@ -590,8 +608,18 @@ function Stop-Existing {
         Write-Step "结束残留进程 pid=$($_.Id)"
         try { Stop-Process -Id $_.Id -Force -ErrorAction Stop } catch { }
     }
-    # 旧版本更新器可能仍在等待，一并清理。
-    Get-Process -Name 'observatory-updater' -ErrorAction SilentlyContinue | ForEach-Object {
+    # 旧版本更新器可能仍在等待，一并清理，但只结束路径位于安装目录或 TEMP
+    # 下的 updater，绝不按进程名裸杀用户任意目录里的同名程序。
+    $tempPrefix = $env:TEMP.TrimEnd('\') + '\'
+    Get-Process -Name 'observatory-updater' -ErrorAction SilentlyContinue | Where-Object {
+        $procPath = $null
+        try { $procPath = $_.Path } catch { }
+        $procPath -and (
+            $procPath.StartsWith($prefix, [System.StringComparison]::OrdinalIgnoreCase) -or
+            $procPath.StartsWith($tempPrefix, [System.StringComparison]::OrdinalIgnoreCase)
+        )
+    } | ForEach-Object {
+        Write-Step "结束残留更新器 pid=$($_.Id)"
         try { Stop-Process -Id $_.Id -Force -ErrorAction Stop } catch { }
     }
     Start-Sleep -Milliseconds 700
@@ -728,159 +756,26 @@ function Install-Service {
 }
 
 # ----------------------------------------------------------------- watchdog --
-# 真名、真描述、SYSTEM 身份：绝不伪装成"系统维护/遥测"（那是隐蔽持久化特征，
-# 被 360 抓到反而坐实木马），也不写 360 的任何配置。
-#
-# 为什么必须有它：360「一键优化」把服务 Start 改成 4 (SERVICE_DISABLED) 后 SCM
-# 根本不加载该服务，failure actions / 一次性重启任务全部失效，且 StartService
-# 对 disabled 返回 1058。必须在服务之外放一个开机就会执行的旁路执行体，先
-# 把启动类型改回 2 (AUTO_START)，再拉起服务。主服务**保持** AUTO_START，不改成
-# manual——那会把"任务丢了"从单台故障升级成全网开机不可达。
+# 0.3.61 起不再注册任何计划任务：自启与恢复只走 SCM 服务（Start=AUTO_START +
+# 服务失败恢复），Defender 会把 SYSTEM 周期 schtasks 判为 Persistence.A!ml。
+# 这里只保留 Remove-Watchdog，在安装/卸载阶段清理历史版本遗留的 \Observatory
+# 任务与 watchdog.cmd；运行期 Go/Python 本体不会调用它，也不会再创建任务。
 $WatchdogTaskName = 'Observatory'
 $WatchdogCmdName  = 'watchdog.cmd'
-
-function Get-WatchdogCmdText {
-    <# 幂等、静默（正常状态不写一个字节日志）、只用系统内置 reg/sc/find。
-       固定 .cmd 而不是内联 PowerShell：长 -Command 字符串更容易被主防当可疑脚本。 #>
-    return @'
-@echo off
-setlocal
-set "SVC=ObservatoryAgent"
-set "LOG=%ProgramData%\Observatory\watchdog.log"
-
-for /f "tokens=3" %%i in ('reg query "HKLM\SYSTEM\CurrentControlSet\Services\%SVC%" /v Start 2^>nul') do set "START_TYPE=%%i"
-if not defined START_TYPE (
-  >>"%LOG%" echo [%date% %time%] cannot read Start value; abort
-  exit /b 1
-)
-if /i not "%START_TYPE%"=="0x2" (
-  >>"%LOG%" echo [%date% %time%] Start=%START_TYPE%; restoring AUTO_START
-  sc config %SVC% start= auto >>"%LOG%" 2>&1
-)
-sc query %SVC% | find "RUNNING" >nul
-if errorlevel 1 (
-  >>"%LOG%" echo [%date% %time%] not RUNNING; starting (1056=already up)
-  sc start %SVC% >>"%LOG%" 2>&1
-)
-endlocal
-exit /b 0
-'@
-}
-
-function Get-WatchdogTaskXml {
-    param([string]$CommandPath, [string]$StartBoundary)
-    $escaped = [System.Security.SecurityElement]::Escape($CommandPath)
-    $xml = @'
-<?xml version="1.0" encoding="UTF-16"?>
-<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
-  <RegistrationInfo>
-    <Description>Observatory agent service watchdog: restores AUTO_START and starts the service if a system optimizer disabled it.</Description>
-    <URI>\Observatory</URI>
-  </RegistrationInfo>
-  <Triggers>
-    <BootTrigger>
-      <Delay>PT30S</Delay>
-      <Enabled>true</Enabled>
-    </BootTrigger>
-    <TimeTrigger>
-      <StartBoundary>__START_BOUNDARY__</StartBoundary>
-      <Enabled>true</Enabled>
-      <Repetition>
-        <Interval>PT2M</Interval>
-        <StopAtDurationEnd>false</StopAtDurationEnd>
-      </Repetition>
-    </TimeTrigger>
-  </Triggers>
-  <Principals>
-    <Principal id="Author">
-      <UserId>S-1-5-18</UserId>
-      <RunLevel>HighestAvailable</RunLevel>
-    </Principal>
-  </Principals>
-  <Settings>
-    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
-    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
-    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
-    <AllowHardTerminate>true</AllowHardTerminate>
-    <StartWhenAvailable>true</StartWhenAvailable>
-    <ExecutionTimeLimit>PT1M</ExecutionTimeLimit>
-    <Enabled>true</Enabled>
-  </Settings>
-  <Actions Context="Author">
-    <Exec>
-      <Command>__WATCHDOG_CMD__</Command>
-    </Exec>
-  </Actions>
-</Task>
-'@
-    return $xml.Replace('__WATCHDOG_CMD__', $escaped).Replace('__START_BOUNDARY__', $StartBoundary)
-}
-
-function Install-Watchdog {
-    <# 安装时注册。失败**只警告不抛**：360 可能当场拦 schtasks，此时服务本身已经
-       装好并运行，绝不能让加固项把主安装流程带成失败。
-
-       调用点必须在 Install-Service 之前：schtasks 被安全软件拦着时会卡十几秒
-       甚至更久，这段等待只能出现在「服务已启动」之前，不能变成收尾时的长时间
-       无输出（现场反馈：看到"服务已启动"后还要干等半分钟）。 #>
-    if (-not (Test-Admin)) { return }
-    $cmdPath = Join-Path $DataDir $WatchdogCmdName
-    $xmlPath = Join-Path $DataDir 'watchdog-task.xml'
-    $stdout = Join-Path $env:TEMP "observatory-watchdog-$(Get-Random).log"
-    $stderr = "$stdout.err"
-    Write-Step '正在注册服务守护任务…'
-    try {
-        New-Item -ItemType Directory -Path $DataDir -Force | Out-Null
-        # cmd 全 ASCII；XML 必须 UTF-16（schtasks /Create /XML 的硬性要求）。
-        Set-Content -LiteralPath $cmdPath -Value (Get-WatchdogCmdText) -Encoding ASCII -Force
-        $xml = Get-WatchdogTaskXml -CommandPath $cmdPath -StartBoundary (Get-Date).ToString('yyyy-MM-ddTHH:mm:ss')
-        Set-Content -LiteralPath $xmlPath -Value $xml -Encoding Unicode -Force
-        # 有界执行：schtasks 被主防拦着时不会自己超时，安装不能陪等。超时只
-        # 警告、不 kill —— 半写入比没注册更糟，让它自己走完。
-        $process = Start-Process -FilePath 'schtasks.exe' -ArgumentList @('/Create', '/TN', $WatchdogTaskName, '/XML', $xmlPath, '/F') -PassThru -NoNewWindow -RedirectStandardOutput $stdout -RedirectStandardError $stderr
-        $timedOut = $false
-        try {
-            Wait-Process -Id $process.Id -Timeout 20 -ErrorAction Stop
-        } catch {
-            $timedOut = $true
-        }
-        if ($timedOut) {
-            Write-Step '守护任务注册超过 20 秒（服务本身不受影响），可能被安全软件拦截'
-        }
-        # 以任务真实存在为准：schtasks 偶发打印「成功」却返回非 0 退出码（0.3.26
-        # 真机实测），退出码只能当线索不能当结论。
-        $registered = $false
-        try {
-            & schtasks.exe /Query /TN $WatchdogTaskName *> $null
-            if ($LASTEXITCODE -eq 0) { $registered = $true }
-        } catch { }
-        if ($registered) {
-            Write-Step "已注册服务守护任务: $WatchdogTaskName（开机 + 每 2 分钟，SYSTEM）"
-        } elseif (-not $timedOut) {
-            $detail = @()
-            foreach ($file in @($stdout, $stderr)) {
-                if (Test-Path -LiteralPath $file) {
-                    $detail += (Get-Content -LiteralPath $file -Raw -ErrorAction SilentlyContinue)
-                }
-            }
-            $text = (($detail -join ' ') -replace '\s+', ' ').Trim()
-            Write-Step "看门狗任务注册失败（服务本身不受影响）：$text"
-        }
-    } catch {
-        Write-Step "看门狗注册异常（服务本身不受影响）：$($_.Exception.Message)"
-    } finally {
-        Remove-Item -LiteralPath $xmlPath -Force -ErrorAction SilentlyContinue
-        Remove-Item -LiteralPath $stdout, $stderr -Force -ErrorAction SilentlyContinue
-    }
-}
+$WatchdogXmlName  = 'watchdog-task.xml'
 
 function Remove-Watchdog {
-    <# 卸载必须先删任务再删 DataDir，否则任务会指向已被删除的 .cmd 反复报错。 #>
+    <# 卸载/重装前先删历史任务再停服务，否则旧的 2 分钟周期任务会在停服/删
+       服务窗口把服务又拉起来。只清理不创建，失败不影响主流程。 #>
     try {
-        & schtasks.exe /Delete /TN $WatchdogTaskName /F 2>&1 | Out-Null
-        Write-Step "已删除服务守护任务: $WatchdogTaskName"
+        & schtasks.exe /Query /TN $WatchdogTaskName *> $null
+        if ($LASTEXITCODE -eq 0) {
+            & schtasks.exe /Delete /TN $WatchdogTaskName /F 2>&1 | Out-Null
+            Write-Step "已删除历史服务守护任务: $WatchdogTaskName"
+        }
     } catch { }
     Remove-Item -LiteralPath (Join-Path $DataDir $WatchdogCmdName) -Force -ErrorAction SilentlyContinue
+    Remove-Item -LiteralPath (Join-Path $DataDir $WatchdogXmlName) -Force -ErrorAction SilentlyContinue
 }
 
 function Uninstall-Agent {
@@ -922,8 +817,8 @@ function Uninstall-Agent {
             Write-Step "卸载 helper 超过 90s 仍未结束（pid: $($left.Id -join ', ')），交由下方兜底清理"
         }
     }
-    # 必须先删看门狗再停服务：否则 2 分钟周期任务会在 helper 等待/停服窗口里
-    # 把刚停掉的服务重新拉起，甚至指向即将被删掉的 DataDir 里的 .cmd。
+    # 必须先删历史看门狗任务再停服务：否则旧版 2 分钟周期任务会在 helper
+    # 等待/停服窗口里把刚停掉的服务重新拉起，甚至指向即将被删掉的 DataDir。
     Remove-Watchdog
     Stop-Existing
     foreach ($path in @($InstallDir, $DataDir)) {
@@ -978,13 +873,6 @@ if (-not (Test-Admin)) {
     return
 }
 
-if ($WatchdogOnly) {
-    # 存量设备补装：不下载包、不注册服务、不改 VERSION；只写固定 .cmd + 注册任务。
-    # 由控制台 exec（SYSTEM）远程调用，设备不用到现场、不用重装。
-    Install-Watchdog
-    exit 0
-}
-
 if ($Uninstall) {
     Write-Step '开始卸载'
     Uninstall-Agent
@@ -1026,7 +914,7 @@ try {
     $primary = $null
     if (-not $localPackage) {
         $primary = Resolve-BaseUrl
-        if (-not $primary) { throw '两个域名都不可达' }
+        if (-not $primary) { throw '所有服务器线路都不可达' }
     }
 
     if ($localPackage) {
@@ -1082,9 +970,6 @@ try {
     # Stop-Existing / Remove-Watchdog 已移入 Install-Files（解压校验通过后才停旧服务）。
     $AgentVersion = $targetVersion
     Install-Files -PackagePath $packagePath
-    # 顺序有意为之：所有可能慢的步骤（schtasks 可被主防拖住）都排在服务启动之前，
-    # 「服务已启动」因此是接近收尾的一句，之后只剩清临时文件和横幅。
-    Install-Watchdog
     Install-Service
     # 下载到临时目录的那份才删；U 盘上的本地包留给下一台机器。
     if ($downloaded) {
@@ -1117,7 +1002,7 @@ try {
         Write-Host "     版本号   : $targetVersion" -ForegroundColor Green
         Write-Host "     设备标识 : $uidText" -ForegroundColor Gray
         Write-Host "     服务名   : $ServiceName" -ForegroundColor Gray
-        Write-Host "     控制台   : https://$ConsoleHost" -ForegroundColor Gray
+        Write-Host "     控制台   : 请打开控制台查看该设备" -ForegroundColor Gray
         Write-Host '  ==================================================' -ForegroundColor DarkGray
         Write-Host ''
         Write-Host '  以后无需重新安装：服务器上的新版本会自动推送到本机。' -ForegroundColor DarkGray

@@ -12,6 +12,8 @@ import re
 from dataclasses import dataclass
 from typing import Any, Literal
 
+from .config import default_agent_base_url
+
 log = logging.getLogger(__name__)
 
 Kind = Literal["bool", "int", "str", "choice", "optional_str"]
@@ -87,6 +89,12 @@ SPECS: dict[str, Spec] = {
         "https://dns.alidns.com/resolve",
         per_device=True,
         description="DoH 查询地址（逗号分隔，按序容错，须 https://）",
+    ),
+    "route_cf_base_url": Spec(
+        "str",
+        "",
+        per_device=True,
+        description="CF 上传基础 URL（留空时由服务端按当前线路配置填充；受控端未收到前禁用 CF 上传分流）",
     ),
     "route_ech_mode": Spec(
         "choice",
@@ -300,7 +308,11 @@ def public_view(values: dict[str, Any]) -> dict[str, Any]:
 def agent_view(values: dict[str, Any]) -> dict[str, Any]:
     """Project stored settings onto the agent-safe whitelist (A4)."""
 
-    return {key: value for key, value in values.items() if key in AGENT_VISIBLE_KEYS}
+    view = {key: value for key, value in values.items() if key in AGENT_VISIBLE_KEYS}
+    if "route_cf_base_url" in view:
+        value = str(view.get("route_cf_base_url") or "").strip()
+        view["route_cf_base_url"] = value or default_agent_base_url()
+    return view
 
 
 def describe() -> dict[str, dict[str, Any]]:

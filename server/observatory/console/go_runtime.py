@@ -86,6 +86,8 @@ def _apply_capture_runtime_knobs(safe: dict[str, Any]) -> None:
         safe["route_cf_preferred_domains"] = str(safe["route_cf_preferred_domains"] or "").strip()
     if "route_doh_urls" in safe:
         safe["route_doh_urls"] = str(safe["route_doh_urls"] or "").strip()
+    if "route_cf_base_url" in safe:
+        safe["route_cf_base_url"] = str(safe["route_cf_base_url"] or "").strip()
     if "route_ech_mode" in safe:
         ech_mode = str(safe["route_ech_mode"] or "auto").strip().lower()
         safe["route_ech_mode"] = ech_mode if ech_mode in ("auto", "off", "require") else "auto"
