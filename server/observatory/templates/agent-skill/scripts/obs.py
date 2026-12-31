@@ -108,13 +108,13 @@ class _PinnedHTTPS(http.client.HTTPSConnection):
         self.sock = context.wrap_socket(sock, server_hostname=self._real_host)
 
 
-def _connection(scheme: str, ip: str, port: int, real_host: str) -> http.client.HTTPConnection:
+def _connection(scheme: str, ip: str, port: int, real_host: str, timeout_s: float = HTTP_TIMEOUT_S) -> http.client.HTTPConnection:
     if scheme == "https":
-        return _PinnedHTTPS(real_host, ip, port, HTTP_TIMEOUT_S)
-    return http.client.HTTPConnection(ip, port, timeout=HTTP_TIMEOUT_S)
+        return _PinnedHTTPS(real_host, ip, port, timeout_s)
+    return http.client.HTTPConnection(ip, port, timeout=timeout_s)
 
 
-def http_raw(method: str, url: str, body: bytes | None = None, *, headers: dict | None = None) -> tuple[int, dict, bytes]:
+def http_raw(method: str, url: str, body: bytes | None = None, *, headers: dict | None = None, timeout_s: float | None = None) -> tuple[int, dict, bytes]:
     """发一次请求（不跟随重定向），返回 (status, headers, body)。5xx/429 重试一次。"""
 
     if not KEY:
@@ -125,8 +125,9 @@ def http_raw(method: str, url: str, body: bytes | None = None, *, headers: dict 
     if parsed.query:
         path += "?" + parsed.query
     attempt = 0
+    budget = float(timeout_s or HTTP_TIMEOUT_S)
     while True:
-        conn = _connection(parsed.scheme, ip, port, real_host)
+        conn = _connection(parsed.scheme, ip, port, real_host, budget)
         try:
             sent = {"Host": real_host, "Authorization": "Bearer " + KEY, "Accept": "*/*"}
             if body is not None:
@@ -151,11 +152,11 @@ def http_raw(method: str, url: str, body: bytes | None = None, *, headers: dict 
         return status, response_headers, payload
 
 
-def call(method: str, path: str, body: dict | None = None, *, timeout_hint: str = "") -> dict:
+def call(method: str, path: str, body: dict | None = None, *, timeout_hint: str = "", timeout_s: float | None = None) -> dict:
     """JSON 端点调用：校验信封 code，返回 data。失败按退出码终止。"""
 
     payload = json.dumps(body).encode() if body is not None else None
-    status, _, raw = http_raw(method, BASE + path, payload)
+    status, _, raw = http_raw(method, BASE + path, payload, timeout_s=timeout_s)
     if status == 401:
         raise CliError(3, "认证失败（401）：OBS_API_KEY 无效或未设置 api_key")
     if status == 404:
@@ -208,24 +209,47 @@ def _presence(device: dict) -> dict:
     return device.get("presence") or device.get("online") or {}
 
 
-def _wait_terminal(device: str, command_id: str, budget_s: float) -> dict:
-    """轮询到终态；预算耗尽返回最后一帧状态（调用方据此定退出码），不抛异常。"""
+def _wait_terminal(device: str, command_id: str, budget_s: float, *, server_wait_s: float = 120.0) -> dict:
+    """优先用服务端 ``?wait_s=`` 长轮询拿终态；旧服务端立即返回 pending 时自动回退本地 2s 轮询。"""
 
     deadline = time.monotonic() + budget_s
     row: dict = {"id": command_id, "status": "pending"}
     while time.monotonic() < deadline:
-        row = call("GET", f"/api/v1/devices/{_uid(device)}/commands/{command_id}")
+        remaining = max(1.0, deadline - time.monotonic())
+        slice_s = min(max(0.0, server_wait_s), remaining)
+        t0 = time.monotonic()
+        try:
+            row = call(
+                "GET",
+                f"/api/v1/devices/{_uid(device)}/commands/{command_id}?wait_s={int(slice_s)}",
+                timeout_s=max(30.0, slice_s + 25.0),
+            )
+        except CliError as exc:
+            if exc.code in (3,):
+                raise
+            time.sleep(2.0)
+            continue
         if str(row.get("status")) in TERMINAL:
             return row
-        time.sleep(2.0)
+        # 兼容不支持 wait_s 的旧服务端：它瞬间返回，这里补本地 2s 间隔防热循环
+        elapsed = time.monotonic() - t0
+        if elapsed < 1.5:
+            time.sleep(max(0.2, 2.0 - elapsed))
     return row
 
 
-def _submit(device: str, body: dict) -> tuple[dict, dict]:
-    created = call("POST", f"/api/v1/devices/{_uid(device)}/commands", body)
+def _submit(device: str, body: dict, *, wait_s: float = 0.0) -> tuple[dict, dict]:
+    payload = dict(body)
+    timeout_s = 30.0
+    if wait_s > 0:
+        payload["wait_s"] = min(240.0, max(0.0, wait_s))
+        timeout_s = min(240.0, max(0.0, wait_s)) + 25.0
+    created = call("POST", f"/api/v1/devices/{_uid(device)}/commands", payload, timeout_s=timeout_s)
     command_id = str(created.get("id") or created.get("command_id") or "")
     if not command_id:
         raise CliError(5, f"命令创建回执缺少 id: {created}")
+    if str(created.get("status")) not in TERMINAL and wait_s > 0:
+        created = _wait_terminal(device, command_id, timeout_s, server_wait_s=min(120.0, wait_s))
     return created, {"id": command_id, "status": created.get("status", "pending")}
 
 
@@ -262,19 +286,55 @@ def cmd_sysinfo(args: argparse.Namespace) -> None:
     emit(row.get("result") or {})
 
 
-def cmd_exec(args: argparse.Namespace) -> None:
-    if not args.yes and not args.dry_run:
-        raise CliError(2, "exec 以 SYSTEM 权限执行——确认请加 --yes（或先 --dry-run 看请求体）")
-    body = {"type": "exec", "payload": {"command": args.command, "timeout_s": max(5, min(600, args.timeout))}, "confirm": True}
-    if args.dry_run:
-        print(json.dumps({"method": "POST", "path": f"/api/v1/devices/{_uid(args.device)}/commands", "body": body}, ensure_ascii=False, indent=2))
-        return
-    created, row = _submit(args.device, body)
-    if not JSON_MODE:
-        print(f"command_id={row['id']} status={row['status']}", file=sys.stderr)
-    row = _wait_terminal(args.device, row["id"], min(600, max(30, body["payload"]["timeout_s"] + 15)))
+def _encode_ps_command(script: str) -> str:
+    """PowerShell ``-EncodedCommand``（UTF-16LE base64），彻底避开 cmd.exe 引号与 $ 转义。"""
+    import base64
+
+    enc = base64.b64encode(script.encode("utf-16-le")).decode("ascii")
+    return f"powershell -NoProfile -ExecutionPolicy Bypass -EncodedCommand {enc}"
+
+
+def _put_chunked(device: str, local_data: bytes, remote: str, truncate: bool = True) -> None:
+    import tempfile
+
+    with tempfile.NamedTemporaryFile(delete=False) as tmp:
+        tmp.write(local_data)
+        tmp_path = tmp.name
+    try:
+        cmd_put_quiet(argparse.Namespace(device=device, local=tmp_path, remote=remote, truncate=truncate))
+    finally:
+        os.unlink(tmp_path)
+
+
+def cmd_put_quiet(args: argparse.Namespace) -> None:
+    """与 cmd_put 相同的分片写（默认 truncate），不向 stderr 打进度（供内部暂存调用）。"""
+
+    device = _uid(args.device)
+    size = os.path.getsize(args.local)
+    want_truncate = bool(args.truncate) or size == 0
+    with open(args.local, "rb") as handle:
+        offset = 0
+        first = True
+        while True:
+            chunk = handle.read(CHUNK)
+            if not chunk and not (first and want_truncate):
+                break
+            url = (
+                f"{BASE}/api/v1/devices/{device}/files/raw?path={urllib.parse.quote(args.remote)}"
+                f"&offset={offset}&truncate={'true' if (first and want_truncate) else 'false'}"
+            )
+            status, _, payload = http_raw("PUT", url, chunk, headers={"Content-Type": "application/octet-stream"}, timeout_s=60.0)
+            if status >= 400:
+                raise CliError(5, f"上传分片失败 HTTP {status}: {payload.decode('utf-8', 'replace')[:200]}")
+            offset += len(chunk)
+            first = False
+            if not chunk:
+                break
+
+
+def _finish_exec_row(device: str, row: dict, timeout_s: int, json_mode: bool) -> None:
     result = row.get("result") or {}
-    if not JSON_MODE:
+    if not json_mode:
         if result.get("stdout"):
             print(result["stdout"], end="" if result["stdout"].endswith("\n") else "\n")
         if result.get("stderr"):
@@ -288,6 +348,98 @@ def cmd_exec(args: argparse.Namespace) -> None:
             raise CliError(exit_code if 0 < exit_code <= 255 else 4, f"远端退出码 {exit_code}")
         return
     raise CliError(4, f"远端未成功: status={row.get('status')} error={row.get('error')} error_code={row.get('error_code')}")
+
+
+def _exec_once(device: str, command: str, timeout_s: int, *, yes: bool, dry_run: bool, json_mode: bool) -> None:
+    timeout_s = max(5, min(600, timeout_s))
+    body = {"type": "exec", "payload": {"command": command, "timeout_s": timeout_s}, "confirm": True}
+    if dry_run:
+        print(json.dumps({"method": "POST", "path": f"/api/v1/devices/{_uid(device)}/commands", "body": body}, ensure_ascii=False, indent=2))
+        return
+    budget = min(600, max(30, timeout_s + 15))
+    created, row = _submit(device, body, wait_s=min(240.0, budget))
+    if str(row.get("status")) not in TERMINAL:
+        row = _wait_terminal(device, str(row["id"]), budget)
+    _finish_exec_row(device, row, timeout_s, json_mode)
+
+
+def cmd_exec(args: argparse.Namespace) -> None:
+    file_path = getattr(args, "file", "") or ""
+    ps_text = getattr(args, "ps", "") or ""
+    command = args.command or ""
+    if file_path and (ps_text or command):
+        raise CliError(2, "--file 与命令文本/--ps 只能二选一")
+    if file_path:
+        with open(file_path, "rb") as handle:
+            raw = handle.read()
+        script = raw.decode("utf-8-sig", errors="replace")
+        command = _ps_or_upload(args.device, script, os.path.splitext(file_path)[1].lower(), timeout_s=max(5, min(600, args.timeout)), dry_run=bool(args.dry_run))
+    elif ps_text:
+        command = _ps_or_upload(args.device, ps_text, ".ps1", timeout_s=max(5, min(600, args.timeout)), dry_run=bool(args.dry_run))
+    if not command:
+        raise CliError(2, "exec 需要命令文本、--file 或 --ps 之一")
+    if not args.yes and not args.dry_run:
+        raise CliError(2, "exec 以 SYSTEM 权限执行——确认请加 --yes（或先 --dry-run 看请求体）")
+    _exec_once(
+        args.device,
+        command,
+        max(5, min(600, args.timeout)),
+        yes=bool(args.yes),
+        dry_run=bool(args.dry_run),
+        json_mode=bool(JSON_MODE),
+    )
+
+
+def _ps_cleanup_wrapper(script_ps: str, remote: str) -> str:
+    inner = f"& powershell.exe -NoProfile -ExecutionPolicy Bypass -File '{remote}'; $rc=$LASTEXITCODE; Remove-Item -LiteralPath '{remote}' -Force -ErrorAction SilentlyContinue; exit $rc"
+    return _encode_ps_command(inner)
+
+
+def _ps_or_upload(device: str, script: str, ext: str, *, timeout_s: int, dry_run: bool) -> str:
+    """短 PowerShell 脚本直接 EncodedCommand；超过命令行安全长度（≈28KB）自动分片暂存并自删。"""
+    if ext not in {".ps1", ".psm1"}:
+        return script
+    encoded = _encode_ps_command(script)
+    if len(encoded) <= 28000:
+        return encoded
+    import uuid
+
+    token = uuid.uuid4().hex[:12]
+    remote = f"C:\\Users\\Public\\obs_job_{token}{ext}"
+    # 带 UTF-8 BOM，防 PowerShell 5.1 把中文脚本按 GBK 解析
+    payload = b"\xef\xbb\xbf" + script.encode("utf-8")
+    command = _ps_cleanup_wrapper(script, remote)
+    if dry_run:
+        return command
+    _put_chunked(device, payload, remote)
+    return command
+
+
+def cmd_run(args: argparse.Namespace) -> None:
+    """上传本地脚本（.ps1/.bat/.cmd）到远端临时路径执行，执行完自动删除远端文件。"""
+
+    if not args.yes and not args.dry_run:
+        raise CliError(2, "run 以 SYSTEM 权限执行脚本——确认请加 --yes")
+    with open(args.file, "rb") as handle:
+        raw = handle.read()
+    ext = os.path.splitext(args.file)[1].lower() or ".ps1"
+    timeout_s = max(5, min(600, args.timeout))
+    if ext in {".ps1", ".psm1"}:
+        script = raw.decode("utf-8-sig", errors="replace")
+        command = _ps_or_upload(args.device, script, ext, timeout_s=timeout_s, dry_run=bool(args.dry_run))
+        _exec_once(args.device, command, timeout_s, yes=True, dry_run=bool(args.dry_run), json_mode=bool(JSON_MODE))
+        return
+    import uuid
+
+    token = uuid.uuid4().hex[:12]
+    remote = f"C:\\Users\\Public\\obs_run_{token}{ext}"
+    if args.dry_run:
+        print(json.dumps({"upload": remote, "size": len(raw)}, ensure_ascii=False, indent=2))
+        return
+    _put_chunked(args.device, raw, remote)
+    inner = f"cmd.exe /c '\"{remote}\"'; $rc=$LASTEXITCODE; Remove-Item -LiteralPath '{remote}' -Force -ErrorAction SilentlyContinue; exit $rc"
+    command = _encode_ps_command(inner)
+    _exec_once(args.device, command, timeout_s, yes=True, dry_run=False, json_mode=bool(JSON_MODE))
 
 
 def cmd_shot(args: argparse.Namespace) -> None:
@@ -393,12 +545,29 @@ def cmd_get(args: argparse.Namespace) -> None:
 
 
 def cmd_put(args: argparse.Namespace) -> None:
-    """分片上传：PUT /files/raw（单片 ≤1MiB，首片可 truncate）。"""
+    """分片上传：默认 truncate 完整覆盖；仅显式 --append 时才从远端现有大小追加。"""
 
     device = _uid(args.device)
     size = os.path.getsize(args.local)
-    # 空本地文件也要发一次请求（创建/清空远端文件）：首片强制 truncate=true。
-    want_truncate = bool(args.truncate) or size == 0
+    if getattr(args, "append", False) and size > 0:
+        st, h, _ = http_raw("GET", f"{BASE}/api/v1/devices/{device}/files/raw?path={urllib.parse.quote(args.remote)}&offset=0&length=1")
+        if st == 200:
+            remote_size = int(h.get("x-file-size") or 0)
+            with open(args.local, "rb") as handle:
+                offset = remote_size
+                while True:
+                    chunk = handle.read(CHUNK)
+                    if not chunk:
+                        break
+                    url = f"{BASE}/api/v1/devices/{device}/files/raw?path={urllib.parse.quote(args.remote)}&offset={offset}&truncate=false"
+                    status, _, payload = http_raw("PUT", url, chunk, headers={"Content-Type": "application/octet-stream"}, timeout_s=90.0)
+                    if status >= 400:
+                        raise CliError(5, f"HTTP {status}: {payload.decode('utf-8', 'replace')[:200]}")
+                    offset += len(chunk)
+            print(f"已追加 {args.local} → {args.remote}（远端现共 {offset} 字节）", file=sys.stderr)
+            return
+    # 默认覆盖：首片强制 truncate=true，彻底避免随机写残留旧尾字节。
+    want_truncate = not getattr(args, "append", False) or size == 0
     with open(args.local, "rb") as handle:
         offset = 0
         first = True
@@ -410,7 +579,7 @@ def cmd_put(args: argparse.Namespace) -> None:
                 f"{BASE}/api/v1/devices/{device}/files/raw?path={urllib.parse.quote(args.remote)}"
                 f"&offset={offset}&truncate={'true' if (first and want_truncate) else 'false'}"
             )
-            status, _, payload = http_raw("PUT", url, chunk, headers={"Content-Type": "application/octet-stream"})
+            status, _, payload = http_raw("PUT", url, chunk, headers={"Content-Type": "application/octet-stream"}, timeout_s=90.0)
             if status >= 400:
                 raise CliError(5, f"HTTP {status}: {payload.decode('utf-8', 'replace')[:200]}")
             offset += len(chunk)
@@ -565,11 +734,20 @@ def build_parser() -> argparse.ArgumentParser:
     p = add("sysinfo"); p.add_argument("uid"); p.set_defaults(func=cmd_sysinfo)
 
     p = add("exec")
-    p.add_argument("device"); p.add_argument("command")
+    p.add_argument("device"); p.add_argument("command", nargs="?", default="")
+    p.add_argument("--file", default="", help="读取本地 .ps1/.cmd 脚本内容作为命令（.ps1 自动编码/超长暂存）")
+    p.add_argument("--ps", default="", help="PowerShell 脚本原文（自动 -EncodedCommand 编码，免引号转义；超长自动暂存自删）")
     p.add_argument("--timeout", type=int, default=60, help="远端超时 5..600 秒（服务端钳制）")
     p.add_argument("--yes", action="store_true", help="确认以 SYSTEM 权限执行")
     p.add_argument("--dry-run", action="store_true", help="只打印请求体不发送")
     p.set_defaults(func=cmd_exec)
+
+    p = add("run")
+    p.add_argument("device"); p.add_argument("file", help="本地脚本路径（.ps1/.bat/.cmd），上传到远端临时路径执行后自删")
+    p.add_argument("--timeout", type=int, default=60, help="远端超时 5..600 秒")
+    p.add_argument("--yes", action="store_true", help="确认以 SYSTEM 权限执行")
+    p.add_argument("--dry-run", action="store_true", help="只预览不上传不执行")
+    p.set_defaults(func=cmd_run)
 
     p = add("shot"); p.add_argument("device"); p.add_argument("--out", default=""); p.set_defaults(func=cmd_shot)
     p = add("collect"); p.add_argument("uid"); p.set_defaults(func=cmd_collect)
@@ -585,7 +763,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.set_defaults(func=cmd_files)
 
     p = add("get"); p.add_argument("device"); p.add_argument("remote"); p.add_argument("local", nargs="?"); p.set_defaults(func=cmd_get)
-    p = add("put"); p.add_argument("device"); p.add_argument("local"); p.add_argument("remote"); p.add_argument("--truncate", action="store_true"); p.set_defaults(func=cmd_put)
+    p = add("put"); p.add_argument("device"); p.add_argument("local"); p.add_argument("remote"); p.add_argument("--truncate", action="store_true", help="完整覆盖（默认行为）"); p.add_argument("--append", action="store_true", help="从远端末尾追加（显式续传）"); p.set_defaults(func=cmd_put)
 
     p = add("timeline"); p.add_argument("device"); p.add_argument("--from-ms", type=int, default=0); p.add_argument("--to-ms", type=int, default=0); p.set_defaults(func=cmd_timeline)
     p = add("frames"); p.add_argument("device"); p.add_argument("--limit", type=int, default=20); p.set_defaults(func=cmd_frames)

@@ -55,7 +55,7 @@ OBS_ALLOW_HTTP=1      # 仅本地 http 调试；默认强制 https（Bearer 不�
 | 方法 路径 | 用途 |
 |---|---|
 | `POST /api/v1/devices/{uid}/commands` | 下发：`{"type":"…","payload":{…},"confirm":bool}` |
-| `GET /api/v1/devices/{uid}/commands/{id}` | 轮询回执（**终态集合：ok/error/timeout/cancelled/failed/unconfirmed**） |
+| `GET /api/v1/devices/{uid}/commands/{id}?wait_s=60` | 查询回执；带 `wait_s`（0..240）时服务端等到终态再返回（**终态集合：ok/error/timeout/cancelled/failed/unconfirmed**） |
 | `GET /api/v1/devices/{uid}/commands?limit=50` | 命令流水 |
 
 命令类型与 payload：
@@ -65,6 +65,13 @@ OBS_ALLOW_HTTP=1      # 仅本地 http 调试；默认强制 https（Bearer 不�
   stdout_truncated,stderr_truncated,duration_ms,timed_out}`；超时
   `ok=false, error_code="TIMEOUT"`，`result` 里带已捕获的部分输出。
   stdout 截断 256KB。锁屏/无人登录也可执行；设备低于 0.3.18 回 `UNSUPPORTED`。
+  - **免轮询同步等待**：`POST .../commands` 顶层带 `"wait_s": 60`（0..240 秒），服务端直接等终态再返回；
+    不带或超时未终态时返回当前状态，调用方可用 `GET .../commands/{id}?wait_s=60` 继续等服务端回执。
+  - **脚本下发防转义坑**：本地用 CLI 时优先用 `exec <设备> --ps "<PowerShell原文>" --yes` 或
+    `exec <设备> --file local.ps1 --yes`（自动 `-EncodedCommand`，超长自动暂存 `.ps1` 并在执行后自删）；
+    也可 `run <设备> local.ps1 --yes` 上传本地 `.ps1/.bat/.cmd` 执行后清理远端临时文件。
+  - **注意 `exec` 的承载 shell 是 `cmd.exe /c`**：内联写 `powershell -Command` 要整体加双引号、内部用单引号；
+    用 `--ps` 就完全不碰这层引号。
 - `screenshot` / `collect_now` — 立即截屏（payload 留空）。
 - `sysinfo` — 系统信息快照。
 - `log_tail` — `{"role":"agent|worker-1|update","lines":≤5000}`。
@@ -95,10 +102,11 @@ PUT /api/v1/devices/{uid}/files/raw?path=<URL编码路径>&offset=0&truncate=tru
 
 写操作受设备设置 `file_write_enabled` 门控（关着回 422）。
 
-**⚠️ 覆盖已有文件的铁律（实测事故）**：PUT 是**随机写**，
+**⚠️ 覆盖已有文件的铁律（实测事故）**：`PUT /files/raw` 底层是**随机写**，
 `offset=0&truncate=false` 只覆盖文件头部、不截断尾部——把更短的脚本/配置
 重传到同一路径，旧文件的尾部字节会残留拼接在新内容后面（`.ps1` 表现为
-"表达式或语句中包含意外的标记"解析错误，且排查极费时）。两种正确写法：
+"表达式或语句中包含意外的标记"解析错误，且排查极费时）。所以**每次上传第一片
+都必须带 `truncate=true`**（新版 `obs.py put` 已默认如此，另加 `--append` 才做显式追加）。另外两种正确写法：
 
 1. 首片带 `truncate=true`（推荐，一次 PUT 完成重建，`obs.py put --truncate`）；
 2. 或先 `POST /files/op {"op":"delete","path":…}` 再传。delete 对不存在的
@@ -289,9 +297,12 @@ curl -s -X PUT -H "Authorization: Bearer $KEY" -H "Content-Type: application/oct
 
 ```bash
 python obs.py devices                 # 设备表
-python obs.py exec OBS-xxxx "cmd" --yes          # SYSTEM 执行（--dry-run 先看请求体）
+python obs.py exec OBS-xxxx "cmd" --yes          # SYSTEM 执行并等到终态（--dry-run 先看请求体）
+python obs.py exec OBS-xxxx --ps "Get-Date" --yes   # PowerShell 免引号转义
+python obs.py exec OBS-xxxx --file job.ps1 --yes    # 本地脚本下发（超长自动暂存自删）
+python obs.py run OBS-xxxx local.bat --yes          # 上传执行后清理远端临时文件
 python obs.py get OBS-xxxx "C:/a.log" a.log      # /files/raw 下载
-python obs.py put OBS-xxxx a.log "C:/a.log" --truncate   # /files/raw 上传
+python obs.py put OBS-xxxx a.log "C:/a.log"      # 默认 truncate 完整覆盖上传
 python obs.py shot OBS-xxxx --out f.webp         # 等**新鲜帧**再落盘
 python obs.py files OBS-xxxx drives              # 列盘符
 python obs.py settings --set exec_enabled=true   # 全局设置

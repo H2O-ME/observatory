@@ -26,6 +26,7 @@ from ..core.models import Command, Device, Frame
 from . import audit
 from .companions import companions_of, host_family_ids, host_of_go
 from .deps import client_ip, get_journal, get_links, get_settings, require_console_access, store
+from ..link.journal import TERMINAL_COMMAND_STATUSES
 from .dto import budget_ms, command_out, device_out, device_state, stamp
 from .go_runtime import owns_periodic_capture
 from .envelope import ConsoleRoute
@@ -1155,6 +1156,44 @@ async def uninstall_device(
     )
 
 
+#: 服务端同步等待命令终态的最长秒数（备用域名 nginx proxy_read_timeout 为 300s，留 60s 余量）。
+MAX_COMMAND_WAIT_S = 240.0
+
+
+def _validate_wait_s(raw: Any) -> float:
+    if raw is None:
+        return 0.0
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        raise AppError.bad_request("wait_s 必须是 0..240 的数字")
+    value = float(raw)
+    if value != value or value < 0 or value > MAX_COMMAND_WAIT_S:
+        raise AppError.bad_request(f"wait_s 必须在 0..{int(MAX_COMMAND_WAIT_S)} 之间")
+    return value
+
+
+async def _wait_command_terminal(request: Request, command_id: str, wait_s: float) -> Any:
+    """在服务端轮询 journal 到终态或 wait_s 到期，避免调用方手写 2s 轮询循环。
+
+    不用 ``journal.expect`` 是因为它只收一次 settle，而离线重投/迟到回执仍要查库
+    看最终持久化状态；这里 1s 轻量查一次，与 ``GET commands/{id}`` 的读路径完全一致。
+    """
+    journal = get_journal(request)
+    record = await journal.get(command_id)
+    if record is None or wait_s <= 0 or str(record.status) in TERMINAL_COMMAND_STATUSES:
+        return record
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + wait_s
+    while True:
+        remaining = deadline - loop.time()
+        if remaining <= 0:
+            break
+        await asyncio.sleep(min(1.0, remaining))
+        record = await journal.get(command_id)
+        if record is None or str(record.status) in TERMINAL_COMMAND_STATUSES:
+            break
+    return record
+
+
 @router.post("/{uid}/commands")
 async def create_device_command(
     uid: str,
@@ -1163,6 +1202,7 @@ async def create_device_command(
     session: AsyncSession = Depends(get_session),
 ) -> dict[str, Any]:
     command_type = str(payload.get("type") or "")
+    wait_s = _validate_wait_s(payload.get("wait_s"))
     if command_type in CONFIRM_REQUIRED and not payload.get("confirm"):
         raise AppError.bad_request(f"{command_type} 需要显式确认")
     command_payload = payload.get("payload")
@@ -1233,6 +1273,7 @@ async def create_device_command(
     await emit(EVENT_COMMAND_CREATED, device_uid=device.uid, data={"command_id": record.id, "type": command_type})
     # F7: return the row's actual budget (exec can be derived from timeout_s up to
     # 600s); budget_ms(command_type) would under-report long exec as 25s.
+    record = await _wait_command_terminal(request, str(record.id), wait_s)
     return {**command_out(record), "deadline_ms": int(record.deadline_ms or budget_ms(command_type))}
 
 
@@ -1293,6 +1334,7 @@ async def get_command(
     uid: str,
     command_id: str,
     request: Request,
+    wait_s: float = Query(default=0.0, ge=0.0, le=MAX_COMMAND_WAIT_S),
     session: AsyncSession = Depends(get_session),
 ) -> dict[str, Any]:
     device = await load_device(session, uid)
@@ -1302,6 +1344,7 @@ async def get_command(
     allowed = await _command_device_ids(session, device)
     if int(command.device_id) not in allowed:
         raise AppError.gone("命令不存在")
+    command = await _wait_command_terminal(request, command_id, wait_s)
     return command_out(command)
 
 
