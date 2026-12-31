@@ -295,6 +295,10 @@ def test_audio_stall_reconnects_independently(tmp_path: Path, monkeypatch) -> No
             feeder.cancel()
             await mgr.close()
         assert captured, "expected a recorded segment"
+        audio_blob = b"".join(
+            Path(ap).read_bytes() for _vp, ap, *_rest in captured if ap is not None and Path(ap).exists()
+        )
+        assert b"\x03\x04" * 100 in audio_blob, "audio reconnect must retain recent buffered PCM, not drop it all"
 
     asyncio.run(run())
 
@@ -394,6 +398,11 @@ def test_recorder_survives_video_outage_without_fragmenting_segments(tmp_path: P
         await asyncio.sleep(1.6)
         assert t.state in ("recording", "starting")
         assert len(enqueued) == 0, f"outage must not roll tiny segments: {enqueued}"
+
+        # Feed enough media after reconnect so the fresh segment is remux-worthy.
+        for _ in range(4):
+            hubs[1].subs[-1].put_nowait(_frag(True))
+        await asyncio.sleep(0.3)
 
         await mgr.stop("1000043$1$0$0")
         assert len(enqueued) >= 1

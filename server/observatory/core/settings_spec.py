@@ -147,6 +147,15 @@ SPECS: dict[str, Spec] = {
         agent_visible=False,
         description="推流器可用 DSS 账号白名单（逗号分隔，如 jxl0101,jxl0102；留空=全部账号）",
     ),
+    # 校内推流器链路模式：auto=优先推流器，首帧/断流异常自动回退服务端直连；
+    # direct=只用服务端本地 StreamHub/AudioHub 直连 RTSP。
+    "dss_relay_mode": Spec(
+        "choice",
+        "auto",
+        choices=("auto", "direct"),
+        agent_visible=False,
+        description="校内推流器链路模式（auto=优先推流器并自动回退直连；direct=仅服务端直连）",
+    ),
     # ---- retention ---------------------------------------------------------
     "frame_retention_days": Spec("int", 14, 1, 365, description="画面保留天数"),
     "media_retention_interval_s": Spec("int", 300, 30, 86_400, description="媒体保留执行间隔（秒）"),

@@ -5,6 +5,7 @@ import { Captions, ChevronLeft, Maximize, Minimize, Minus, Plus, RefreshCw, X } 
 
 import { ErrorBlock, LoadingBlock } from "@/components/async-state";
 import { DssAudioControl } from "@/components/dss-audio-control";
+import { DssLinkBadge, DssLinkTopology } from "@/components/dss-link-topology";
 import { DssCampus2D } from "@/components/dss-campus-2d";
 import { DssChannelGrid, DssChannelToolbar, DssQuickRecordButton } from "@/components/dss-record-panel";
 import { PageHeader } from "@/components/page-header";
@@ -94,6 +95,7 @@ export function DssPage() {
   const [preferredMode, setMode] = useState<Mode>(() => supportsDssMse() ? "hd-low" : "mjpeg");
   const mode = preferredMode;
   const [viewMode, setViewMode] = useState<CampusViewMode>(() => defaultCampusView(isWatch));
+  const [linkPanelOpen, setLinkPanelOpen] = useState(false);
   const [selectedSeg, setSelectedSeg] = useState<number | null>(null);
   const [selectedFloor, setSelectedFloor] = useState<number | null>(null);
   const switchViewMode = (next: CampusViewMode) => {
@@ -246,6 +248,11 @@ export function DssPage() {
         ) : undefined}
         actions={
           <>
+            {!isWatch ? (
+              <Button variant="outline" aria-pressed={linkPanelOpen} onClick={() => setLinkPanelOpen((v) => !v)}>
+                链路状态
+              </Button>
+            ) : null}
             <Link to="/recordings" className={cn(buttonVariants({ variant: "ghost" }), "no-underline")}>
               {isWatch ? "录制" : "录制中心"}
             </Link>
@@ -258,6 +265,12 @@ export function DssPage() {
           ? `楼层账号就绪 ${status.accounts_ready}/${status.accounts_total}，部分通道可能暂不可用。`
           : undefined}
       />
+
+      {!isWatch && linkPanelOpen ? (
+        <Panel title="监控链路拓扑" hint="实时展示当前画面来自校内推流器还是云端直连；推流器频繁掉线时会自动回退到云端直连。" flush={false}>
+          <DssLinkTopology />
+        </Panel>
+      ) : null}
 
       {loading || (refreshing && !cameras.length) ? <LoadingBlock label="正在读取监控通道…" /> : null}
       {error ? <ErrorBlock message={cameras.length ? `保留上次加载的通道。${error}` : error} retryable onRetry={() => void load()} /> : null}
@@ -339,6 +352,7 @@ function StreamViewer({
   const [fs, setFs] = useState(false);
   const [fallbackFs, setFallbackFs] = useState(false);
   const [captionOn, setCaptionOn] = useState(false);
+  const [linkOpen, setLinkOpen] = useState(false);
   const [soundOn, setSoundOn] = useState(false);
   const [captionText, setCaptionText] = useState("");
   const [captionStatus, setCaptionStatus] = useState<string>("");
@@ -715,6 +729,9 @@ function StreamViewer({
       <div className="pointer-events-none absolute inset-x-2 top-2 flex items-center gap-2 text-xs text-white">
         <Badge variant="secondary" role="status" className="bg-black/80 text-white hover:bg-black/80">{notice ?? "直播中"}</Badge>
         {size ? <span className="rounded bg-black/80 px-1.5 py-0.5 text-[10px] tabular-nums">{size}</span> : null}
+        <span className="ml-auto">
+          <DssLinkBadge cid={cam.id} />
+        </span>
       </div>
       {captionOverlay}
     </div>
@@ -836,10 +853,19 @@ function StreamViewer({
           </Button>
         ) : null}
         <div className="ml-auto flex items-center gap-0.5 sm:gap-1">
+          <Button variant={linkOpen ? "secondary" : "outline"} size="sm" className="px-2" aria-pressed={linkOpen} onClick={() => setLinkOpen((v) => !v)}>
+            链路
+          </Button>
           {zoomControls(false)}
           <Button variant="outline" size="icon-sm" aria-label="重连" title="重新连接" onClick={() => setNonce((n) => n + 1)}><RefreshCw /></Button>
         </div>
       </div>
+
+      {linkOpen ? (
+        <div className="border-t border-border px-3 py-3" data-dss-live-link>
+          <DssLinkTopology cid={cam.id} />
+        </div>
+      ) : null}
 
       {(() => {
         const s = renderSiblingStrip(false);

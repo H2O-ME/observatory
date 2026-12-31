@@ -39,10 +39,18 @@ RETENTION_MS = 7 * 24 * 3600 * 1000  # auto-purge segments older than 7 days
 VIDEO_STALL_RECONNECT_S = 12.0  # reconnect video when no media fragment arrives for 12 s
 OUTAGE_ROLL_AFTER_S = 90.0  # close the current segment after a long outage so recorded media is saved
 MAX_VIDEO_RECONNECT_BACKOFF_S = 8.0
+# Reconnect split heuristic: cut a clean sub-segment only when it holds enough
+# footage to be useful; tiny fragments are discarded when reacquiring.
+RECONNECT_SPLIT_MIN_BYTES = 2048
+RECONNECT_SPLIT_MIN_AGE_S = 3.0
 
 PCM_BYTES_PER_SEC = 16000 * 2  # s16le mono 16kHz = 32,000 B/s
 AUDIO_STALL_RECONNECT_S = 10.0  # reconnect audio independently after 10 s without PCM
 AUDIO_GAP_FILL_AFTER_S = 3.0  # fill silence after 3 s audio outage to keep A/V in sync
+# After an audio reconnect keep the freshest ~2 s of already-buffered PCM (bounded
+# chunk count too) so reconnects do not punch a hole in the recording.
+AUDIO_RECONNECT_KEEP_BYTES = 128_000
+AUDIO_RECONNECT_KEEP_CHUNKS = 20
 MIN_AUDIO_BYTES_FOR_TRACK = 16000  # >= 0.5 s of real PCM (excluding silence padding)
 # Recorded audio is denoised on by default (highpass speech band + FFT denoise);
 # captions do not read the archive track, so this never degrades live ASR.
@@ -163,6 +171,39 @@ def _unlink_inside(root: Path, filename: str, pattern: re.Pattern[str]) -> None:
     except ValueError:
         return
     safe.unlink(missing_ok=True)
+
+
+def keep_recent_audio(
+    q: asyncio.Queue[bytes],
+    *,
+    keep_bytes: int = AUDIO_RECONNECT_KEEP_BYTES,
+    keep_chunks: int = AUDIO_RECONNECT_KEEP_CHUNKS,
+) -> int:
+    """Drop only the oldest PCM chunks on reconnect, keeping the freshest ~2s.
+
+    Returns the number of chunks retained (0 when the queue was empty).
+    """
+    items: list[bytes] = []
+    while True:
+        try:
+            item = q.get_nowait()
+        except asyncio.QueueEmpty:
+            break
+        if item:
+            items.append(item)
+    kept: list[bytes] = []
+    total = 0
+    for chunk in reversed(items):
+        if len(kept) >= keep_chunks:
+            break
+        if kept and total + len(chunk) > keep_bytes:
+            break
+        kept.append(chunk)
+        total += len(chunk)
+    for chunk in reversed(kept):
+        with contextlib.suppress(asyncio.QueueFull):
+            q.put_nowait(chunk)
+    return len(kept)
 
 
 def _strip_extra_init(chunk: bytes, has_header: bool) -> bytes:
@@ -393,6 +434,8 @@ class RecorderTask:
         header = b""
         pending_init = b""  # fresh moov received while still mid-segment (applied on next roll)
         awaiting_sync = True  # after any reconnect/encoder change, only resume on a keyframe
+        seg_had_disconnect = False  # current segment saw an interruption -> verify on remux
+        need_fresh_segment = False  # an open segment belongs to a previous encoder generation
         root = self.mgr.rec_dir
 
         async def _acquire_video() -> tuple[Any, asyncio.Queue[bytes]]:
@@ -417,7 +460,7 @@ class RecorderTask:
 
         async def open_segment(now_m: float, init_override: bytes = b"") -> bool:
             nonlocal v_file, a_file, seg_start_ms, seg_vbytes, seg_pcm_real, seg_started_mono, header
-            nonlocal seg_vn, seg_an, seg_out_name
+            nonlocal seg_vn, seg_an, seg_out_name, seg_had_disconnect, need_fresh_segment
             if not self.mgr.check_disk_ok():
                 self.state = "error"
                 self.last_error = "磁盘剩余空间不足，暂停录制"
@@ -436,11 +479,13 @@ class RecorderTask:
             v_file.write(init)
             seg_vbytes = len(init)
             seg_pcm_real = 0
+            seg_had_disconnect = False
+            need_fresh_segment = False
             return True
 
-        async def close_segment(remux: bool = True) -> None:
+        async def close_segment(remux: bool = True, verify: bool = False) -> None:
             nonlocal v_file, a_file, seg_start_ms, seg_vbytes, seg_pcm_real
-            nonlocal seg_vn, seg_an, seg_out_name, header
+            nonlocal seg_vn, seg_an, seg_out_name, header, seg_had_disconnect
             for f in (v_file, a_file):
                 if f is not None:
                     with contextlib.suppress(Exception):
@@ -453,6 +498,8 @@ class RecorderTask:
                 ap = _safe_child(root, seg_an, PART_A_RE)
                 if vp.exists() and seg_vbytes > 1024 and remux:
                     self.mgr._segment_quality[seg_out_name] = self.quality
+                    if verify or seg_had_disconnect:
+                        self.mgr._segment_verify_full[seg_out_name] = True
                     self.pending_segments += 1
                     if seg_out_name not in self.output_files:
                         self.output_files.append(seg_out_name)
@@ -469,16 +516,25 @@ class RecorderTask:
             seg_pcm_real = 0
             seg_start_ms = 0
             seg_vn = seg_an = seg_out_name = ""
+            seg_had_disconnect = False
             # Keep `header` only if we are continuing on the same live init; callers
             # that roll due to a new encoder supply init_override on the next open.
             if remux:
                 header = ""
 
         async def disconnect_video(reason: str) -> None:
-            nonlocal next_v_retry_mono, last_media_mono
-            log.info("dss recorder video interrupted cid=%s (%s); keeping segment open and reconnecting", self.cid, reason)
-            await drop_video()
+            nonlocal next_v_retry_mono, last_media_mono, seg_had_disconnect, need_fresh_segment
             now_m = time.monotonic()
+            # Never let fragments from the next encoder generation get appended to
+            # the previous generation's moov: cut a clean sub-segment if it already
+            # holds meaningful footage; tiny ones are discarded when reacquiring.
+            if v_file is not None:
+                seg_had_disconnect = True
+                if seg_vbytes > RECONNECT_SPLIT_MIN_BYTES and (now_m - seg_started_mono) >= RECONNECT_SPLIT_MIN_AGE_S:
+                    await close_segment(remux=True)
+            need_fresh_segment = True
+            log.info("dss recorder video interrupted cid=%s (%s); reconnecting", self.cid, reason)
+            await drop_video()
             next_v_retry_mono = now_m + 1.0
             last_media_mono = now_m
 
@@ -509,6 +565,11 @@ class RecorderTask:
                     if now_m >= next_v_retry_mono:
                         try:
                             vhub, vq = await _acquire_video()
+                            if v_file is not None:
+                                # Reconnected: close the old generation segment so the
+                                # fresh encoder always writes into a new moov/file.
+                                await close_segment(remux=True, verify=True)
+                            need_fresh_segment = False
                             awaiting_sync = True
                             last_media_mono = time.monotonic()
                             next_v_retry_mono = time.monotonic() + MAX_VIDEO_RECONNECT_BACKOFF_S
@@ -525,8 +586,9 @@ class RecorderTask:
                     # mid-segment) applies cleanly to the new segment.
                     next_init = pending_init
                     pending_init = b""
+                    carry_init = next_init or header
                     await close_segment(remux=True)
-                    header = next_init or header
+                    header = carry_init
                     awaiting_sync = True
                     with contextlib.suppress(TimeoutError):
                         data = await asyncio.wait_for(vq.get(), timeout=0.2)
@@ -549,10 +611,11 @@ class RecorderTask:
                             awaiting_sync = True
                             if not open_ok:
                                 disconnected = True
-                        elif init_bytes != header:
-                            # Encoder restarted/reconfigured: close the finished media
-                            # segment cleanly and roll a new one with the new moov.
-                            await close_segment(remux=True)
+                        elif init_bytes != header or need_fresh_segment:
+                            # Encoder restarted/reconfigured or we reconnected: close
+                            # the current segment cleanly and roll a new one with the
+                            # new moov (never append new generation into old moov).
+                            await close_segment(remux=True, verify=True)
                             header = init_bytes
                             awaiting_sync = True
                             open_ok = await open_segment(now_m, init_override=init_bytes)
@@ -620,11 +683,7 @@ class RecorderTask:
                     try:
                         ah, aq = await acquire_audio_hub(self.cid, settings)
                         if aq is not None:
-                            for _ in range(200):
-                                try:
-                                    aq.get_nowait()
-                                except asyncio.QueueEmpty:
-                                    break
+                            keep_recent_audio(aq)
                     except Exception as exc:  # noqa: BLE001
                         log.debug("dss recorder audio acquire retry failed cid=%s: %s", self.cid, exc)
         except asyncio.CancelledError:
@@ -656,6 +715,8 @@ class DssRecorderManager:
         self._labels: dict[str, str] = {}
         self._reserved_names: set[str] = set()
         self._segment_quality: dict[str, str] = {}
+        # Segments cut due to a disconnect/reconnect get strict decode verification.
+        self._segment_verify_full: dict[str, bool] = {}
         self._init_done = False
         self.webdav: Any = None
 
@@ -1152,6 +1213,51 @@ class DssRecorderManager:
                 with contextlib.suppress(Exception):
                     await asyncio.wait_for(proc.wait(), timeout=10)
 
+    async def _verify_remux_output(
+        self,
+        ffmpeg: str,
+        path: Path,
+        *,
+        min_frames: int = 10,
+        timeout: float = 60.0,
+    ) -> bool:
+        """Decode the produced MP4 to null with ffmpeg and require valid frames.
+
+        The container has ffmpeg but no ffprobe; ``-progress pipe:1`` reports the
+        decoded frame count and ``-loglevel error`` surfaces corrupt streams.
+        """
+        if not path.exists() or path.stat().st_size <= 1024:
+            return False
+        cmd = [
+            ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error",
+            "-progress", "pipe:1", "-nostats",
+            "-i", str(path), "-map", "0:v:0", "-an", "-f", "null", "-",
+        ]
+        proc: asyncio.subprocess.Process | None = None
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
+            )
+            out, err = await asyncio.wait_for(proc.communicate(), timeout=timeout)
+            if proc.returncode != 0:
+                return False
+            if (err or b"").strip():
+                return False
+            frames = 0
+            for line in (out or b"").splitlines():
+                if line.startswith(b"frame="):
+                    with contextlib.suppress(ValueError):
+                        frames = int(line.split(b"=", 1)[1].strip())
+            return frames >= min_frames
+        except Exception:  # noqa: BLE001
+            return False
+        finally:
+            if proc is not None and proc.returncode is None:
+                with contextlib.suppress(Exception):
+                    proc.kill()
+                with contextlib.suppress(Exception):
+                    await asyncio.wait_for(proc.wait(), timeout=10)
+
     async def _run_remux_worker(self) -> None:
         assert self._remux_queue is not None
         ffmpeg = shutil.which("ffmpeg") or "ffmpeg"
@@ -1216,9 +1322,16 @@ class DssRecorderManager:
             )
             ok, err = await self._encode_segment_once(ffmpeg, cmd, tmp_out, timeout=60.0 if copy_video else 180.0)
             last_err = err or last_err
+            if ok and copy_video and self._segment_verify_full.get(out_name):
+                verified = await self._verify_remux_output(ffmpeg, tmp_out)
+                if not verified:
+                    ok = False
+                    last_err = b"remux verification failed"
+                    log.warning("dss recording remux verification failed for %s; trying fallback", out_name)
             if ok:
                 audio_usable = with_audio
                 os.replace(tmp_out, final_out)
+                self._segment_verify_full.pop(out_name, None)
                 with contextlib.suppress(ValueError):
                     marker = _safe_child(self.rec_dir, Path(out_name).stem + ".audio", MARKER_RE)
                     if audio_usable:

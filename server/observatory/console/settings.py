@@ -113,6 +113,11 @@ async def patch_settings(
     except SettingsError as exc:
         raise AppError.bad_request(str(exc)) from exc
 
+    if "dss_relay_mode" in changed:
+        from .dss import apply_link_mode  # noqa: PLC0415
+
+        apply_link_mode(str(changed["dss_relay_mode"]))
+
     if {"control_enabled", "go_features"} & set(changed):
         # 全局设置修改实时控制开关/归属：与设备级 PATCH 同一语义，立即撤销
         # 受影响的活跃控制授权（按主机族去重）。

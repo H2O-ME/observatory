@@ -102,6 +102,14 @@ class SettingsStore:
     def invalidate(self) -> None:
         self._cache = None
 
+    def cached(self) -> dict[str, Any] | None:
+        """Synchronous snapshot of the last loaded values (None before first load).
+
+        Used by hot-path media callers that cannot await a DB session (e.g. hub
+        acquisition) to read a small runtime mode flag without I/O.
+        """
+        return dict(self._cache) if self._cache is not None else None
+
 
 _STORE: SettingsStore | None = None
 

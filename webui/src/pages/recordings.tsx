@@ -1,5 +1,6 @@
 import { Suspense, lazy, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { ArrowLeft, Captions, Minus, Pause, Play, Plus, RefreshCw, RotateCcw, Volume2, VolumeX, X } from "lucide-react";
+import { createPortal } from "react-dom";
+import { ArrowLeft, Captions, Maximize, Pause, Play, RefreshCw, Volume2, VolumeX, X } from "lucide-react";
 
 import { Banner, EmptyBlock, ErrorBlock, LoadingBlock, Pager } from "@/components/async-state";
 import { ConfirmDialog } from "@/components/confirm-dialog";
@@ -223,6 +224,8 @@ function fmtClock(sec: number): string {
  */
 type CaptionOverlayState = { enabled: boolean; text: string; status: string };
 
+const RATES = [1, 1.5, 2, 0.5];
+
 function RecordingPlayback({
   name,
   title,
@@ -230,6 +233,7 @@ function RecordingPlayback({
   isWatch,
   videoRef,
   onError,
+  onClose,
 }: {
   name: string;
   title: string;
@@ -237,8 +241,11 @@ function RecordingPlayback({
   isWatch: boolean;
   videoRef: React.RefObject<HTMLVideoElement>;
   onError: () => void;
+  onClose: () => void;
 }) {
   const wrapRef = useRef<HTMLDivElement | null>(null);
+  const playerBoxRef = useRef<HTMLDivElement | null>(null);
+  const barRef = useRef<HTMLDivElement | null>(null);
   const captionCtl = useRef<ReturnType<typeof attachRecordingCaptions> | null>(null);
   const [caption, setCaption] = useState<CaptionOverlayState>({ enabled: false, text: "", status: "" });
   const [scale, setScale] = useState(1);
@@ -249,10 +256,19 @@ function RecordingPlayback({
   const panRef = useRef<{ x: number; y: number; tx: number; ty: number } | null>(null);
   const lastTapRef = useRef(0);
   const [playing, setPlaying] = useState(false);
+  const [buffering, setBuffering] = useState(false);
   const [muted, setMuted] = useState(false);
+  const [volume, setVolume] = useState(1);
   const [autoMuted, setAutoMuted] = useState(false);
   const [currentTime, setCurrentTime] = useState(0);
   const [duration, setDuration] = useState(0);
+  const [rate, setRate] = useState(1);
+  const [fs, setFs] = useState(false);
+  const [fallbackFs, setFallbackFs] = useState(false);
+  const [dragTime, setDragTime] = useState<number | null>(null);
+  const [hoverTime, setHoverTime] = useState<number | null>(null);
+  const dragRef = useRef(false);
+  const [useProxy, setUseProxy] = useState(false);
 
   // Browsers block unmuted autoplay until a user gesture. Start muted playback
   // instead of leaving the frame frozen at 0:00, and offer a one-tap unmute chip.
@@ -293,6 +309,78 @@ function RecordingPlayback({
   }, []);
 
   useEffect(() => { apply(1, 0, 0); }, [apply, name]);
+
+  useEffect(() => {
+    const onFsChange = () => setFs(Boolean(document.fullscreenElement));
+    document.addEventListener("fullscreenchange", onFsChange);
+    return () => document.removeEventListener("fullscreenchange", onFsChange);
+  }, []);
+
+  const toggleFullscreen = useCallback(async () => {
+    if (fallbackFs) {
+      setFallbackFs(false);
+      return;
+    }
+    if (document.fullscreenElement) {
+      try { await document.exitFullscreen(); } catch { /* ignore */ }
+      setFallbackFs(false);
+      return;
+    }
+    // 手表等浏览器不支持原生全屏，直接走 CSS 网页全屏。
+    setFallbackFs(true);
+  }, [fallbackFs]);
+
+  const seekTo = useCallback((sec: number) => {
+    const v = videoRef.current;
+    if (!v || !Number.isFinite(v.duration)) return;
+    v.currentTime = Math.max(0, Math.min(v.duration, sec));
+  }, [videoRef]);
+
+  const togglePlay = useCallback(() => {
+    const v = videoRef.current;
+    if (!v) return;
+    if (v.paused) void v.play().catch(() => {});
+    else v.pause();
+  }, [videoRef]);
+
+  const toggleMute = useCallback(() => {
+    const v = videoRef.current;
+    if (!v) return;
+    v.muted = !v.muted;
+    if (!v.muted) {
+      if (v.volume < 0.1) v.volume = 1;
+      setVolume(v.volume);
+      setAutoMuted(false);
+    }
+    setMuted(v.muted);
+  }, [videoRef]);
+
+  // 键盘快捷键：空格播放/暂停，左右 ±5s，M 静音，F 全屏，Esc 退全屏或返回列表。
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (target && (target.tagName === "INPUT" || target.tagName === "TEXTAREA" || target.isContentEditable)) return;
+      if (e.key === "Escape") {
+        if (fallbackFs) { setFallbackFs(false); e.preventDefault(); return; }
+        if (document.fullscreenElement) { void document.exitFullscreen().catch(() => {}); return; }
+        e.preventDefault();
+        onClose();
+      } else if (e.key === " " && target?.getAttribute("role") !== "slider" && target?.tagName !== "BUTTON") {
+        e.preventDefault();
+        togglePlay();
+      } else if (e.key === "ArrowRight") {
+        seekTo((videoRef.current?.currentTime ?? 0) + 5);
+      } else if (e.key === "ArrowLeft") {
+        seekTo((videoRef.current?.currentTime ?? 0) - 5);
+      } else if (e.key === "m" || e.key === "M") {
+        toggleMute();
+      } else if (e.key === "f" || e.key === "F") {
+        void toggleFullscreen();
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [fallbackFs, onClose, seekTo, toggleFullscreen, toggleMute, togglePlay, videoRef]);
 
   useEffect(() => {
     const el = wrapRef.current;
@@ -349,57 +437,84 @@ function RecordingPlayback({
     };
   }, [apply]);
 
-  const togglePlay = () => {
-    const v = videoRef.current;
-    if (!v) return;
-    if (v.paused) void v.play().catch(() => {});
-    else v.pause();
+  const ratioFromEvent = (clientX: number) => {
+    const el = barRef.current;
+    if (!el) return 0;
+    const rect = el.getBoundingClientRect();
+    if (rect.width <= 0) return 0;
+    return Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
   };
-  const toggleMute = () => {
-    const v = videoRef.current;
-    if (!v) return;
-    v.muted = !v.muted;
-    if (!v.muted) {
-      v.volume = 1;
-      setAutoMuted(false);
-    }
-    setMuted(v.muted);
-  };
-  const seekTo = (sec: number) => {
-    const v = videoRef.current;
-    if (!v || !Number.isFinite(v.duration)) return;
-    v.currentTime = Math.max(0, Math.min(v.duration, sec));
-  };
-  const chip = "border-[#3f3f46] bg-[#27272a] text-white hover:bg-[#3f3f46] hover:text-white";
 
-  return (
+  const cycleRate = () => {
+    const next = RATES[(RATES.indexOf(rate) + 1) % RATES.length];
+    setRate(next);
+    if (videoRef.current) videoRef.current.playbackRate = next;
+  };
+
+  const chip = "border-[#3f3f46] bg-[#27272a] text-white hover:bg-[#3f3f46] hover:text-white";
+  const shownTime = dragTime ?? currentTime;
+  const progressPct = duration > 0 ? Math.min(100, Math.max(0, (shownTime / duration) * 100)) : 0;
+  const hoverPct = duration > 0 && hoverTime != null ? Math.min(100, Math.max(0, (hoverTime / duration) * 100)) : 0;
+
+  const playerBody = (
     <div
-      className="relative mx-auto w-full max-w-full self-start overflow-hidden rounded-xl bg-black"
-      style={{ width: isWatch ? "100%" : "min(100%, calc(62vh * 16 / 9))" }}
+      ref={playerBoxRef}
       data-rec-playback
+      data-fs={fallbackFs || fs ? "1" : "0"}
+      className={fallbackFs
+        ? "fixed inset-0 z-[60] flex flex-col justify-center bg-black text-white"
+        : cn("relative mx-auto w-full max-w-full self-start overflow-hidden rounded-xl bg-black", !fs && "border border-[#27272a]")}
+      style={fallbackFs ? undefined : { width: isWatch ? "100%" : "min(100%, calc(72vh * 16 / 9))" }}
     >
       <div
         ref={wrapRef}
-        className="relative w-full overflow-hidden"
-        style={{ touchAction: scale > 1 || isWatch ? "none" : "pan-y pinch-zoom", aspectRatio: "16 / 9" }}
+        className={fallbackFs ? "relative w-full flex-1 min-h-0 overflow-hidden" : "ratio-16-9 relative w-full overflow-hidden"}
+        style={{
+          touchAction: scale > 1 || isWatch ? "none" : "pan-y pinch-zoom",
+          aspectRatio: "16 / 9",
+          ...(fallbackFs ? { aspectRatio: undefined } : null),
+        }}
       >
         <video
           ref={videoRef}
-          key={name}
-          src={src}
+          key={`${name}:${useProxy ? "proxy" : "direct"}`}
+          src={useProxy ? `${src}?proxy=1` : src}
           controls={false}
           autoPlay
           playsInline
-          onPlay={() => setPlaying(true)}
+          onPlay={() => { setPlaying(true); setBuffering(false); }}
           onPause={() => setPlaying(false)}
+          onWaiting={() => setBuffering(true)}
+          onPlaying={() => setBuffering(false)}
+          onCanPlay={() => setBuffering(false)}
           onTimeUpdate={(e) => {
-            setCurrentTime(e.currentTarget.currentTime);
+            if (!dragRef.current) setCurrentTime(e.currentTarget.currentTime);
             if (Number.isFinite(e.currentTarget.duration)) setDuration(e.currentTarget.duration);
           }}
-          onLoadedMetadata={(e) => setDuration(e.currentTarget.duration)}
-          onVolumeChange={(e) => setMuted(e.currentTarget.muted)}
+          onSeeked={(e) => setCurrentTime(e.currentTarget.currentTime)}
+          onLoadedMetadata={(e) => {
+            setDuration(e.currentTarget.duration);
+            e.currentTarget.playbackRate = rate;
+          }}
+          onVolumeChange={(e) => {
+            setMuted(e.currentTarget.muted);
+            setVolume(e.currentTarget.volume);
+          }}
           onClick={togglePlay}
-          onError={onError}
+          onDoubleClick={(e) => {
+            e.preventDefault();
+            apply(scale > 1 ? 1 : 2, 0, 0);
+          }}
+          onWheel={(e) => {
+            if (isWatch) return;
+            const next = scale * (e.deltaY < 0 ? 1.15 : 1 / 1.15);
+            apply(next, tx, ty);
+          }}
+          onError={() => {
+            // 直链跳转偶发失败（如上游 5xx / 网络波动）时自动回退一次服务端代理流。
+            if (!useProxy) setUseProxy(true);
+            else onError();
+          }}
           aria-label={title}
           className="absolute inset-0 block h-full w-full object-contain"
           style={{ transform: `translate(${tx}px, ${ty}px) scale(${scale})`, transformOrigin: "center center" }}
@@ -408,10 +523,29 @@ function RecordingPlayback({
           <button
             type="button"
             onClick={() => toggleMute()}
-            className="absolute left-2.5 top-2.5 z-20 rounded-full px-3 py-1 text-xs text-white shadow"
-            style={{ backgroundColor: "rgba(24, 24, 27, 0.8)", border: "1px solid rgba(255, 255, 255, 0.2)" }}
+            className="absolute left-2.5 z-20 rounded-full px-3 py-1 text-xs text-white shadow"
+            style={{
+              top: "0.625rem",
+              backgroundColor: "rgba(24, 24, 27, 0.85)",
+              border: "1px solid rgba(255, 255, 255, 0.25)",
+            }}
           >
             已静音自动播放 · 点这里开声音
+          </button>
+        ) : null}
+        {buffering && !dragRef.current ? (
+          <div className="pointer-events-none absolute inset-0 flex items-center justify-center">
+            <span className="rounded-full px-3 py-1 text-xs text-white" style={{ backgroundColor: "rgba(12,12,14,0.7)" }}>加载中…</span>
+          </div>
+        ) : null}
+        {fallbackFs ? (
+          <button
+            type="button"
+            onClick={() => setFallbackFs(false)}
+            className="absolute right-2.5 top-2.5 z-20 rounded-full px-3 py-1 text-xs text-white"
+            style={{ backgroundColor: "rgba(24,24,27,0.8)", border: "1px solid rgba(255,255,255,0.2)" }}
+          >
+            退出全屏
           </button>
         ) : null}
         {caption.enabled && caption.text ? (
@@ -432,43 +566,94 @@ function RecordingPlayback({
           <div className="pointer-events-none absolute inset-x-3 bottom-2.5 flex justify-center sm:bottom-3">
             <span
               role="status"
-              className="rounded-full px-2.5 py-0.5 text-[11px] text-white/80 sm:text-xs"
-              style={{ backgroundColor: "rgba(12, 12, 14, 0.6)" }}
+              className="rounded-full px-2.5 py-0.5 text-[11px] text-white"
+              style={{ backgroundColor: "rgba(12, 12, 14, 0.7)" }}
             >
               {caption.status}
             </span>
           </div>
         ) : null}
       </div>
-      <div className="bg-black px-2 pb-1.5 pt-1 text-white">
-        <div
-          role="slider" tabIndex={0} aria-label="回放进度"
-          aria-valuemin={0} aria-valuemax={Math.round(duration || 0)} aria-valuenow={Math.round(currentTime)}
-          className="mb-1.5 h-1.5 w-full cursor-pointer overflow-hidden rounded-full bg-[#27272a]"
-          onClick={(e) => {
-            const rect = e.currentTarget.getBoundingClientRect();
-            if (rect.width > 0 && duration) seekTo(((e.clientX - rect.left) / rect.width) * duration);
-          }}
-          onKeyDown={(e) => {
-            if (e.key === "ArrowRight") seekTo(currentTime + 5);
-            if (e.key === "ArrowLeft") seekTo(currentTime - 5);
-          }}
-        >
-          <div className="h-full bg-white" style={{ width: duration ? `${Math.min(100, (currentTime / duration) * 100)}%` : "0%" }} />
+
+      <div className={cn("bg-black px-2.5 pb-2 pt-1 text-white sm:px-3", fallbackFs && "shrink-0 pb-3")}>
+        {/* 进度条：按住拖动只更新预览气泡，松手才 seek，避免拖动期间连发 Range 请求卡死 */}
+        <div className="relative pt-1 pb-0.5">
+          {(hoverTime != null || dragTime != null) && duration > 0 ? (
+            <div
+              className="pointer-events-none absolute -top-3 z-30 rounded px-1.5 py-0.5 text-[10px] font-medium text-white"
+              style={{
+                left: `${hoverTime != null && dragTime == null ? hoverPct : progressPct}%`,
+                backgroundColor: "rgba(24,24,27,0.95)",
+                border: "1px solid #3f3f46",
+                transform: "translateX(-50%)",
+              }}
+            >
+              {fmtClock(dragTime ?? hoverTime ?? 0)}
+            </div>
+          ) : null}
+          <div
+            ref={barRef}
+            role="slider" tabIndex={0} aria-label="回放进度"
+            aria-valuemin={0} aria-valuemax={Math.round(duration || 0)} aria-valuenow={Math.round(shownTime)}
+            className="group relative flex h-5 w-full cursor-pointer items-center select-none"
+            style={{ touchAction: "none" }}
+            onPointerDown={(e) => {
+              if (e.button !== 0 && e.pointerType === "mouse") return;
+              e.preventDefault();
+              dragRef.current = true;
+              e.currentTarget.setPointerCapture(e.pointerId);
+              setDragTime(ratioFromEvent(e.clientX) * (duration || 0));
+            }}
+            onPointerMove={(e) => {
+              if (dragRef.current) {
+                setDragTime(ratioFromEvent(e.clientX) * (duration || 0));
+              } else if (e.pointerType === "mouse") {
+                setHoverTime(ratioFromEvent(e.clientX) * (duration || 0));
+              }
+            }}
+            onPointerUp={(e) => {
+              if (dragRef.current) {
+                const target = ratioFromEvent(e.clientX) * (duration || 0);
+                dragRef.current = false;
+                setDragTime(null);
+                seekTo(target);
+                setCurrentTime(target);
+              }
+            }}
+            onPointerCancel={() => { dragRef.current = false; setDragTime(null); }}
+            onPointerLeave={() => { if (!dragRef.current) setHoverTime(null); }}
+            onKeyDown={(e) => {
+              if (e.key === "ArrowRight") { e.stopPropagation(); seekTo(currentTime + 5); }
+              if (e.key === "ArrowLeft") { e.stopPropagation(); seekTo(currentTime - 5); }
+            }}
+          >
+            <div className="relative h-1 w-full overflow-visible rounded-full bg-[#27272a]">
+              <div className="h-full rounded-full bg-white" style={{ width: `${progressPct}%` }} />
+              <div
+                className="absolute top-1/2 size-2.5 rounded-full bg-white opacity-0 group-hover:opacity-100"
+                style={{ left: `${progressPct}%`, transform: "translate(-50%, -50%)", opacity: dragTime != null || hoverTime != null ? 1 : undefined }}
+              />
+            </div>
+          </div>
         </div>
-        <div className="flex flex-nowrap items-center gap-1">
+
+        <div className="mt-1 flex flex-nowrap items-center gap-1">
           <Button type="button" variant="outline" size="icon-sm" aria-label={playing ? "暂停" : "播放"} onClick={togglePlay} className={chip}>
             {playing ? <Pause /> : <Play />}
           </Button>
-          <span className="tnum shrink-0 px-0.5 text-[11px] text-white/85 sm:px-1 sm:text-xs">{fmtClock(currentTime)}/{fmtClock(duration)}</span>
-          <Button type="button" variant="outline" size="sm" aria-label="后退15秒" className={`${chip} shrink-0 px-1.5 text-[11px] sm:px-2 sm:text-xs`}
-            onClick={() => seekTo(currentTime - 15)}>
-            -15s
-          </Button>
-          <Button type="button" variant="outline" size="sm" aria-label="快进15秒" className={`${chip} shrink-0 px-1.5 text-[11px] sm:px-2 sm:text-xs`}
-            onClick={() => seekTo(currentTime + 15)}>
-            +15s
-          </Button>
+          <span className="tnum shrink-0 px-0.5 text-[11px] text-white sm:px-1 sm:text-xs">{fmtClock(shownTime)}/{fmtClock(duration)}</span>
+          {!isWatch ? (
+            <div className="ml-1 hidden items-center gap-1 sm:flex">
+              <Button type="button" variant="outline" size="sm" aria-label="后退15秒" className={`${chip} shrink-0 px-2 text-xs`}
+                onClick={() => seekTo(currentTime - 15)}>
+                -15s
+              </Button>
+              <Button type="button" variant="outline" size="sm" aria-label="快进15秒" className={`${chip} shrink-0 px-2 text-xs`}
+                onClick={() => seekTo(currentTime + 15)}>
+                +15s
+              </Button>
+            </div>
+          ) : null}
           <div className="ml-auto flex shrink-0 items-center gap-1">
             <Button
               type="button" variant="outline" size="sm"
@@ -477,29 +662,54 @@ function RecordingPlayback({
               onClick={() => captionCtl.current?.toggle()}
               className={`${caption.enabled ? "bg-white text-[#18181b] hover:bg-[#e4e4e7] hover:text-[#18181b]" : chip} px-2 text-xs`}
             >
-              <Captions data-icon="inline-start" />字幕
+              <Captions />{isWatch ? "" : <span className="ml-1">字幕</span>}
             </Button>
-            <Button type="button" variant="outline" size="icon-sm" aria-label={muted ? "取消静音" : "静音"} onClick={toggleMute} className={chip}>
-              {muted ? <VolumeX /> : <Volume2 />}
-            </Button>
+            <div className="flex items-center gap-1">
+              <Button type="button" variant="outline" size="icon-sm" aria-label={muted ? "取消静音" : "静音"} onClick={toggleMute} className={chip}>
+                {muted ? <VolumeX /> : <Volume2 />}
+              </Button>
+              {!isWatch ? (
+                <input
+                  type="range" min={0} max={1} step={0.05}
+                  value={muted ? 0 : volume}
+                  aria-label="回放音量"
+                  className="hidden h-4 w-14 cursor-pointer md:block"
+                  style={{ accentColor: "#ffffff" }}
+                  onChange={(e) => {
+                    const nv = Number(e.currentTarget.value);
+                    const v = videoRef.current;
+                    if (!v) return;
+                    v.volume = nv;
+                    v.muted = nv === 0;
+                    setVolume(nv);
+                    setMuted(nv === 0);
+                    if (nv > 0) setAutoMuted(false);
+                  }}
+                />
+              ) : null}
+            </div>
             {!isWatch ? (
-              <>
-                <Button type="button" variant="outline" size="icon-sm" aria-label="缩小" onClick={() => apply(scale / 1.5, tx / 1.5, ty / 1.5)} className={chip}>
-                  <Minus />
-                </Button>
-                <Button type="button" variant="outline" size="icon-sm" aria-label="复位缩放" onClick={() => apply(1, 0, 0)} className={chip}>
-                  <RotateCcw />
-                </Button>
-                <Button type="button" variant="outline" size="icon-sm" aria-label="放大" onClick={() => apply(scale * 1.5, tx, ty)} className={chip}>
-                  <Plus />
-                </Button>
-              </>
+              <Button
+                type="button" variant="outline" size="sm" aria-label="播放倍速"
+                title="切换播放倍速" onClick={cycleRate}
+                className={`${chip} px-2 text-xs`}
+              >
+                {rate}x
+              </Button>
             ) : null}
+            <Button
+              type="button" variant="outline" size="icon-sm" aria-label="全屏" title="全屏 (F)"
+              onClick={() => void toggleFullscreen()} className={chip}
+            >
+              <Maximize />
+            </Button>
           </div>
         </div>
       </div>
     </div>
   );
+
+  return fallbackFs ? createPortal(playerBody, document.body) : playerBody;
 }
 
 function FileDownload({ name }: { name: string }) {
@@ -1245,6 +1455,7 @@ export function RecordingsPage() {
                 src={`/api/v1/dss/record/files/${encodeURIComponent(playName)}/play`}
                 isWatch={isWatch}
                 videoRef={videoRef}
+                onClose={closePlayer}
                 onError={() => setPlayError(true)}
               />
             )}

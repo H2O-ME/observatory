@@ -981,6 +981,7 @@ class StreamHub:
         self._idle: asyncio.TimerHandle | None = None
         self._stopping = False
         self._produced_any = False
+        self._last_media_mono = 0.0
 
     @property
     def key(self) -> tuple[str, str, str]:
@@ -1269,6 +1270,7 @@ class StreamHub:
                     jpg = bytes(buf[s : e + 2])
                     del buf[: e + 2]
                     self._produced_any = True
+                    self._last_media_mono = time.monotonic()
                     self._broadcast(jpg)
             return
 
@@ -1314,6 +1316,7 @@ class StreamHub:
                         pending += box
                     else:
                         self._produced_any = True
+                        self._last_media_mono = time.monotonic()
                         self._broadcast(pending + box)
                         pending = b""
                     self._pending_moof = pending
@@ -1365,6 +1368,36 @@ def _discard_dead_hub(hub: Any, relay_mgr: Any) -> None:
                 t.cancel()
 
 
+def _hub_direct_forced(relay_mgr: Any, cid: str) -> bool:
+    """True when the user forced direct mode or this cid is in relay cooldown."""
+    sync = getattr(relay_mgr, "sync_mode_from_cache", None)
+    if callable(sync):
+        with contextlib.suppress(Exception):
+            sync()
+    if getattr(relay_mgr, "mode", "auto") == "direct":
+        return True
+    in_cd = getattr(relay_mgr, "in_cooldown", None)
+    if callable(in_cd):
+        with contextlib.suppress(Exception):
+            return bool(in_cd(cid))
+    return False
+
+
+def _retire_hub(hub: Any, relay_mgr: Any, *, send_stop: bool = True) -> None:
+    """Gracefully stop a hub so attached viewers reconnect onto the new mode."""
+    from .dss_relay import RemoteHub  # noqa: PLC0415
+
+    if isinstance(hub, RemoteHub):
+        with contextlib.suppress(Exception):
+            hub._terminate_subscribers()
+        if send_stop:
+            with contextlib.suppress(Exception):
+                hub.stop()
+    else:
+        with contextlib.suppress(Exception):
+            hub.stop()
+
+
 async def acquire_hub(
     cid: str,
     mode: str,
@@ -1375,6 +1408,7 @@ async def acquire_hub(
 ) -> tuple[Any, asyncio.Queue[bytes]]:
     from .dss_relay import RemoteHub, manager as relay_mgr  # noqa: PLC0415
 
+    direct_forced = _hub_direct_forced(relay_mgr, cid)
     key = (cid, mode, quality)
     for k in list(_hubs):
         h = _hubs[k]
@@ -1385,11 +1419,12 @@ async def acquire_hub(
             _discard_dead_hub(h, relay_mgr)
             _hubs.pop(k, None)
     hub = _hubs.get(key)
-    if hub is not None and isinstance(hub, RemoteHub) and (not relay_mgr.online or hub._stopping):
-        if not relay_mgr.online:
-            with contextlib.suppress(Exception):
-                hub.stop()
-        _discard_dead_hub(hub, relay_mgr)
+    if hub is not None and isinstance(hub, RemoteHub) and (direct_forced or not relay_mgr.online or hub._stopping):
+        # Mode forced to direct / cid cooling down / relay offline: retire RemoteHub
+        # and let the next block build a local StreamHub. Existing local StreamHubs
+        # are intentionally kept even when relay comes back online (avoids mid-stream
+        # source flip / corrupted frames).
+        _retire_hub(hub, relay_mgr, send_stop=(direct_forced or not relay_mgr.online))
         _hubs.pop(key, None)
         hub = None
     if hub is not None and _hub_task_dead(hub):
@@ -1397,7 +1432,7 @@ async def acquire_hub(
         _hubs.pop(key, None)
         hub = None
     if hub is None:
-        if relay_mgr.online:
+        if relay_mgr.online and not direct_forced:
             candidate = relay_mgr.hubs.get(key)
             if candidate is not None and (candidate._stopping or _hub_task_dead(candidate)):
                 relay_mgr._forget(candidate)
@@ -1448,6 +1483,7 @@ class AudioHub:
         self.subs: set[asyncio.Queue[bytes]] = set()
         self.ref_count = 0
         self.lock = asyncio.Lock()
+        self._last_media_mono = 0.0
 
     async def add_subscriber(self) -> asyncio.Queue[bytes]:
         q: asyncio.Queue[bytes] = asyncio.Queue(maxsize=20)
@@ -1481,6 +1517,8 @@ class AudioHub:
             t.cancel()
 
     def _broadcast(self, data: bytes) -> None:
+        if data:
+            self._last_media_mono = time.monotonic()
         for q in list(self.subs):
             while q.full():
                 with contextlib.suppress(asyncio.QueueEmpty):
@@ -1580,14 +1618,15 @@ _audio_hubs: dict[str, Any] = {}
 async def acquire_audio_hub(cid: str, settings: Any) -> tuple[Any, asyncio.Queue[bytes]]:
     from .dss_relay import RemoteHub, manager as relay_mgr  # noqa: PLC0415
 
+    direct_forced = _hub_direct_forced(relay_mgr, cid)
     for k in list(_audio_hubs):
         h = _audio_hubs[k]
         if _hub_task_dead(h) or (h.ref_count == 0 and (h.task is None or h.task.done())):
             _discard_dead_hub(h, relay_mgr)
             _audio_hubs.pop(k, None)
     hub = _audio_hubs.get(cid)
-    if isinstance(hub, RemoteHub) and not relay_mgr.online:
-        hub.stop()
+    if isinstance(hub, RemoteHub) and (direct_forced or not relay_mgr.online):
+        _retire_hub(hub, relay_mgr, send_stop=(direct_forced or not relay_mgr.online))
         _audio_hubs.pop(cid, None)
         hub = None
     if hub is not None and _hub_task_dead(hub):
@@ -1597,7 +1636,7 @@ async def acquire_audio_hub(cid: str, settings: Any) -> tuple[Any, asyncio.Queue
             relay_mgr.hubs.pop((cid, "audio", "mid"), None)
         hub = None
     if hub is None:
-        if relay_mgr.online:
+        if relay_mgr.online and not direct_forced:
             key = (cid, "audio", "mid")
             hub = relay_mgr.hubs.get(key)
             if hub is not None and _hub_task_dead(hub):
@@ -1643,6 +1682,236 @@ async def close_dss(app: Any) -> None:
 @router.get("/status")
 async def dss_status(request: Request) -> dict[str, Any]:
     return get_pool(get_settings(request)).status()
+
+
+# ---------------------------------------------------------------------------
+# Link topology / link mode (relay vs local direct)
+# ---------------------------------------------------------------------------
+
+_bridge_health_cache: dict[str, Any] = {"checked": 0.0, "port": 0, "healthy": False}
+
+
+def _tcp_probe(port: int) -> bool:
+    try:
+        with socket.create_connection(("127.0.0.1", port), timeout=0.5):
+            return True
+    except OSError:
+        return False
+
+
+async def _bridge_healthy(settings: Any) -> bool:
+    port = int(getattr(settings, "dss_local_bridge_port", 19100) or 19100)
+    now = time.monotonic()
+    cache = _bridge_health_cache
+    if cache.get("port") == port and now - float(cache.get("checked") or 0.0) < 5.0:
+        return bool(cache.get("healthy"))
+    healthy = await asyncio.to_thread(_tcp_probe, port)
+    cache.update({"port": port, "checked": time.monotonic(), "healthy": healthy})
+    return healthy
+
+
+def apply_link_mode(mode: str) -> str:
+    """Apply a link mode change to the runtime manager and retire mismatched hubs."""
+    from .dss_relay import RemoteHub, manager as relay_mgr  # noqa: PLC0415
+
+    relay_mgr.apply_mode(mode)
+    if mode == "direct":
+        for key, hub in list(_hubs.items()):
+            if isinstance(hub, RemoteHub):
+                _retire_hub(hub, relay_mgr, send_stop=True)
+                _hubs.pop(key, None)
+        for key, hub in list(_audio_hubs.items()):
+            if isinstance(hub, RemoteHub):
+                _retire_hub(hub, relay_mgr, send_stop=True)
+                _audio_hubs.pop(key, None)
+    return relay_mgr.mode
+
+
+def _find_stream_hub(cid: str, relay_mgr: Any = None) -> Any:
+    candidates: list[tuple[tuple[str, str, str], Any]] = []
+    seen: set[int] = set()
+    pools: list[dict[Any, Any]] = [dict(_hubs)]
+    if relay_mgr is not None:
+        pools.append(dict(getattr(relay_mgr, "hubs", {}) or {}))
+    for pool in pools:
+        for key, hub in list(pool.items()):
+            if not isinstance(key, tuple) or len(key) < 3 or key[0] != cid:
+                continue
+            if id(hub) in seen or _hub_task_dead(hub):
+                continue
+            seen.add(id(hub))
+            candidates.append((key, hub))
+    candidates.sort(key=lambda kv: 0 if kv[0][1] == "mp4" else 1)
+    if candidates:
+        return candidates[0][1]
+    audio = _audio_hubs.get(cid)
+    if audio is not None and not _hub_task_dead(audio):
+        return audio
+    return None
+
+
+def _stream_info_for(cid: str, relay_mgr: Any, now: float) -> dict[str, Any]:
+    from .dss_relay import RemoteHub  # noqa: PLC0415
+
+    hub = _find_stream_hub(cid, relay_mgr)
+    empty = {
+        "cid": cid,
+        "source_type": "none",
+        "source_agent": None,
+        "quality": "",
+        "mode": "",
+        "viewers": 0,
+        "restarts": 0,
+        "fallback_active": False,
+        "last_media_age_s": None,
+    }
+    if hub is None:
+        return empty
+    is_remote = isinstance(hub, RemoteHub)
+    viewers = getattr(hub, "ref_count", None)
+    if viewers is None:
+        viewers = len(getattr(hub, "subs", ()) or ())
+    last_m = float(getattr(hub, "_last_media_mono", 0.0) or 0.0)
+    if is_remote:
+        media_seen = bool(getattr(hub, "_received_media", False))
+        relay_ok = bool(relay_mgr.online) and not getattr(hub, "_stopping", False)
+        source_type = "relay" if relay_ok else "none"
+        source_agent = (getattr(hub, "source_agent", None) or getattr(hub, "pinned_agent", None)) if relay_ok else None
+        restarts = int(getattr(hub, "restart_count", 0) or 0)
+        quality = str(getattr(hub, "quality", "") or "")
+        mode = str(getattr(hub, "mode", "") or "")
+    elif isinstance(hub, (StreamHub, AudioHub)):
+        if isinstance(hub, AudioHub):
+            media_seen = bool(getattr(hub, "_last_media_mono", 0.0) or 0.0)
+            mode = "audio"
+            quality = "mid"
+        else:
+            media_seen = bool(getattr(hub, "_produced_any", False))
+            mode = str(getattr(hub, "mode", "") or "")
+            quality = str(getattr(hub, "quality", "") or "")
+        source_type = "direct"
+        source_agent = None
+        restarts = 0
+    else:
+        return empty
+    last_age = round(max(0.0, now - last_m), 3) if (last_m and media_seen) else None
+    in_cooldown = False
+    in_cd_fn = getattr(relay_mgr, "in_cooldown", None)
+    if callable(in_cd_fn):
+        with contextlib.suppress(Exception):
+            in_cooldown = bool(in_cd_fn(cid))
+    fallback_active = bool(getattr(relay_mgr, "mode", "auto") == "auto" and source_type == "direct" and in_cooldown)
+    return {
+        "cid": cid,
+        "source_type": source_type,
+        "source_agent": source_agent,
+        "quality": quality,
+        "mode": mode,
+        "viewers": int(viewers),
+        "restarts": restarts,
+        "fallback_active": fallback_active,
+        "last_media_age_s": last_age,
+    }
+
+
+@router.get("/link-topology")
+async def dss_link_topology(request: Request, cid: str | None = Query(default=None)) -> dict[str, Any]:
+    from .dss_relay import RemoteHub, manager as relay_mgr  # noqa: PLC0415
+
+    database = getattr(request.app.state, "db", None)
+    with contextlib.suppress(Exception):
+        await relay_mgr.load_mode(database)
+    s = get_settings(request)
+    now = time.monotonic()
+    stream = _stream_info_for(cid, relay_mgr, now) if cid else None
+    cid_hubs: list[Any] = []
+    if cid:
+        seen: set[int] = set()
+        for hub in list(relay_mgr.hubs.values()) + list(_hubs.values()):
+            if id(hub) in seen or not isinstance(hub, RemoteHub):
+                continue
+            if getattr(hub, "cid", None) == cid:
+                seen.add(id(hub))
+                cid_hubs.append(hub)
+    known = relay_mgr.known_agents()
+    agents: list[dict[str, Any]] = []
+    for name in sorted(known):
+        lanes = relay_mgr.agent_lanes(name)
+        online = lanes > 0
+        connected, disconnected, bytes_recent, media_age = relay_mgr.agent_recent_counts(name, now)
+        active_streams = sum(
+            1
+            for hub in relay_mgr.hubs.values()
+            if isinstance(hub, RemoteHub)
+            and not getattr(hub, "_stopping", False)
+            and (getattr(hub, "pinned_agent", None) == name or getattr(hub, "source_agent", None) == name)
+        )
+        selected = any(
+            getattr(hub, "pinned_agent", None) == name or getattr(hub, "source_agent", None) == name for hub in cid_hubs
+        )
+        is_source = bool(
+            stream
+            and stream.get("source_type") == "relay"
+            and stream.get("source_agent") == name
+        )
+        if not online:
+            status = "offline"
+        elif disconnected >= 3 or (media_age is not None and media_age > 10.0):
+            status = "degraded"
+        elif active_streams == 0:
+            status = "idle"
+        else:
+            status = "healthy"
+        agents.append(
+            {
+                "name": name,
+                "lanes": lanes,
+                "online": online,
+                "connected_recent": connected,
+                "disconnected_recent": disconnected,
+                "bytes_recent": bytes_recent,
+                "media_age_s": round(media_age, 3) if media_age is not None else None,
+                "active_streams": active_streams,
+                "selected_for_cid": bool(selected),
+                "is_source": is_source,
+                "status": status,
+            }
+        )
+    healthy_bridge = await _bridge_healthy(s)
+    return {
+        "mode": getattr(relay_mgr, "mode", "auto"),
+        "relay_online": bool(relay_mgr.online),
+        "lane_count": len(relay_mgr.lanes),
+        "agents": agents,
+        "bridge": {
+            "healthy": bool(healthy_bridge),
+            "host": str(getattr(s, "dss_rtsp_tunnel_host", "") or ""),
+        },
+        "stream": stream,
+    }
+
+
+@router.post("/link-mode")
+async def dss_link_mode(request: Request) -> dict[str, Any]:
+    from .dss_relay import manager as relay_mgr  # noqa: PLC0415
+
+    try:
+        body = await request.json()
+    except Exception:  # noqa: BLE001
+        body = None
+    if not isinstance(body, dict):
+        raise AppError("BAD_REQUEST", "请求体不合法", http_status=400)
+    mode = str(body.get("mode") or "").strip()
+    if mode not in ("auto", "direct"):
+        raise AppError("BAD_REQUEST", "mode 只能是 auto 或 direct", http_status=400)
+    database = getattr(request.app.state, "db", None)
+    try:
+        await relay_mgr.set_mode(database, mode)
+    except Exception as exc:  # noqa: BLE001
+        log.warning("dss link-mode persist failed, applying runtime only: %s", exc)
+        relay_mgr.apply_mode(mode)
+    apply_link_mode(mode)
+    return {"mode": relay_mgr.mode}
 
 
 def _merge_relay_cameras(base: list[dict[str, Any]], relay_cams: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -2274,19 +2543,51 @@ async def dss_record_captions(
     return await recording_captions.window(_ensure_recorder(request), name, start_s, request)
 
 
+def _raise_webdav_read_error(exc: Exception) -> None:
+    from .dss_webdav import WebDavUpstreamError  # noqa: PLC0415
+
+    if isinstance(exc, WebDavUpstreamError) and exc.status_code in (404, 410):
+        raise AppError("BAD_REQUEST", f"远端录像不存在（HTTP {exc.status_code}）", http_status=404) from None
+    if isinstance(exc, WebDavUpstreamError):
+        raise AppError("INTERNAL", f"从 WebDAV 读取录像失败：{exc}", retryable=True, http_status=502) from None
+    if isinstance(exc, AppError):
+        raise exc
+    raise AppError("INTERNAL", f"从 WebDAV 读取录像失败：{exc}", retryable=True, http_status=502) from None
+
+
 @router.get("/record/files/{name}/play")
-async def dss_record_play(name: str, request: Request) -> Response:
+async def dss_record_play(name: str, request: Request, proxy: int = Query(default=0)) -> Response:
+    from fastapi.responses import RedirectResponse  # noqa: PLC0415
+
     rec_mgr = _ensure_recorder(request)
     p = rec_mgr.resolve_file(name)
     if p is not None:
         return _stream_file_range(p, request, False, name)
     if rec_mgr.webdav is not None and rec_mgr.webdav.has_remote(name):
+        if not proxy and request.method == "GET":
+            final_url: str | None = None
+            try:
+                final_url = await rec_mgr.webdav.resolve_remote_final_url(name)
+            except Exception:  # noqa: BLE001
+                final_url = None
+            if isinstance(final_url, str) and final_url.startswith(("http://", "https://")):
+                return RedirectResponse(
+                    url=final_url,
+                    status_code=302,
+                    headers={"Cache-Control": "private, no-store"},
+                )
         try:
-            return await rec_mgr.webdav.open_remote_stream(
+            resp = await rec_mgr.webdav.open_remote_stream(
                 name, request.headers.get("range"), False, head_only=request.method == "HEAD"
             )
         except Exception as exc:  # noqa: BLE001
-            raise AppError.internal(f"从 WebDAV 读取录像失败：{exc}") from None
+            _raise_webdav_read_error(exc)
+            raise AssertionError("unreachable") from exc
+        if getattr(resp, "status_code", 200) >= 400:
+            with contextlib.suppress(Exception):
+                await resp.aclose()
+            raise AppError("INTERNAL", "从 WebDAV 读取录像失败：上游返回错误状态", retryable=True, http_status=502)
+        return resp
     raise AppError.gone("录像文件不存在")
 
 
@@ -2300,7 +2601,8 @@ async def dss_record_download(name: str, request: Request, download: int = Query
         try:
             return await rec_mgr.webdav.open_remote_stream(name, request.headers.get("range"), bool(download))
         except Exception as exc:  # noqa: BLE001
-            raise AppError.internal(f"从 WebDAV 读取录像失败：{exc}") from None
+            _raise_webdav_read_error(exc)
+            raise AssertionError("unreachable") from exc
     raise AppError.gone("录像文件不存在")
 
 

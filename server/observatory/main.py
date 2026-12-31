@@ -798,6 +798,10 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         directory=directory_name,
         agent_config_provider="console" if app.state.agent_config_provider else "defaults",
     )
+    with contextlib.suppress(Exception):
+        from .console.dss_relay import manager as relay_mgr
+
+        await relay_mgr.load_mode(database)
     await _start_media(app, database)
     _wire_frame_events(app)
     with contextlib.suppress(Exception):

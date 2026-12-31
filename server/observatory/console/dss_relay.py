@@ -28,6 +28,10 @@ log = logging.getLogger(__name__)
 ws_router = APIRouter(prefix="/dss-relay", tags=["dss-relay"])
 config_router = APIRouter(prefix="/dss-relay", tags=["dss-relay"])
 HUB_CHECK_INTERVAL_S = 2.0
+AGENT_RECENT_WINDOW_S = 60.0
+RELAY_COOLDOWN_S = 600.0
+RELAY_RESTART_WINDOW_S = 120.0
+RELAY_RESTART_LIMIT = 4
 
 
 async def _hub_sleep(seconds: float) -> None:
@@ -63,6 +67,10 @@ class RemoteHub:
         self._last_stray_stop_mono = 0.0
         self._last_switch_mono = 0.0
         self._last_raw_mono = 0.0
+        # Monotonic lifetime restart counter (never reset across failovers).
+        self.restart_count = 0
+        self._recent_restarts: list[float] = []
+        self._consecutive_first_timeouts = 0
         # Raw push (kind=10 H.264 Annex-B, kind=11 G.711 audio) server-side converters.
         self._raw_queues: dict[str, asyncio.Queue[bytes | None]] = {}
         self._raw_tasks: dict[str, asyncio.Task[None]] = {}
@@ -337,6 +345,9 @@ class RemoteHub:
             return
 
         self._last_media_mono = now
+        recorder = getattr(self.mgr, "agent_media", None)
+        if callable(recorder) and agent and kind in (1, 2, 3, 4):
+            recorder(agent, len(payload))
         if kind == 2:  # mp4 init
             self.source_agent = agent or self.source_agent
             if not self.header:
@@ -366,10 +377,12 @@ class RemoteHub:
                 return  # wait for init
             self.source_agent = agent or self.source_agent
             self._received_media = True
+            self._consecutive_first_timeouts = 0
             self._broadcast_mp4(payload)
         elif kind == 1:  # mjpeg frame
             self.source_agent = agent or self.source_agent
             self._received_media = True
+            self._consecutive_first_timeouts = 0
             for q in list(self.subs):
                 while q.full():
                     with contextlib.suppress(asyncio.QueueEmpty):
@@ -379,6 +392,7 @@ class RemoteHub:
         elif kind == 4:  # audio PCM
             self.source_agent = agent or self.source_agent
             self._received_media = True
+            self._consecutive_first_timeouts = 0
             for q in list(self.subs):
                 while q.full():
                     with contextlib.suppress(asyncio.QueueEmpty):
@@ -433,7 +447,7 @@ class RemoteHub:
         tried_agents: set[str] = set()
         if self.pinned_agent:
             tried_agents.add(self.pinned_agent)
-        restart_count = 0
+        self.restart_count = 0
         try:
             while True:
                 await _hub_sleep(HUB_CHECK_INTERVAL_S)
@@ -446,7 +460,7 @@ class RemoteHub:
                     and self.source_agent not in online_agents
                     and now - self._last_media_mono > 8.0
                 )
-                first_budget = 12.0 if restart_count == 0 else 20.0
+                first_budget = 12.0 if self.restart_count == 0 else 20.0
                 first_timeout = not self._received_media and now - self._started_mono > first_budget
                 media_stall = self._received_media and now - self._last_media_mono > 18.0
                 # Raw push mode: if raw packets stopped arriving entirely for 20s,
@@ -461,21 +475,44 @@ class RemoteHub:
                     # Unattended resilience: while viewers (or recorders) are still
                     # attached, NEVER give up and kick them — keep failing over with
                     # bounded backoff. Only a hub nobody watches may retire early.
-                    if restart_count >= 8 and not self.subs:
+                    if self.restart_count >= 8 and not self.subs:
                         log.info("dss relay hub %s %s idle after retries; retiring (%s)", self.mode, self.cid, reason)
                         self._terminate_subscribers()
                         break
                     target = (fresh_candidates or ([alt] if alt else []))[:1]
                     new_agent = target[0] if target else self.pinned_agent
+                    only_self = not new_agent or new_agent == self.pinned_agent
+
+                    # Push health cooldown: stop banging on a broken school encoder
+                    # and mark this cid so callers fall back to local direct RTSP.
+                    self._recent_restarts = [t for t in self._recent_restarts if now - t <= RELAY_RESTART_WINDOW_S]
+                    if reason == "first-media timeout":
+                        self._consecutive_first_timeouts += 1
+                    else:
+                        self._consecutive_first_timeouts = 0
+                    too_many_restarts = len(self._recent_restarts) >= RELAY_RESTART_LIMIT - 1
+                    single_self_loop = reason == "first-media timeout" and only_self and self._consecutive_first_timeouts >= 2
+                    if too_many_restarts or single_self_loop:
+                        log.warning(
+                            "dss relay hub %s %s unhealthy (%s, restarts=%s, recent=%s, only_self=%s); cooling down %ss",
+                            self.mode, self.cid, reason, self.restart_count, len(self._recent_restarts), only_self,
+                            int(RELAY_COOLDOWN_S),
+                        )
+                        marker = getattr(self.mgr, "mark_cooldown", None)
+                        if callable(marker):
+                            marker(self.cid, RELAY_COOLDOWN_S)
+                        self._terminate_subscribers()
+                        break
+                    self._recent_restarts.append(now)
                     if new_agent:
                         tried_agents.add(new_agent)
-                    restart_count += 1
-                    if restart_count % 6 == 0:
+                    self.restart_count += 1
+                    if self.restart_count % 6 == 0:
                         # Periodically forget failed hosts so a recovered school box is retried.
                         tried_agents.clear()
                     log.info(
                         "dss relay hub %s %s restarting (%s), switching %s -> %s (attempt %s)",
-                        self.mode, self.cid, reason, self.pinned_agent, new_agent, restart_count,
+                        self.mode, self.cid, reason, self.pinned_agent, new_agent, self.restart_count,
                     )
                     # Restart encoder on old agent too (stopStream shortens its lease so
                     # a stale zombie encoder does not keep pushing kind=5 later).
@@ -523,10 +560,156 @@ class RelayManager:
         self.last_hello_mono = 0.0
         self.accounts: list[str] = []
         self._rr_counter = 0
+        # Runtime stats for /link-topology (pure memory).
+        self._known_agents: set[str] = set()
+        self.last_disconnected_at: dict[str, float] = {}
+        self.connected_recent: dict[str, list[float]] = {}
+        self.disconnected_recent: dict[str, list[float]] = {}
+        self.bytes_recent: dict[str, list[tuple[float, int]]] = {}
+        self.last_media_mono: dict[str, float] = {}
+        # Per-cid relay cooldown (monotonic deadline) after repeated unhealthy retries.
+        self.cooldown_until: dict[str, float] = {}
+        # Runtime link mode: "auto" (relay preferred, fallback direct) or "direct".
+        self._mode = "auto"
+        self._mode_loaded = False
+
+    @property
+    def mode(self) -> str:
+        return self._mode
+
+    @mode.setter
+    def mode(self, value: str) -> None:
+        self._mode = value if value in ("auto", "direct") else "auto"
+        self._mode_loaded = True
 
     @property
     def online(self) -> bool:
         return len(self.lanes) > 0
+
+    # -- agent liveness statistics ------------------------------------------
+    def _prune_agent(self, agent: str, now: float | None = None) -> None:
+        now = _hub_monotonic() if now is None else now
+        for bucket in (self.connected_recent, self.disconnected_recent):
+            lst = bucket.get(agent)
+            if lst is not None:
+                bucket[agent] = [t for t in lst if now - t <= AGENT_RECENT_WINDOW_S]
+        samples = self.bytes_recent.get(agent)
+        if samples is not None:
+            self.bytes_recent[agent] = [(t, n) for t, n in samples if now - t <= AGENT_RECENT_WINDOW_S]
+
+    def agent_connected(self, agent: str) -> None:
+        name = agent or "default"
+        now = _hub_monotonic()
+        self._known_agents.add(name)
+        self.last_disconnected_at[name] = 0.0
+        self.connected_recent.setdefault(name, []).append(now)
+        self._prune_agent(name, now)
+
+    def agent_disconnected(self, agent: str) -> None:
+        name = agent or "default"
+        now = _hub_monotonic()
+        self._known_agents.add(name)
+        self.disconnected_recent.setdefault(name, []).append(now)
+        if self.agent_lanes(name) == 0:
+            self.last_disconnected_at[name] = time.time()
+        self._prune_agent(name, now)
+
+    def agent_media(self, agent: str, nbytes: int = 0) -> None:
+        name = agent or "default"
+        now = _hub_monotonic()
+        self._known_agents.add(name)
+        self.last_media_mono[name] = now
+        if nbytes > 0:
+            self.bytes_recent.setdefault(name, []).append((now, int(nbytes)))
+        self._prune_agent(name, now)
+
+    def agent_recent_counts(self, agent: str, now: float | None = None) -> tuple[int, int, int, float | None]:
+        now = _hub_monotonic() if now is None else now
+        self._prune_agent(agent, now)
+        connected = len(self.connected_recent.get(agent, ()))
+        disconnected = len(self.disconnected_recent.get(agent, ()))
+        total_bytes = sum(n for _t, n in self.bytes_recent.get(agent, ()))
+        last_media = self.last_media_mono.get(agent)
+        age = max(0.0, now - last_media) if last_media else None
+        return connected, disconnected, total_bytes, age
+
+    def agent_lanes(self, agent: str) -> int:
+        return sum(1 for name in self.lane_agents.values() if name == agent)
+
+    def known_agents(self) -> set[str]:
+        return (
+            set(self._known_agents)
+            | set(self.lane_agents.values())
+            | set(self.last_media_mono)
+            | set(self.last_disconnected_at)
+            | set(self.connected_recent)
+            | set(self.disconnected_recent)
+            | set(self.bytes_recent)
+        )
+
+    # -- cooldown -----------------------------------------------------------
+    def mark_cooldown(self, cid: str, seconds: float = RELAY_COOLDOWN_S) -> None:
+        self.cooldown_until[cid] = _hub_monotonic() + float(seconds)
+
+    def clear_cooldown(self, cid: str) -> None:
+        self.cooldown_until.pop(cid, None)
+
+    def in_cooldown(self, cid: str) -> bool:
+        until = self.cooldown_until.get(cid)
+        if not until:
+            return False
+        if until > _hub_monotonic():
+            return True
+        self.cooldown_until.pop(cid, None)
+        return False
+
+    # -- link mode ----------------------------------------------------------
+    def apply_mode(self, mode: str) -> str:
+        self.mode = mode
+        return self._mode
+
+    def sync_mode_from_cache(self) -> str:
+        """Synchronously adopt the cached settings value if not loaded yet."""
+        if self._mode_loaded:
+            return self.mode
+        try:
+            from .settings_store import get_store  # noqa: PLC0415
+
+            values = get_store().cached()
+        except Exception:  # noqa: BLE001
+            values = None
+        if values is not None:
+            raw = str(values.get("dss_relay_mode") or "auto")
+            self.apply_mode(raw)
+        return self.mode
+
+    async def load_mode(self, database: Any = None) -> str:
+        if self._mode_loaded:
+            return self.mode
+        values: dict[str, Any] | None = None
+        if database is not None:
+            try:
+                from .settings_store import get_store  # noqa: PLC0415
+
+                async with database.sessionmaker() as session:
+                    values = await get_store().load(session)
+            except Exception:  # noqa: BLE001
+                values = None
+        if values is None:
+            return self.sync_mode_from_cache()
+        raw = str(values.get("dss_relay_mode") or "auto")
+        return self.apply_mode(raw)
+
+    async def set_mode(self, database: Any, mode: str) -> str:
+        if mode not in ("auto", "direct"):
+            raise ValueError("mode must be auto or direct")
+        self.apply_mode(mode)
+        if database is not None:
+            from .settings_store import get_store  # noqa: PLC0415
+
+            async with database.sessionmaker() as session:
+                await get_store().patch(session, {"dss_relay_mode": mode})
+        return self.mode
 
     def _agents(self) -> list[str]:
         return sorted(set(self.lane_agents.values()) or {"default"})
@@ -717,6 +900,7 @@ async def relay_ingest_ws(websocket: WebSocket) -> None:
     async with manager._lane_lock:
         manager.lanes[lane_id] = websocket
         manager.lane_agents[lane_id] = agent_name
+        manager.agent_connected(agent_name)
         log.info(
             "dss relay lane connected id=%s agent=%s total_lanes=%s",
             lane_id, agent_name, len(manager.lanes),
@@ -776,6 +960,7 @@ async def relay_ingest_ws(websocket: WebSocket) -> None:
         async with manager._lane_lock:
             manager.lanes.pop(lane_id, None)
             manager.lane_agents.pop(lane_id, None)
+            manager.agent_disconnected(agent_name)
             log.info("dss relay lane disconnected id=%s remaining=%s", lane_id, len(manager.lanes))
         with contextlib.suppress(Exception):
             await websocket.close()

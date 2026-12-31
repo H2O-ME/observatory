@@ -73,6 +73,14 @@ def validate_webdav_url(raw: str, allow_private: bool = False) -> str:
     return url
 
 
+class WebDavUpstreamError(RuntimeError):
+    """WebDAV upstream returned a non-2xx status or failed to resolve."""
+
+    def __init__(self, message: str, *, status_code: int = 0) -> None:
+        super().__init__(message)
+        self.status_code = int(status_code or 0)
+
+
 class WebDavStorage:
     def __init__(self, root: Path) -> None:
         self.root = root
@@ -372,6 +380,71 @@ class WebDavStorage:
                 removed = True
         return removed
 
+    async def resolve_remote_final_url(self, name: str) -> str | None:
+        """Resolve the final direct download URL (following up to 4 redirects).
+
+        Used by the browser player to fetch Range bytes straight from the object
+        storage instead of relaying the media through this server. Every redirect
+        target is SSRF-validated; Basic credentials are only sent to the initial
+        WebDAV host. Total budget ~5s, single connect timeout 3s.
+        """
+        if not self.cfg.get("url"):
+            return None
+        url = self._remote_url(name)
+        cur_headers: dict[str, str] = {}
+        username = str(self.cfg.get("username") or "")
+        if username:
+            import base64
+
+            raw = f"{username}:{self.cfg.get('password') or ''}".encode()
+            cur_headers["Authorization"] = "Basic " + base64.b64encode(raw).decode()
+        deadline = time.monotonic() + 5.0
+        try:
+            async with httpx.AsyncClient(timeout=httpx.Timeout(3.0), follow_redirects=False, verify=True) as client:
+                cur_url = url
+                for _hop in range(5):
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        return None
+                    req_timeout = httpx.Timeout(min(3.0, remaining), connect=min(3.0, remaining))
+                    resp = None
+                    try:
+                        req = client.build_request("HEAD", cur_url, headers=cur_headers, timeout=req_timeout)
+                        resp = await client.send(req, stream=True)
+                        if resp.status_code in (403, 405, 501):
+                            await resp.aclose()
+                            resp = None
+                            remaining = deadline - time.monotonic()
+                            if remaining <= 0:
+                                return None
+                            req_timeout = httpx.Timeout(min(3.0, remaining), connect=min(3.0, remaining))
+                            req = client.build_request("GET", cur_url, headers=cur_headers, timeout=req_timeout)
+                            resp = await client.send(req, stream=True)
+                    except httpx.HTTPError:
+                        return None
+                    status = resp.status_code
+                    if status in (301, 302, 303, 307, 308):
+                        loc = resp.headers.get("location") or ""
+                        await resp.aclose()
+                        if not loc:
+                            return None
+                        try:
+                            cur_url = validate_webdav_url(urllib.parse.urljoin(cur_url, loc), False)
+                        except ValueError:
+                            return None
+                        cur_headers.pop("Authorization", None)
+                        continue
+                    final_url = str(resp.url) or cur_url
+                    await resp.aclose()
+                    if 200 <= status < 400:
+                        return final_url
+                    return None
+        except asyncio.CancelledError:
+            raise
+        except Exception:  # noqa: BLE001
+            return None
+        return None
+
     async def open_remote_stream(
         self, name: str, range_header: str | None, download: bool, *, head_only: bool = False
     ) -> Any:
@@ -393,6 +466,7 @@ class WebDavStorage:
         # fall back to GET headers if the upstream rejects HEAD.
         resp = None
         client = None
+        last_status = 0
         for method in (("HEAD", "GET") if head_only else ("GET",)):
             client = self._client()
             cur_url = url
@@ -420,11 +494,15 @@ class WebDavStorage:
                 url = cur_url
                 break
             if resp is not None:
+                last_status = resp.status_code
                 await resp.aclose()
                 resp = None
             await client.aclose()
             if method == "GET" or not head_only:
-                raise RuntimeError("WebDAV 读取跳转次数过多或上游拒绝请求")
+                raise WebDavUpstreamError(
+                    f"WebDAV 上游返回 HTTP {last_status}" if last_status else "WebDAV 读取跳转次数过多或上游拒绝请求",
+                    status_code=last_status,
+                )
 
         out_headers = {
             "Content-Type": "video/mp4",
