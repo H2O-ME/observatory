@@ -561,7 +561,9 @@ jobs:
   build-server:
     name: 服务端镜像 → ghcr
     needs: [changes, gate]
-    if: needs.changes.outputs.server == 'true' && needs.gate.result == 'success'
+    # 显式 always()：gate 传递依赖链上未改动的 gate-webui/gate-python 为 skipped，
+    # 不能让隐式 success() 把纯服务端补丁的构建部署连带跳过。
+    if: always() && needs.changes.result == 'success' && needs.changes.outputs.server == 'true' && needs.gate.result == 'success'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:
