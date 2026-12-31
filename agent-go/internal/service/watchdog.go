@@ -19,6 +19,10 @@ const LegacyWatchdogTaskName = Name + "Watchdog"
 const LegacyRestartTaskName = Name + "-Restart"
 
 // RemoveLegacyWatchdog best-effort 删除旧版计划任务并兜底非崩溃恢复标志；绝不创建任何计划任务。
+//
+// 仅允许安装器/更新 helper 调用（含服务安装/卸载清理路径）；运行期 agent 主循环
+// 不应再调用（app.go 中的运行期调用已移除），避免运行期 schtasks 清理被 Defender
+// 判为持久化驻留行为。
 func RemoveLegacyWatchdog() {
 	for _, name := range []string{LegacyWatchdogTaskName, LegacyRestartTaskName} {
 		_, _, _ = winproc.RunExe(

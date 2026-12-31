@@ -101,7 +101,7 @@ func (l *Link) openWS(ctx context.Context) (*websocket.Conn, error) {
 	token := l.client.Token()
 	l.mu.Unlock()
 	var lastErr error
-	for _, base := range bases {
+	for idx, base := range bases {
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
@@ -115,7 +115,7 @@ func (l *Link) openWS(ctx context.Context) (*websocket.Conn, error) {
 			// 主链路域名走受控端本机 DoH 解析直连，失败回系统 DNS。
 			NetDialContext: l.client.dialMainTCP,
 		}
-		log.Printf("连接 WebSocket 载体: %s", url)
+		log.Printf("连接 WebSocket 载体（线路 %d）", idx+1)
 		hdr := http.Header{DeviceTokenHeader: []string{token}}
 		ws, resp, err := dialer.DialContext(dialCtx, url, hdr)
 		cancel()

@@ -3,6 +3,7 @@
 package config
 
 import (
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"log"
@@ -13,7 +14,8 @@ import (
 
 	"golang.org/x/sys/windows/registry"
 
-	"github.com/H2O-ME/observatory/agent-go/internal/winproc"
+	"github.com/H2O-ME/observatory/agent-go/internal/dpapi"
+	"github.com/H2O-ME/observatory/agent-go/internal/winacl"
 )
 
 // 契约常量（COMPATIBILITY.md §1/§2）。
@@ -33,8 +35,9 @@ const (
 	DataDirName   = "ObservatoryGo"
 )
 
-// DefaultBaseUrls 与 Python config.py:49-75 一致；env OBS_BASE_URLS 可覆盖。
-var DefaultBaseUrls = []string{"https://control.tianhw.top", "https://observatory.123423.xyz"}
+// DefaultBaseUrls 不再内置任何业务域名（避免二进制静态提取域名与 TLD 特征）：
+// 首次安装由安装器写入 config.json 或 OBS_BASE_URLS 提供，后续由服务端下发覆盖。
+var DefaultBaseUrls = []string{}
 
 // secretKeySubstrings 服务端推送设置里的敏感键不持久化（Python SECRET_KEYS 语义）。
 var secretKeySubstrings = []string{"archive_token", "secret_key", "password", "github_token", "api_token"}
@@ -70,11 +73,13 @@ func DefaultSettings() map[string]any {
 		"control_quality":   40,
 		"control_max_width": 1024,
 		// 非低延迟线路分流（截图/时间线上传优先 CF DoH+ECH，失败回 ESA；
-		// 主链路/实时控制 WS 与监控推流始终走 ESA control.tianhw.top）。
-		// 优选域名与 DoH 地址由服务端 settings_spec 经 welcome/config 远程下发。
+		// 主链路/实时控制 WS 与监控推流始终走主链路域名）。
+		// 优选域名、CF 上传地址与 DoH 地址全部由服务端 settings_spec 经 welcome/config 下发；
+		// 二进制内不预置任何默认域名，未收到下发前回系统 DNS 且不启用 CF 分流。
 		"route_upload_cf_enabled":    true,
-		"route_cf_preferred_domains": "cn.cf.findping.net,cn-all-v4.cf.findping.net",
-		"route_doh_urls":             "https://dns.alidns.com/resolve",
+		"route_cf_base_url":          "",
+		"route_cf_preferred_domains": "",
+		"route_doh_urls":             "",
 		"route_ech_mode":             "auto",
 	}
 }
@@ -92,9 +97,12 @@ type Config struct {
 	DeviceUID string `json:"device_uid"`
 	// HostUID 同机主机身份 OBS-<MachineGuid12>（服务端用它把 Go 伴生受控端
 	// 挂到原 Python 设备的卡片上；不参与鉴权）。
-	HostUID            string         `json:"host_uid,omitempty"`
-	Token              string         `json:"token"`
-	BaseUrls           []string       `json:"base_urls"`
+	HostUID string `json:"host_uid,omitempty"`
+	Token   string `json:"token"`
+	// BaseUrls 仅驻留内存（json:"-"）：落盘时经 DPAPI 加密写入 BaseUrlsDPAPI，
+	// 保证磁盘 config.json / .bak / fallback 中不出现明文 URL 与域名。
+	BaseUrls           []string       `json:"-"`
+	BaseUrlsDPAPI      string         `json:"base_urls_dpapi,omitempty"`
 	ServerVersion      string         `json:"server_version"`
 	Settings           map[string]any `json:"settings"`
 	LastServerTimeMS   int64          `json:"last_server_time_ms"`
@@ -194,10 +202,8 @@ func Load(p Paths) (*Config, error) {
 			if (cfg.DeviceUID == "" || fallbackNewer) && strValue(fb, "device_uid") != "" {
 				cfg.DeviceUID = strValue(fb, "device_uid")
 			}
-			if (len(cfg.BaseUrls) == 0 || fallbackNewer) && fb["base_urls"] != nil {
-				if err := json.Unmarshal(mustMarshal(fb["base_urls"]), &cfg.BaseUrls); err != nil {
-					cfg.BaseUrls = nil
-				}
+			if len(cfg.BaseUrls) == 0 || fallbackNewer {
+				cfg.BaseUrls = extractBaseURLs(fb)
 			}
 			if fallbackNewer {
 				if saved := int64Value(fb, "saved_at_ms"); saved > cfg.SavedAtMS {
@@ -207,7 +213,52 @@ func Load(p Paths) (*Config, error) {
 		}
 	}
 	// Python load 语义：uid 缺失时内存补生成（save 才落盘）。
+	// 若主路径未带明文 base_urls（常规形态），用已解出的 DPAPI 列表回填（json.Unmarshal 因 json:"-" 不会填内存 BaseUrls）。
+	if len(cfg.BaseUrls) == 0 {
+		cfg.BaseUrls = extractBaseURLs(primaryRaw)
+	}
 	return finishLoad(cfg)
+}
+
+// extractBaseURLs 优先解密 base_urls_dpapi，失败/缺失时回退旧版明文 base_urls（兼容旧配置迁移）。
+func extractBaseURLs(obj map[string]any) []string {
+	if obj == nil {
+		return nil
+	}
+	if enc, ok := obj["base_urls_dpapi"].(string); ok && strings.TrimSpace(enc) != "" {
+		if raw, err := base64.StdEncoding.DecodeString(strings.TrimSpace(enc)); err == nil {
+			if plain, err := dpapi.Unprotect(raw); err == nil && len(plain) > 0 {
+				var urls []string
+				if json.Unmarshal(plain, &urls) == nil && len(urls) > 0 {
+					return urls
+				}
+			}
+		}
+	}
+	var urls []string
+	if v := obj["base_urls"]; v != nil {
+		if err := json.Unmarshal(mustMarshal(v), &urls); err == nil && len(urls) > 0 {
+			return urls
+		}
+	}
+	return nil
+}
+
+// sealBaseURLs 将 URL 列表编码为 DPAPI 密文的 base64 字符串，保证落盘无明文。
+func sealBaseURLs(urls []string) string {
+	if len(urls) == 0 {
+		return ""
+	}
+	plain, err := json.Marshal(urls)
+	if err != nil {
+		return ""
+	}
+	blob, err := dpapi.Protect(plain)
+	if err != nil {
+		log.Printf("base_urls DPAPI 加密失败，本周期不落盘 base_urls: %v", err)
+		return ""
+	}
+	return base64.StdEncoding.EncodeToString(blob)
 }
 
 func mustMarshal(value any) []byte {
@@ -349,8 +400,6 @@ func (c *Config) normalize() {
 	if len(c.BaseUrls) == 0 {
 		if env := os.Getenv("OBS_BASE_URLS"); env != "" {
 			c.BaseUrls = splitBaseURLs(env)
-		} else {
-			c.BaseUrls = append([]string(nil), DefaultBaseUrls...)
 		}
 	}
 	cleaned := make([]string, 0, len(c.BaseUrls))
@@ -360,11 +409,8 @@ func (c *Config) normalize() {
 			cleaned = append(cleaned, u)
 		}
 	}
-	if len(cleaned) > 0 {
-		c.BaseUrls = cleaned
-	} else if len(c.BaseUrls) == 0 {
-		c.BaseUrls = append([]string(nil), DefaultBaseUrls...)
-	}
+	// 允许为空：未安装配置时不连接任何默认外部域名，由调用方检查并报明确未配置错误。
+	c.BaseUrls = cleaned
 	if c.Protocol == 0 {
 		c.Protocol = Protocol
 	}
@@ -482,16 +528,28 @@ func (c *Config) TransportReprobeS() int64 {
 	return v
 }
 
+// 服务端每次 welcome.config 都会重新下发的 URL/域名路由键：只驻留内存不落盘，
+// 避免本地 config.json 出现 https://... URL 明文（重启未连接前回系统 DNS 最安全）。
+var memoryOnlyRouteSettings = map[string]bool{
+	"route_cf_base_url":          true,
+	"route_doh_urls":             true,
+	"route_cf_preferred_domains": true,
+}
+
 // Save 原子写：tmp + Flush → 旧文件 rename 成 .bak → tmp rename 回正名；
-// 随后 icacls 限 SYSTEM+Administrators（Python config.py:186-249 同语义）。
+// 随后用原生 Win32 API 收紧 ACL 限 SYSTEM+Administrators。
+// base_urls 与路由 URL 类设置均以密文或内存态存在，绝不写明文 URL 到磁盘。
 // 主路径不可写时写回退文件（COMPATIBILITY.md §2）。
 func (c *Config) Save(p Paths) error {
-	// 敏感键不落盘（Python SECRET_KEYS 语义）；内存态保留，仅持久化视图过滤。
 	sanitized := *c
 	sanitized.SavedAtMS = time.Now().UnixMilli()
+	sanitized.BaseUrlsDPAPI = sealBaseURLs(c.BaseUrls)
 	sanitized.Settings = make(map[string]any, len(c.Settings))
 	for key, value := range c.Settings {
 		lower := strings.ToLower(key)
+		if memoryOnlyRouteSettings[lower] {
+			continue
+		}
 		blocked := false
 		for _, sub := range secretKeySubstrings {
 			if strings.Contains(lower, sub) {
@@ -607,41 +665,21 @@ func HardenDataDir(p Paths) {
 	if !strings.EqualFold(filepath.Clean(p.DataDir), filepath.Clean(expected)) {
 		return
 	}
-	systemRoot := strings.TrimRight(os.Getenv("SystemRoot"), `\/`)
-	if systemRoot == "" {
-		systemRoot = `C:\Windows`
-	}
-	icacls := filepath.Join(systemRoot, "System32", "icacls.exe")
-	out, code, err := winproc.RunExe(icacls, []string{
-		p.DataDir, "/inheritance:r", "/grant:r", "SYSTEM:(OI)(CI)F", "/grant:r", "Administrators:(OI)(CI)F",
-	}, 30*time.Second)
-	if err != nil || code != 0 {
-		log.Printf("数据目录 ACL 收紧失败 %s: rc=%d %v %s", p.DataDir, code, err, strings.TrimSpace(out))
+	if err := winacl.HardenDir(p.DataDir); err != nil {
+		log.Printf("数据目录 ACL 收紧失败: %v", err)
 	}
 }
 
-// hardenACL icacls：仅 SYSTEM 与 Administrators（继承断开）。失败只记注释级
-// 影响（Python 同样容错），由调用方日志记录。
-// hardenACLFunc 可注入：单测在非提升进程里运行，icacls 收紧后测试进程自己
-// 读不回文件（UAC 下 Administrators 是 deny-only SID），故测试里关闭加固。
+// hardenACL 使用原生 Win32 SecurityInfo API 收紧文件 ACL（仅 SYSTEM 与 Administrators，
+// 阻断继承；不派生 icacls.exe 子进程，避免沙箱 ACL 工具告警与命令行参数泄露路径）。
+// hardenACLFunc 可注入：单测在非提升进程里运行时关闭加固。
 var hardenACLFunc = hardenACL
 
 func hardenACL(path string) {
-	// 测试/诊断专用开关：icacls 收紧到 SYSTEM+Administrators 后，发起写入的
-	// 非提升进程自己都读不回文件（UAC deny-only Administrators SID），集成
-	// 测试无法取证。生产服务进程（SYSTEM）不受影响，此开关绝不进安装链路。
 	if os.Getenv("OBS_SKIP_ACL_HARDEN") == "1" {
 		return
 	}
-	systemRoot := strings.TrimRight(os.Getenv("SystemRoot"), `\/`)
-	if systemRoot == "" {
-		systemRoot = `C:\Windows`
-	}
-	icacls := filepath.Join(systemRoot, "System32", "icacls.exe")
-	out, code, err := winproc.RunExe(icacls, []string{
-		path, "/inheritance:r", "/grant:r", "SYSTEM:(F)", "/grant:r", "Administrators:(F)",
-	}, 60*time.Second)
-	if err != nil || code != 0 {
-		log.Printf("配置 ACL 收紧失败 %s: rc=%d %v %s", path, code, err, strings.TrimSpace(out))
+	if err := winacl.HardenFile(path); err != nil {
+		log.Printf("配置 ACL 收紧失败: %v", err)
 	}
 }

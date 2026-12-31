@@ -2,7 +2,11 @@
 // 契约见 COMPATIBILITY.md §4/§5/§6/§8/§9/§10（出处 agent/observatory_agent/core/link.py）。
 package link
 
-import "fmt"
+import (
+	"errors"
+	"fmt"
+	"net/url"
+)
 
 // Kind 链路错误分类，对齐 Python LinkError 家族（link.py:131-178）。
 type Kind int
@@ -33,7 +37,25 @@ type Error struct {
 func (e *Error) Error() string { return e.Msg }
 
 func errf(kind Kind, format string, a ...any) *Error {
-	return &Error{Kind: kind, Msg: fmt.Sprintf(format, a...)}
+	// *url.Error 的默认字符串包含完整 URL（https://domain/...）：统一剥成内层网络错误，
+	// 避免域名/地址写进本地日志与 last_error 上报。
+	scrubbed := make([]any, len(a))
+	for i, arg := range a {
+		if err, ok := arg.(error); ok {
+			scrubbed[i] = stripURLError(err)
+		} else {
+			scrubbed[i] = arg
+		}
+	}
+	return &Error{Kind: kind, Msg: fmt.Sprintf(format, scrubbed...)}
+}
+
+func stripURLError(err error) string {
+	var ue *url.Error
+	if errors.As(err, &ue) {
+		return ue.Err.Error()
+	}
+	return err.Error()
 }
 
 func Unavailable(format string, a ...any) *Error { return errf(KindUnavailable, format, a...) }

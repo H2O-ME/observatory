@@ -20,6 +20,7 @@ import (
 
 	"github.com/H2O-ME/observatory/agent-go/internal/command"
 	"github.com/H2O-ME/observatory/agent-go/internal/service"
+	"github.com/H2O-ME/observatory/agent-go/internal/winacl"
 	"github.com/H2O-ME/observatory/agent-go/internal/winproc"
 )
 
@@ -150,24 +151,35 @@ func copyFile(src, dst string) error {
 }
 
 func hardenStagingDir(dir string) error {
-	if os.Getenv("OBS_SKIP_ACL_HARDEN") == "1" {
-		return nil
-	}
-	systemRoot := strings.TrimRight(os.Getenv("SystemRoot"), `\/`)
-	if systemRoot == "" {
-		systemRoot = `C:\Windows`
-	}
-	icacls := filepath.Join(systemRoot, "System32", "icacls.exe")
-	out, code, err := winproc.RunExe(icacls, []string{
-		dir, "/inheritance:r", "/grant:r", "SYSTEM:(OI)(CI)F", "/grant:r", "Administrators:(OI)(CI)F",
-	}, 30*time.Second)
-	if err != nil || code != 0 {
-		return fmt.Errorf("收紧卸载 staging ACL 失败: rc=%d %v %s", code, err, strings.TrimSpace(out))
+	if err := winacl.HardenDir(dir); err != nil {
+		return fmt.Errorf("收紧卸载 staging ACL 失败: %w", err)
 	}
 	return nil
 }
 
-func stageHelper(installDir string, now time.Time) (string, error) {
+// purgeStagingRoot 返回 ProgramData 下与 DataDir 同级的独立 purge staging 根目录。
+// 绝不放 %TEMP% / os.TempDir()（沙箱 dropper 特征）；也不能放 DataDir 或 InstallDir
+// 内：helper 运行期锁住自身 exe，会导致被删目录 RemoveAll 失败并误报
+// RC_REMOVE_FAILED。同级目录不受安装目录/数据目录删除影响，helper 自身 staging
+// 仍由 ScheduleDeleteTree 走 MoveFileEx 延迟删除。
+func purgeStagingRoot(dataDir string) string {
+	programData := strings.TrimRight(strings.TrimSpace(os.Getenv("ProgramData")), `\/`)
+	if programData == "" {
+		programData = `C:\ProgramData`
+	}
+	cleaned := strings.TrimRight(strings.TrimSpace(dataDir), `\/`)
+	if cleaned == "" {
+		return filepath.Join(programData, "ObservatoryGo-purge-staging")
+	}
+	parent := filepath.Dir(filepath.Clean(cleaned))
+	base := filepath.Base(filepath.Clean(cleaned))
+	if parent == "" || parent == "." || base == "" || base == "." || base == string(filepath.Separator) {
+		return filepath.Join(programData, "ObservatoryGo-purge-staging")
+	}
+	return filepath.Join(parent, base+"-purge-staging")
+}
+
+func stageHelper(installDir, dataDir string, now time.Time) (string, error) {
 	if !dirExists(installDir) {
 		return "", fmt.Errorf("安装目录不存在: %s", installDir)
 	}
@@ -175,10 +187,17 @@ func stageHelper(installDir string, now time.Time) (string, error) {
 	if !fileExists(source) {
 		return "", fmt.Errorf("安装目录缺少 %s: %s", ExeName, installDir)
 	}
-	// 每次用系统临时根下的新目录（MkdirTemp 防预建/撞名），并在复制 exe 前
-	// 收紧 ACL 到 SYSTEM+Administrators，避免本地用户可写的目录里运行
+	// 每次在 ProgramData 独立根目录下用 MkdirTemp 建新目录（防预建/撞名），并在
+	// 复制 exe 前收紧 ACL 到 SYSTEM+Administrators，避免本地用户可写的目录里运行
 	// SYSTEM helper（TOCTOU 提权面）。
-	stagingRoot, err := os.MkdirTemp(os.TempDir(), fmt.Sprintf("ObservatoryGo-purge-%07d-", now.UnixMilli()%10_000_000))
+	stagingRootBase := purgeStagingRoot(dataDir)
+	if err := os.MkdirAll(stagingRootBase, 0o700); err != nil {
+		return "", fmt.Errorf("创建 purge staging 根目录失败: %w", err)
+	}
+	if err := hardenStagingDir(stagingRootBase); err != nil {
+		return "", err
+	}
+	stagingRoot, err := os.MkdirTemp(stagingRootBase, fmt.Sprintf("ObservatoryGo-purge-%07d-", now.UnixMilli()%10_000_000))
 	if err != nil {
 		return "", fmt.Errorf("创建 staging 根目录失败: %w", err)
 	}
@@ -227,7 +246,7 @@ func PerformRemote(ctx context.Context, opts PerformOptions, commandID string) (
 		// 旧状态文件删不掉会导致后续 helper 永远被 expectedPID 校验拒掉。
 		return 0, fmt.Errorf("清理旧卸载状态文件失败: %w", err)
 	}
-	staged, err := stageHelper(opts.InstallDir, now())
+	staged, err := stageHelper(opts.InstallDir, opts.DataDir, now())
 	if err != nil {
 		return 0, err
 	}
@@ -543,7 +562,7 @@ func runPurgeHelper(opts PurgeOptions) int {
 			log.Printf("数据目录已删除，跳过回写失败状态（%s）", message)
 		}
 	}
-	// 自己的 staging（临时目录）在运行中删不掉：登记重启时删除。
+	// 自己的 staging（ProgramData 下独立 purge 目录）在运行中删不掉：登记重启时删除。
 	if exe, err := os.Executable(); err == nil {
 		winproc.ScheduleDeleteTree(filepath.Dir(exe))
 	}

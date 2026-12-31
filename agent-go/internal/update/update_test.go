@@ -173,36 +173,51 @@ func TestExtractPayloadRequiresGoMarker(t *testing.T) {
 	}
 }
 
-func TestStagingFallbacksExcludeOtherUserProfiles(t *testing.T) {
-	volume := filepath.VolumeName(os.TempDir())
-	if volume == "" {
-		t.Skip("当前平台无盘符卷名")
+func TestApplyRejectsUnavailableStagingWithoutTempFallback(t *testing.T) {
+	root := t.TempDir()
+	// 模拟 TEMP/TMP/LOCALAPPDATA 均存在且可写：旧实现会回退到这些目录执行。
+	tempDir := filepath.Join(root, "Users", "CurrentUser", "AppData", "Local", "Temp")
+	localAppData := filepath.Dir(tempDir)
+	if err := os.MkdirAll(tempDir, 0o700); err != nil {
+		t.Fatal(err)
 	}
-	t.Setenv("SystemDrive", volume)
-	tempDir := filepath.Join(volume+`\`, "Users", "CurrentUser", "AppData", "Local", "Temp")
-	localAppData := filepath.Join(volume+`\`, "Users", "CurrentUser", "AppData", "Local")
 	t.Setenv("TEMP", tempDir)
 	t.Setenv("TMP", tempDir)
 	t.Setenv("LOCALAPPDATA", localAppData)
-	installDir := filepath.Join(volume+`\`, "Program Files", "ObservatoryGo")
 
-	got := stagingFallbacks(filepath.Join(installDir, "staging"), installDir)
-	allowed := map[string]bool{
-		filepath.Join(tempDir, stagingFallbackName):              true,
-		filepath.Join(localAppData, "Temp", stagingFallbackName): true,
-		volume + `\Windows\Temp\` + stagingFallbackName:          true,
+	stagingDir := filepath.Join(root, "ProgramData", "ObservatoryGo", "staging")
+	if err := os.MkdirAll(stagingDir, 0o700); err != nil {
+		t.Fatal(err)
 	}
-	if len(got) != len(allowed) {
-		t.Fatalf("回退目录数量不符（期望仅进程 Temp/LocalAppData Temp/Windows Temp）: %v", got)
+	// 预占探针路径为目录，使 staging 探针写入失败（模拟 ProgramData 下 staging 不可用）。
+	if err := os.MkdirAll(filepath.Join(stagingDir, avProbeName), 0o700); err != nil {
+		t.Fatal(err)
 	}
-	usersPrefix := strings.ToLower(volume + `\Users\`)
-	for _, dir := range got {
-		if !allowed[dir] {
-			t.Fatalf("非预期回退目录: %s", dir)
-		}
-		lower := strings.ToLower(dir)
-		if strings.HasPrefix(lower, usersPrefix) && lower != strings.ToLower(filepath.Join(tempDir, stagingFallbackName)) && lower != strings.ToLower(filepath.Join(localAppData, "Temp", stagingFallbackName)) {
-			t.Fatalf("回退目录不得来自其他用户 Profile: %s", dir)
+	installDir := filepath.Join(root, "Program Files", "ObservatoryGo")
+	if err := os.MkdirAll(installDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	_, err := Apply(context.Background(), ApplyOptions{
+		Version:    "0.3.38",
+		SHA256:     strings.Repeat("d", 64),
+		InstallDir: installDir,
+		StagingDir: stagingDir,
+		CurrentPID: os.Getpid(),
+		Fetch: func(context.Context, string, string) error {
+			t.Fatal("staging 不可用时不得开始下载")
+			return nil
+		},
+	})
+	if err == nil || !strings.Contains(err.Error(), "staging 目录不可用") {
+		t.Fatalf("ProgramData staging 不可用必须返回明确错误而非降级: %v", err)
+	}
+	for _, candidate := range []string{
+		filepath.Join(tempDir, "ObservatoryGo-staging"),
+		filepath.Join(localAppData, "Temp", "ObservatoryGo-staging"),
+	} {
+		if _, statErr := os.Stat(candidate); !os.IsNotExist(statErr) {
+			t.Fatalf("不得回退到临时目录 staging: %s", candidate)
 		}
 	}
 }

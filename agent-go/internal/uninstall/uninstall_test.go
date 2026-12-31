@@ -225,6 +225,62 @@ func TestPerformRemoteAckFailureTerminatesHelperAndAborts(t *testing.T) {
 	}
 }
 
+func TestPurgeStagingRootUsesProgramDataSibling(t *testing.T) {
+	t.Setenv("ProgramData", `C:\ProgramData`)
+	dataDir := filepath.Join(`C:\ProgramData`, "ObservatoryGo")
+	got := purgeStagingRoot(dataDir)
+	want := filepath.Join(`C:\ProgramData`, "ObservatoryGo-purge-staging")
+	if got != want {
+		t.Fatalf("purge staging 根目录不符: got=%s want=%s", got, want)
+	}
+	if rel, err := filepath.Rel(dataDir, got); err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		t.Fatalf("purge staging 不得位于 DataDir 内: %s", got)
+	}
+	if empty := purgeStagingRoot(""); empty != want {
+		t.Fatalf("空 DataDir 应回退到 ProgramData 根: got=%s want=%s", empty, want)
+	}
+}
+
+func TestStageHelperStagesOutsideDataDirAndTemp(t *testing.T) {
+	t.Setenv("OBS_SKIP_ACL_HARDEN", "1")
+	root := t.TempDir()
+	tempDir := filepath.Join(root, "temp")
+	install := filepath.Join(root, "install")
+	data := filepath.Join(root, "ObservatoryGo")
+	for _, dir := range []string{tempDir, install, data} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("TEMP", tempDir)
+	t.Setenv("TMP", tempDir)
+	if err := os.WriteFile(filepath.Join(install, ExeName), []byte("fake-exe"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(install, VersionFile), []byte("0.3.60"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	staged, err := stageHelper(install, data, time.Now())
+	if err != nil {
+		t.Fatalf("stageHelper 失败: %v", err)
+	}
+	base := filepath.Join(root, "ObservatoryGo-purge-staging")
+	rel, err := filepath.Rel(base, staged)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		t.Fatalf("staging 应位于 DataDir 同级的 ProgramData purge 根下: staged=%s base=%s", staged, base)
+	}
+	if rel, err := filepath.Rel(data, staged); err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		t.Fatalf("staging 不得位于 DataDir 内（helper 会锁住自身 exe 阻塞删除）: %s", staged)
+	}
+	if _, err := os.Stat(filepath.Join(staged, ExeName)); err != nil {
+		t.Fatalf("staging 缺少 helper exe: %v", err)
+	}
+	if entries, err := os.ReadDir(tempDir); err != nil || len(entries) != 0 {
+		t.Fatalf("不得使用 TEMP 作为 staging: entries=%v err=%v", entries, err)
+	}
+}
+
 func TestManagerRunAbortsAndEmitsFailureWhenPerformFails(t *testing.T) {
 	emitted := []string{}
 	shutdownCalls := 0

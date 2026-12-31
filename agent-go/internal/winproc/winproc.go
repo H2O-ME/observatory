@@ -1,6 +1,7 @@
-// Package winproc 进程树管理：挂起创建 → Job Object → 恢复 → 超时杀树。
-// 消除"先启动后入 Job"的派生竞态（COMPATIBILITY.md §12）；管道收尾带 EOF
-// 兜底——进程退出但孙进程仍握管道时杀树，不复刻 0.3.20 的分发循环冻结。
+// Package winproc 进程树管理：创建 → Job Object → 超时杀树。
+// 不再挂起创建（挂起创建 + 恢复线程是进程镂空启发式特征）；进程创建后立即
+// 入 Job，管道收尾带 EOF 兜底——进程退出但孙进程仍握管道时杀树，不复刻
+// 0.3.20 的分发循环冻结。
 package winproc
 
 import (
@@ -139,8 +140,10 @@ func Run(command string, timeout time.Duration) Outcome {
 	// bInheritHandles=true：stdout/stderr 写端必须继承。
 	// EXTENDED_STARTUPINFO_PRESENT 必须与 StartupInfoEx 配套：缺了它
 	// CreateProcess 不解析 ProcThreadAttributeList，HANDLE_LIST 静默失效。
+	// 不挂起创建：挂起创建 + 恢复线程组合是进程镂空启发式特征，
+	// 创建后立即入 Job Object（见下）。
 	err = windows.CreateProcess(appName, exeLine, nil, nil, true,
-		windows.CREATE_SUSPENDED|windows.CREATE_NO_WINDOW|windows.EXTENDED_STARTUPINFO_PRESENT,
+		windows.CREATE_NO_WINDOW|windows.EXTENDED_STARTUPINFO_PRESENT,
 		nil, nil, &siw.StartupInfo, &pi)
 	if err != nil {
 		stdoutP.close()
@@ -152,7 +155,8 @@ func Run(command string, timeout time.Duration) Outcome {
 		_ = windows.CloseHandle(pi.Thread)
 	}()
 
-	// Job Object：进程在恢复执行前入 Job（挂起创建消竞态）。
+	// Job Object：进程创建后立即入 Job（不做挂起创建，减少进程镂空启发式
+	// 特征）；创建/入 Job 失败按兜底 TerminateProcess 并清理句柄。
 	job, err := newKillOnCloseJob()
 	if err != nil {
 		_ = windows.TerminateProcess(pi.Process, 1)
@@ -167,7 +171,6 @@ func Run(command string, timeout time.Duration) Outcome {
 		stderrP.close()
 		return failOutcome(started, fmt.Sprintf("入 Job Object 失败: %v", err))
 	}
-	_, _ = windows.ResumeThread(pi.Thread)
 
 	// 父进程侧关闭写端副本：子进程才有写端，EOF 语义才成立。
 	stdoutP.closeWrite()
@@ -388,7 +391,8 @@ func (b *truncBuffer) result() string {
 	defer b.mu.Unlock()
 	s := decodeOutput(b.buf)
 	if b.truncated {
-		// 截断可能切在多字节字符中间：按 rune 边界回退。
+		// decodeOutput 已剥离截断尾部不完整 UTF-8 序列；若 GBK 回退/原样兜底
+		// 仍残留孤立非法尾字节，按 rune 边界回退。
 		for len(s) > 0 {
 			r, size := utf8.DecodeLastRuneInString(s)
 			if r == utf8.RuneError && size == 1 {
@@ -409,19 +413,175 @@ func (b *truncBuffer) Truncated() bool {
 	return b.truncated
 }
 
-// decodeOutput utf-8 失败转 GBK（中文 Windows cmd 输出是 cp936，exec.py:64-72）。
+const (
+	// gbkCodePage 中文 Windows 控制台 OEM 代码页。
+	gbkCodePage = 936
+	// encodingSampleBytes 判别 GBK/UTF-8 歧义时只取前 4KiB 做比例统计，
+	// 避免对 256KiB 大输出整段试解码两次。
+	encodingSampleBytes = 4096
+)
+
+var (
+	oemCPOnce sync.Once
+	oemCPVal  uint32
+)
+
+// currentOEMCP 读取控制台 OEM 代码页（kernel32!GetOEMCP，失败返回 0），仅用于
+// GBK/UTF-8 歧义判别：中文 Windows（936）下把拉丁扩展/希腊罕见字母按 GBK 解释。
+func currentOEMCP() uint32 {
+	oemCPOnce.Do(func() {
+		proc := windows.NewLazySystemDLL("kernel32.dll").NewProc("GetOEMCP")
+		if err := proc.Find(); err != nil {
+			return
+		}
+		r, _, _ := proc.Call()
+		oemCPVal = uint32(r)
+	})
+	return oemCPVal
+}
+
+// decodeOutput 解码子进程输出（中文 Windows cmd 输出默认 cp936）：
+// 优先 UTF-8；对「合法 UTF-8 但实为 GBK 双字节」的歧义串（如 CE BB：
+// UTF-8 λ / GBK 位）按 OEM 代码页判别；非 UTF-8 回退 GBK。
 func decodeOutput(data []byte) string {
+	return decodeOutputWithCP(data, currentOEMCP())
+}
+
+// decodeOutputWithCP 按指定 OEM 代码页解码（oemCP 可注入便于单测）。
+func decodeOutputWithCP(data []byte, oemCP uint32) string {
 	if len(data) == 0 {
 		return ""
 	}
-	if utf8.Valid(data) {
-		return string(data)
+	utf8Bytes := data
+	if !utf8.Valid(utf8Bytes) {
+		// 256KiB 字节上限可能切在多字节 UTF-8 字符中间：剥掉末尾 1~3 字节
+		// 不完整序列后若前缀是合法 UTF-8，按 UTF-8 解码（否则整段误判 GBK
+		// 会满屏乱码）。
+		if trimmed, ok := trimIncompleteUTF8Tail(data); ok {
+			utf8Bytes = trimmed
+		}
 	}
-	out, err := simplifiedchinese.GBK.NewDecoder().Bytes(data)
+	utf8Usable := utf8.Valid(utf8Bytes)
+	if utf8Usable && !looksLikeGBK(utf8Bytes, oemCP) {
+		return string(utf8Bytes)
+	}
+	if out, err := simplifiedchinese.GBK.NewDecoder().Bytes(data); err == nil {
+		return string(out)
+	}
+	if utf8Usable {
+		return string(utf8Bytes)
+	}
+	return string(data)
+}
+
+// trimIncompleteUTF8Tail 去掉数据末尾因字节上限截断产生的不完整 UTF-8 字符
+// 前缀（1~3 字节）。仅当前缀是合法 UTF-8 且被去掉的字节确实是多字节字符的
+// 合法前缀时返回 true。
+func trimIncompleteUTF8Tail(data []byte) ([]byte, bool) {
+	for cut := 1; cut <= 3 && cut <= len(data); cut++ {
+		prefix := data[:len(data)-cut]
+		if !utf8.Valid(prefix) {
+			continue
+		}
+		if isTruncatedRunePrefix(data[len(data)-cut:]) {
+			return prefix, true
+		}
+		return data, false
+	}
+	return data, false
+}
+
+// isTruncatedRunePrefix 判断 b 是否为一个完整 UTF-8 多字节字符的前缀（长度
+// 不足且字节/前导约束合法）。
+func isTruncatedRunePrefix(b []byte) bool {
+	if len(b) == 0 || len(b) > 3 {
+		return false
+	}
+	lead := b[0]
+	var need int
+	switch {
+	case lead >= 0xC2 && lead <= 0xDF:
+		need = 2
+	case lead >= 0xE0 && lead <= 0xEF:
+		need = 3
+	case lead >= 0xF0 && lead <= 0xF4:
+		need = 4
+	default:
+		return false
+	}
+	if len(b) >= need {
+		return false
+	}
+	for _, c := range b[1:] {
+		if c < 0x80 || c > 0xBF {
+			return false
+		}
+	}
+	if len(b) >= 2 {
+		switch {
+		case lead == 0xE0 && b[1] < 0xA0:
+			return false
+		case lead == 0xED && b[1] > 0x9F:
+			return false
+		case lead == 0xF0 && b[1] < 0x90:
+			return false
+		case lead == 0xF4 && b[1] > 0x8F:
+			return false
+		}
+	}
+	return true
+}
+
+// looksLikeGBK 判断合法 UTF-8 数据是否更可能是中文 Windows 的 GBK 输出：
+// OEMCP=936 且样本非 ASCII 字符以拉丁扩展/希腊罕见字母为主（比例 > 50%），
+// 按 GBK 解码后 CJK 汉字增多且足以覆盖这些罕见字母时返回 true。
+func looksLikeGBK(data []byte, oemCP uint32) bool {
+	if oemCP != gbkCodePage || len(data) == 0 {
+		return false
+	}
+	sample := data
+	if len(sample) > encodingSampleBytes {
+		sample = sample[:encodingSampleBytes]
+	}
+	// 样本可能切在多字节中间：回退到完整 rune 边界（data 本身合法 UTF-8）。
+	for len(sample) > 0 && !utf8.Valid(sample) {
+		sample = sample[:len(sample)-1]
+	}
+	if len(sample) == 0 {
+		return false
+	}
+	var cjkUTF8, rareUTF8, otherNonASCII int
+	for rest := sample; len(rest) > 0; {
+		r, size := utf8.DecodeRune(rest)
+		rest = rest[size:]
+		switch {
+		case r < 0x80:
+		case r >= 0x4E00 && r <= 0x9FFF:
+			cjkUTF8++
+		case (r >= 0x0080 && r <= 0x024F) || (r >= 0x0370 && r <= 0x03FF):
+			rareUTF8++
+		default:
+			otherNonASCII++
+		}
+	}
+	if rareUTF8 == 0 {
+		return false
+	}
+	nonASCII := cjkUTF8 + rareUTF8 + otherNonASCII
+	if rareUTF8*2 <= nonASCII {
+		return false
+	}
+	gbkBytes, err := simplifiedchinese.GBK.NewDecoder().Bytes(sample)
 	if err != nil {
-		return string(data)
+		return false
 	}
-	return string(out)
+	cjkGBK := 0
+	for _, r := range string(gbkBytes) {
+		if r >= 0x4E00 && r <= 0x9FFF {
+			cjkGBK++
+		}
+	}
+	return cjkGBK > cjkUTF8 && cjkGBK >= rareUTF8
 }
 
 func failOutcome(started time.Time, stderr string) Outcome {

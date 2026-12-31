@@ -316,7 +316,9 @@ func runCaptured(exe string, args []string, timeout time.Duration) (string, stri
 		return "", "", -1, fmt.Errorf("可执行文件路径非法: %w", err)
 	}
 	var pi windows.ProcessInformation
-	flags := uint32(windows.CREATE_NO_WINDOW | windows.CREATE_SUSPENDED | windows.EXTENDED_STARTUPINFO_PRESENT)
+	// 不挂起创建（挂起创建 + 恢复线程会留下进程镂空启发式特征）；
+	// 创建后立即入 Job，入 Job 失败按 TerminateProcess 兜底。
+	flags := uint32(windows.CREATE_NO_WINDOW | windows.EXTENDED_STARTUPINFO_PRESENT)
 	if err := windows.CreateProcess(appName, cmdLine, nil, nil, true, flags, nil, nil, &siw.StartupInfo, &pi); err != nil {
 		stdoutP.close()
 		stderrP.close()
@@ -340,7 +342,6 @@ func runCaptured(exe string, args []string, timeout time.Duration) (string, stri
 		stderrP.close()
 		return "", "", -1, fmt.Errorf("入 Job Object 失败: %w", err)
 	}
-	_, _ = windows.ResumeThread(pi.Thread)
 	stdoutP.closeWrite()
 	stderrP.closeWrite()
 

@@ -2,9 +2,9 @@
 // 优先经 DoH 获取 CF 优选 IP 与 ECH 配置，走 Cloudflare（ECH 默认开启）；
 // 失败按序回退：ECH RetryConfig 重试 -> 普通 TLS 优选 IP -> ESA 主链路兜底。
 //
-// 实时控制与主链路 WS/HTTP 轮询不走本包，固定由主链路优先连 ESA control.tianhw.top；
-// 监控推流也不走本包。优选 IP 来源域名与 DoH 地址由服务端 settings_spec 远程下发，
-// 本地 DefaultSettings 仅作首次启动未收到服务端配置前的默认。
+// 实时控制与主链路 WS/HTTP 轮询不走本包，固定由主链路优先连 ESA 主链路域名；
+// 监控推流也不走本包。优选 IP 来源域名、CF 上传地址与 DoH 地址全部由服务端
+// settings_spec 远程下发，本地不内置任何默认域名（未下发时回退 ESA/系统 DNS）。
 package netroute
 
 import (
@@ -29,12 +29,11 @@ import (
 )
 
 const (
-	// DefaultCFBaseURL CF 承载 agent 接口的域名（优选 IP 的 SNI/Host 仍用它）。
-	DefaultCFBaseURL = "https://observatory.123423.xyz"
-	// DefaultDoHURL / DefaultPreferredDomain 本地首次启动未收到服务端 config 前的默认值；
-	// welcome/config 到达后立即被服务端下发值覆盖。
-	DefaultDoHURL          = "https://dns.alidns.com/resolve"
-	DefaultPreferredDomain = "cn.cf.findping.net,cn-all-v4.cf.findping.net"
+	// DefaultCFBaseURL / DefaultDoHURL / DefaultPreferredDomain 保留导出符号兼容调用方；
+	// 值均为空：二进制不内置任何默认业务域名或 DoH 地址，全部由服务端下发。
+	DefaultCFBaseURL       = ""
+	DefaultDoHURL          = ""
+	DefaultPreferredDomain = ""
 
 	// ECHModeAuto 默认开 ECH，被拒/失败回普通 TLS 优选 IP，再失败回 ESA。
 	ECHModeAuto = "auto"
@@ -49,13 +48,21 @@ const (
 	probeDialTimeout   = 2 * time.Second
 	probeTotalTimeout  = 4 * time.Second
 	maxCandidates      = 24
+	// maxProbeIPs 每轮实际并发 TLS+HTTP 探活的候选上限；其余候选保留在尾部作为
+	// 实际请求失败时的后备，避免每轮刷新对全部候选打满握手。
+	maxProbeIPs = 8
 	// 每个 IP 连接/TLS 握手独立短超时：被校园内墙 RST/丢包的优选 IP 快速跳过，
 	// 不在第一个黑洞 IP 上耗尽整帧预算。
 	perIPDialTimeout  = 2500 * time.Millisecond
 	perIPTLSHandshake = 3500 * time.Millisecond
-	// 候选池全失败后的最短重查间隔（短冷却，避免每次帧重试都打爆 DoH）。
-	failRefreshCooldown = 5 * time.Second
+	// 候选池全失败后的最短重查间隔（避免每次帧重试都触发 DoH + TLS 握手风暴）。
+	failRefreshCooldown = 30 * time.Second
+	// probeNegTTL 探活失败 IP 的负缓存时长；跨多轮刷新轮换候选，避免反复打同一批坏 IP。
+	probeNegTTL = 2 * failRefreshCooldown
 )
+
+// ErrDoHNotConfigured 未收到服务端下发的 DoH 地址时的明确错误（调用方回退系统 DNS）。
+var ErrDoHNotConfigured = errors.New("未配置 DoH 地址")
 
 var (
 	echQuotedRE = regexp.MustCompile(`ech\s*=\s*"([^"]+)"`)
@@ -65,7 +72,7 @@ var (
 // Config 可热更新的分流参数（来自服务端下发 settings）。
 type Config struct {
 	Enabled          bool
-	CFBaseURL        string // 如 https://observatory.123423.xyz
+	CFBaseURL        string // 服务端下发的 CF 上传地址，如 https://cf.example
 	PreferredDomains []string
 	DoHURLs          []string
 	ECHMode          string // auto / off / require
@@ -124,7 +131,7 @@ type Manager struct {
 
 	cfStatus RouteStatus
 
-	cachedIPs   []string
+	cachedIPs []string
 	// dohIPs 只登记本机 DoH A 查询真实返回的候选 IP；系统 DNS 兜底补的 IP 不算 DoH，
 	// 否则 DoH 已挂但系统 DNS 能解时会把明文 DNS 结果误标成 DoH 徽标（mr R4 铁案）。
 	dohIPs      map[string]bool
@@ -132,6 +139,8 @@ type Manager struct {
 	resolvedAt  time.Time
 	lastTryAt   time.Time
 	lastFailAll time.Time
+	failStreak  int
+	probeNeg    map[string]time.Time
 
 	clientsMu sync.Mutex
 	clients   map[string]*http.Client
@@ -173,16 +182,43 @@ func NewManager(cfg Config, tlsBase *tls.Config) *Manager {
 func normalizeConfig(cfg Config) Config {
 	cfg.ECHMode = NormalizeECHMode(cfg.ECHMode)
 	cfg.CFBaseURL = strings.TrimRight(strings.TrimSpace(cfg.CFBaseURL), "/")
-	if cfg.CFBaseURL == "" {
-		cfg.CFBaseURL = DefaultCFBaseURL
-	}
-	if len(cfg.PreferredDomains) == 0 {
-		cfg.PreferredDomains = ParseList(DefaultPreferredDomain)
-	}
-	if len(cfg.DoHURLs) == 0 {
-		cfg.DoHURLs = ParseList(DefaultDoHURL)
-	}
+	cfg.PreferredDomains = cleanList(cfg.PreferredDomains)
+	cfg.DoHURLs = cleanList(cfg.DoHURLs)
 	return cfg
+}
+
+// cleanList 去空白/空项并保序去重；空输入保持为空（绝不再回填默认域名）。
+func cleanList(in []string) []string {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(in))
+	seen := map[string]bool{}
+	for _, item := range in {
+		item = strings.TrimSpace(item)
+		if item == "" || seen[item] {
+			continue
+		}
+		seen[item] = true
+		out = append(out, item)
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+// cfRouteReadyLocked 判断 CF 上传分流是否已具备最小配置（下发 CF 域名 + 优选域名）。
+func (m *Manager) cfRouteReadyLocked() bool {
+	if m.cfg.CFBaseURL == "" || len(m.cfg.PreferredDomains) == 0 {
+		return false
+	}
+	u, err := url.Parse(m.cfg.CFBaseURL)
+	return err == nil && u != nil && u.Hostname() != ""
+}
+
+func (m *Manager) hasDoHURLsLocked() bool {
+	return len(m.cfg.DoHURLs) > 0
 }
 
 // UpdateConfig 热更新远程下发配置；关键参数变化时作废旧解析与旧连接池。
@@ -201,6 +237,9 @@ func (m *Manager) UpdateConfig(cfg Config) {
 		m.cachedECH = nil
 		m.resolvedAt = time.Time{}
 		m.lastTryAt = time.Time{}
+		m.lastFailAll = time.Time{}
+		m.failStreak = 0
+		m.probeNeg = nil
 	}
 	m.mu.Unlock()
 
@@ -246,7 +285,8 @@ func (m *Manager) Status() RouteStatus {
 func (m *Manager) setStatusLocked(st RouteStatus) {
 	if m.cfStatus.UploadMode == st.UploadMode &&
 		m.cfStatus.UploadIP == st.UploadIP &&
-		m.cfStatus.UploadLabel == st.UploadLabel {
+		m.cfStatus.UploadLabel == st.UploadLabel &&
+		m.cfStatus.UploadDetail == st.UploadDetail {
 		return
 	}
 	st.UpdatedAtMS = time.Now().UnixMilli()
@@ -263,17 +303,71 @@ type dohResponse struct {
 	} `json:"Answer"`
 }
 
-// dohQuery 向服务端下发的 DoH 地址按序查询，任一成功即返回。
+// unwrapURLError 把 *url.Error 解开到 underlying error，避免错误文本回显完整 URL/query。
+func unwrapURLError(err error) error {
+	if err == nil {
+		return nil
+	}
+	var ue *url.Error
+	if errors.As(err, &ue) {
+		if ue.Err != nil {
+			return ue.Err
+		}
+		return errors.New("网络请求失败")
+	}
+	return err
+}
+
+// sanitizeClientErr 用于把 client.Do/构造请求产生的 *url.Error 映射为不含 URL 的错误。
+func sanitizeClientErr(err error) error {
+	return unwrapURLError(err)
+}
+
+// describeNetError 输出不含 URL 的错误类别（timeout / tls error / status 等由调用方拼接）。
+func describeNetError(err error) string {
+	err = unwrapURLError(err)
+	if err == nil {
+		return "unknown"
+	}
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+		return "timeout"
+	}
+	var ne net.Error
+	if errors.As(err, &ne) && ne.Timeout() {
+		return "timeout"
+	}
+	msg := strings.ToLower(err.Error())
+	switch {
+	case strings.Contains(msg, "timeout") || strings.Contains(msg, "deadline exceeded"):
+		return "timeout"
+	case strings.Contains(msg, "tls") || strings.Contains(msg, "certificate") || strings.Contains(msg, "x509"):
+		return "tls error"
+	case strings.Contains(msg, "connection refused"):
+		return "connection refused"
+	case strings.Contains(msg, "no such host"):
+		return "dns error"
+	case strings.Contains(msg, "eof"):
+		return "eof"
+	default:
+		return "network error"
+	}
+}
+
+// dohQuery 向服务端下发的 DoH 地址按序查询，任一成功即返回；错误只报告序号与类别，不回显 URL。
 func (m *Manager) dohQuery(ctx context.Context, name string, qtype int) (*dohResponse, error) {
 	m.mu.Lock()
 	urls := append([]string(nil), m.cfg.DoHURLs...)
 	m.mu.Unlock()
+	if len(urls) == 0 {
+		return nil, ErrDoHNotConfigured
+	}
 
 	var lastErr error
-	for _, base := range urls {
+	for i, base := range urls {
+		idx := i + 1
 		u, err := url.Parse(base)
 		if err != nil || u.Scheme != "https" || u.Hostname() == "" {
-			lastErr = fmt.Errorf("非法 DoH 地址 %q", base)
+			lastErr = fmt.Errorf("DoH #%d 地址非法", idx)
 			continue
 		}
 		q := u.Query()
@@ -284,33 +378,44 @@ func (m *Manager) dohQuery(ctx context.Context, name string, qtype int) (*dohRes
 		req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, u.String(), nil)
 		if err != nil {
 			cancel()
-			lastErr = err
+			lastErr = fmt.Errorf("DoH #%d 请求构造失败: %s", idx, describeNetError(err))
 			continue
 		}
 		req.Header.Set("Accept", "application/dns-json")
 		resp, err := m.dohHTTP.Do(req)
 		if err != nil {
 			cancel()
-			lastErr = err
+			lastErr = fmt.Errorf("DoH #%d %s", idx, describeNetError(err))
 			continue
 		}
 		raw, readErr := io.ReadAll(io.LimitReader(resp.Body, 256*1024))
 		_ = resp.Body.Close()
 		cancel()
-		if readErr != nil || resp.StatusCode != http.StatusOK {
-			lastErr = fmt.Errorf("DoH %s HTTP %d read=%v", base, resp.StatusCode, readErr)
+		if resp.StatusCode != http.StatusOK {
+			if readErr != nil {
+				lastErr = fmt.Errorf("DoH #%d status=%d read=%s", idx, resp.StatusCode, describeNetError(readErr))
+			} else {
+				lastErr = fmt.Errorf("DoH #%d status=%d", idx, resp.StatusCode)
+			}
+			continue
+		}
+		if readErr != nil {
+			lastErr = fmt.Errorf("DoH #%d 读取响应失败: %s", idx, describeNetError(readErr))
 			continue
 		}
 		var parsed dohResponse
 		if err := json.Unmarshal(raw, &parsed); err != nil {
-			lastErr = err
+			lastErr = fmt.Errorf("DoH #%d 响应解析失败", idx)
 			continue
 		}
 		if parsed.Status != 0 {
-			lastErr = fmt.Errorf("DoH %s Status=%d", base, parsed.Status)
+			lastErr = fmt.Errorf("DoH #%d DNS rcode=%d", idx, parsed.Status)
 			continue
 		}
 		return &parsed, nil
+	}
+	if lastErr == nil {
+		lastErr = ErrDoHNotConfigured
 	}
 	return nil, fmt.Errorf("全部 DoH 查询失败(%s): %v", name, lastErr)
 }
@@ -356,6 +461,15 @@ func filterIPv4(raw []string) []string {
 }
 
 func (m *Manager) fetchECH(ctx context.Context, cfHost string) []byte {
+	if strings.TrimSpace(cfHost) == "" {
+		return nil
+	}
+	m.mu.Lock()
+	hasDoh := m.hasDoHURLsLocked()
+	m.mu.Unlock()
+	if !hasDoh {
+		return nil
+	}
 	resp, err := m.dohQuery(ctx, cfHost, 65)
 	if err != nil || resp == nil {
 		return nil
@@ -394,26 +508,29 @@ func (m *Manager) lookupFallbackIPs(ctx context.Context, host string) []string {
 func (m *Manager) resolveCandidateIPs(ctx context.Context) []string {
 	m.mu.Lock()
 	domains := append([]string(nil), m.cfg.PreferredDomains...)
+	useDoh := m.hasDoHURLsLocked()
 	m.mu.Unlock()
 
-	var all []string
+	all := make([]string, 0)
 	dohSet := map[string]bool{}
 	for _, domain := range domains {
 		before := len(all)
-		resp, err := m.dohQuery(ctx, domain, 1)
-		if err == nil && resp != nil {
-			for _, ans := range resp.Answer {
-				if ans.Type == 1 {
-					ip := strings.TrimSpace(ans.Data)
-					if isIPv4(ip) {
-						all = append(all, ip)
-						dohSet[ip] = true
+		if useDoh {
+			resp, err := m.dohQuery(ctx, domain, 1)
+			if err == nil && resp != nil {
+				for _, ans := range resp.Answer {
+					if ans.Type == 1 {
+						ip := strings.TrimSpace(ans.Data)
+						if isIPv4(ip) {
+							all = append(all, ip)
+							dohSet[ip] = true
+						}
 					}
 				}
 			}
 		}
 		if len(all)-before < 3 {
-			// 该优选域名 DoH 失败或结果不足时，系统 DNS 解析该优选域名补候选（不标记为 DoH）。
+			// 该优选域名 DoH 失败/未配置或结果不足时，系统 DNS 解析该优选域名补候选（不标记为 DoH）。
 			all = append(all, m.lookupFallbackIPs(ctx, domain)...)
 		}
 	}
@@ -435,57 +552,86 @@ func dedup(in []string) []string {
 	return out
 }
 
+func (m *Manager) failCooldownLocked() time.Duration {
+	// 0..4s 确定性抖动：失败连续次数决定，避免多实例同一时刻重探。
+	jitter := time.Duration(m.failStreak%5) * time.Second
+	return failRefreshCooldown + jitter
+}
+
 func (m *Manager) ensureState(ctx context.Context, force bool) ([]string, []byte) {
 	m.mu.Lock()
-	if !force && time.Since(m.resolvedAt) < statusCacheTTL {
+	if !m.cfRouteReadyLocked() {
+		m.mu.Unlock()
+		return nil, nil
+	}
+	now := time.Now()
+	if !force && !m.resolvedAt.IsZero() && now.Sub(m.resolvedAt) < statusCacheTTL {
 		ips, ech := append([]string(nil), m.cachedIPs...), append([]byte(nil), m.cachedECH...)
 		m.mu.Unlock()
 		return ips, ech
 	}
 	cooldown := refreshMinInterval
-	if len(m.cachedIPs) == 0 && !m.lastFailAll.IsZero() {
-		cooldown = failRefreshCooldown
+	if len(m.cachedIPs) == 0 || !m.lastFailAll.IsZero() {
+		cooldown = m.failCooldownLocked()
 	}
-	if !m.lastTryAt.IsZero() && time.Since(m.lastTryAt) < cooldown {
+	gate := m.lastTryAt
+	if m.lastFailAll.After(gate) {
+		gate = m.lastFailAll
+	}
+	if !gate.IsZero() && now.Sub(gate) < cooldown {
 		ips, ech := append([]string(nil), m.cachedIPs...), append([]byte(nil), m.cachedECH...)
 		m.mu.Unlock()
 		return ips, ech
 	}
-	m.lastTryAt = time.Now()
+	m.lastTryAt = now
 	cfBase := m.cfg.CFBaseURL
 	echMode := m.cfg.ECHMode
+	hasDoH := m.hasDoHURLsLocked()
 	m.mu.Unlock()
 
-	u, _ := url.Parse(cfBase)
+	u, err := url.Parse(cfBase)
 	cfHost := ""
-	if u != nil {
+	if err == nil && u != nil {
 		cfHost = u.Hostname()
 	}
 	ips := m.resolveCandidateIPs(ctx)
-	if sysIPs := m.lookupFallbackIPs(ctx, cfHost); len(sysIPs) > 0 {
-		ips = dedup(append(ips, sysIPs...))
+	if cfHost != "" {
+		if sysIPs := m.lookupFallbackIPs(ctx, cfHost); len(sysIPs) > 0 {
+			ips = dedup(append(ips, sysIPs...))
+		}
 	}
 	if len(ips) > maxCandidates {
 		ips = ips[:maxCandidates]
 	}
 	var echCfg []byte
-	if echMode != ECHModeOff {
+	if echMode != ECHModeOff && cfHost != "" && hasDoH {
 		echCfg = m.fetchECH(ctx, cfHost)
 	}
 
-	// 探活只用于按延迟把可用 IP 排在前面；探活超时的候选 IP 依然保留在尾部作后备，
+	// 探活只用于按延迟把可用 IP 排在前面；未探活的候选 IP 依然保留在尾部作后备，
 	// 绝不只留两三个 IP（校园内墙对优选 IP 是按时段/比例 RST 的，多 IP 轮试才能扛住）。
 	probed := m.probeBestIPs(ctx, ips, echCfg, echMode)
 	ordered := orderCandidates(ips, probed)
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.cachedIPs = ordered
+	if len(ips) == 0 {
+		// 没有任何候选 IP：不写 TTL 缓存，按失败冷却（>=30s + 抖动）后再重查。
+		m.cachedECH = nil
+		m.dohIPs = nil
+		m.resolvedAt = time.Time{}
+		m.lastFailAll = time.Now()
+		m.failStreak++
+		return nil, nil
+	}
 	m.cachedECH = echCfg
 	m.resolvedAt = time.Now()
 	if len(probed) == 0 {
 		m.lastFailAll = time.Now()
+		m.failStreak++
 	} else {
 		m.lastFailAll = time.Time{}
+		m.failStreak = 0
 	}
 	return append([]string(nil), ordered...), append([]byte(nil), echCfg...)
 }
@@ -571,13 +717,60 @@ func (m *Manager) buildClient(ip string, echCfg []byte, timeout time.Duration, p
 	return cl
 }
 
-// probeBestIPs 并发对候选 IP 做 TLS + HTTP /health 探活（SNI 保留 CF 原域名）。
-func (m *Manager) probeBestIPs(ctx context.Context, ips []string, echCfg []byte, echMode string) []string {
-	if len(ips) == 0 {
+// selectProbeIPs 从候选列表按顺序挑出最多 limit 个待探活 IP，优先跳过负缓存中的近期失败项；
+// 若全部候选都在负缓存中，仍取队首 limit 个做有限探活，避免永久不探测。
+func (m *Manager) selectProbeIPs(ips []string, limit int) []string {
+	if limit <= 0 || len(ips) == 0 {
 		return nil
 	}
-	results := make(chan ipProbeResult, len(ips))
+	now := time.Now()
+	m.mu.Lock()
+	neg := m.probeNeg
+	out := make([]string, 0, limit)
 	for _, ip := range ips {
+		if len(out) >= limit {
+			break
+		}
+		if at, ok := neg[ip]; ok && now.Sub(at) < probeNegTTL {
+			continue
+		}
+		out = append(out, ip)
+	}
+	m.mu.Unlock()
+	if len(out) == 0 {
+		n := limit
+		if len(ips) < n {
+			n = len(ips)
+		}
+		out = append(out, ips[:n]...)
+	}
+	return out
+}
+
+func (m *Manager) recordProbeFailure(ip string) {
+	m.mu.Lock()
+	if m.probeNeg == nil {
+		m.probeNeg = map[string]time.Time{}
+	}
+	m.probeNeg[ip] = time.Now()
+	m.mu.Unlock()
+}
+
+func (m *Manager) recordProbeSuccess(ip string) {
+	m.mu.Lock()
+	delete(m.probeNeg, ip)
+	m.mu.Unlock()
+}
+
+// probeBestIPs 并发对前 maxProbeIPs 个候选 IP 做 TLS + HTTP /health 探活（SNI 保留 CF 原域名），
+// 其余候选不并发握手、保留在 orderCandidates 尾部作为后备。
+func (m *Manager) probeBestIPs(ctx context.Context, ips []string, echCfg []byte, echMode string) []string {
+	toProbe := m.selectProbeIPs(ips, maxProbeIPs)
+	if len(toProbe) == 0 {
+		return nil
+	}
+	results := make(chan ipProbeResult, len(toProbe))
+	for _, ip := range toProbe {
 		ip := ip
 		go func() {
 			rtt, err := m.probeOne(ctx, ip, echCfg, echMode)
@@ -588,8 +781,8 @@ func (m *Manager) probeBestIPs(ctx context.Context, ips []string, echCfg []byte,
 	}
 	timer := time.NewTimer(probeTotalTimeout + 500*time.Millisecond)
 	defer timer.Stop()
-	got := make([]ipProbeResult, 0, len(ips))
-	remaining := len(ips)
+	got := make([]ipProbeResult, 0, len(toProbe))
+	remaining := len(toProbe)
 	for remaining > 0 {
 		select {
 		case r := <-results:
@@ -614,6 +807,9 @@ func (m *Manager) probeOne(ctx context.Context, ip string, echCfg []byte, echMod
 	m.mu.Lock()
 	cfBase := m.cfg.CFBaseURL
 	m.mu.Unlock()
+	if strings.TrimSpace(cfBase) == "" {
+		return 0, errors.New("未配置 CF 上传线路")
+	}
 	doGet := func(cfg []byte) error {
 		cl := m.buildClient(ip, cfg, probeTotalTimeout, false)
 		defer func() {
@@ -623,16 +819,16 @@ func (m *Manager) probeOne(ctx context.Context, ip string, echCfg []byte, echMod
 		}()
 		req, err := http.NewRequestWithContext(probeCtx, http.MethodGet, strings.TrimRight(cfBase, "/")+"/api/v1/health", nil)
 		if err != nil {
-			return err
+			return fmt.Errorf("构造探活请求失败: %s", describeNetError(err))
 		}
 		resp, err := cl.Do(req)
 		if err != nil {
-			return err
+			return sanitizeClientErr(err)
 		}
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1024))
 		_ = resp.Body.Close()
 		if resp.StatusCode != http.StatusOK {
-			return fmt.Errorf("health HTTP %d", resp.StatusCode)
+			return fmt.Errorf("health status=%d", resp.StatusCode)
 		}
 		return nil
 	}
@@ -640,14 +836,17 @@ func (m *Manager) probeOne(ctx context.Context, ip string, echCfg []byte, echMod
 	if echMode != ECHModeOff && len(echCfg) > 0 {
 		err = doGet(echCfg)
 		if err != nil {
+			// ECH 握手失败后回普通 TLS 重试；若同样失败则记录负缓存并计入失败冷却。
 			err = doGet(nil)
 		}
 	} else {
 		err = doGet(nil)
 	}
 	if err != nil {
+		m.recordProbeFailure(ip)
 		return 0, err
 	}
+	m.recordProbeSuccess(ip)
 	return time.Since(start), nil
 }
 
@@ -673,8 +872,21 @@ func (m *Manager) UploadFrameCF(ctx context.Context, path string, body []byte, h
 	enabled := m.cfg.Enabled
 	cfBase := m.cfg.CFBaseURL
 	echMode := m.cfg.ECHMode
+	ready := m.cfRouteReadyLocked()
 	m.mu.Unlock()
 	if !enabled {
+		return nil, false
+	}
+	// 未下发 CF 上传域名或优选域名：视为 CF 分流不可用，直接回 ESA，
+	// 不做 DoH 解析、不做 TLS 探活、不查 ECH。
+	if !ready {
+		m.mu.Lock()
+		m.setStatusLocked(RouteStatus{
+			UploadMode:   "esa",
+			UploadLabel:  "ESA",
+			UploadDetail: "未配置 CF 上传线路",
+		})
+		m.mu.Unlock()
 		return nil, false
 	}
 
@@ -810,13 +1022,18 @@ func (m *Manager) UploadFrameCF(ctx context.Context, path string, body []byte, h
 	return nil, false
 }
 
-// invalidatePoolSoon 后台异步刷新候选池（short cooldown 后下次上传即可拿到新一批优选 IP），
-// 避免全失败时同步阻塞当前帧的回退路径。
+// invalidatePoolSoon 作废已失效的候选池（不再绕过失败冷却）：
+// 清空候选/ECH 缓存并记录全失败时刻，下次 ensureState 必须等 failRefreshCooldown（>=30s + 抖动）
+// 才能重新 DoH 查询与 TLS 探活，避免每帧重试都触发一轮握手风暴。
 func (m *Manager) invalidatePoolSoon() {
 	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.cachedIPs = nil
+	m.dohIPs = nil
+	m.cachedECH = nil
 	m.resolvedAt = time.Time{}
-	m.lastFailAll = time.Now().Add(-failRefreshCooldown - time.Second)
-	m.mu.Unlock()
+	m.lastFailAll = time.Now()
+	m.failStreak++
 }
 
 func (m *Manager) doPost(
@@ -825,7 +1042,7 @@ func (m *Manager) doPost(
 ) (*http.Response, []byte, string, bool, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimRight(cfBase, "/")+path, bytes.NewReader(body))
 	if err != nil {
-		return nil, nil, "", false, err
+		return nil, nil, "", false, errors.New("构造上传请求失败")
 	}
 	for k, v := range headers {
 		req.Header.Set(k, v)
@@ -844,7 +1061,8 @@ func (m *Manager) doPost(
 	req = req.WithContext(traceCtx)
 	resp, err := cl.Do(req)
 	if err != nil {
-		return nil, nil, connIP, false, err
+		// 剥离 *url.Error，避免把完整 CF URL 写进 RouteStatus.UploadDetail/心跳。
+		return nil, nil, connIP, false, sanitizeClientErr(err)
 	}
 	defer resp.Body.Close()
 	raw, readErr := io.ReadAll(io.LimitReader(resp.Body, 16*1024*1024+1))
@@ -875,7 +1093,7 @@ func (m *Manager) MarkESA() {
 	})
 }
 
-// DohResolveA 通过配置的 DoH 地址解析指定域名的 IPv4 列表（供主链路 control.tianhw.top 解析复用）。
+// DohResolveA 通过配置的 DoH 地址解析指定域名的 IPv4 列表（供主链路域名解析复用）。
 func (m *Manager) DohResolveA(ctx context.Context, host string) ([]string, error) {
 	resp, err := m.dohQuery(ctx, host, 1)
 	if err != nil {

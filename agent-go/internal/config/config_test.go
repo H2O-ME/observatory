@@ -154,8 +154,48 @@ func TestLoadSaveRoundtripAndBackup(t *testing.T) {
 	if cfg2.Token != "tok-2" || cfg2.DeviceUID != "OBS-AAAAAAAAAAAA-G" || cfg2.HostUID != "OBS-AAAAAAAAAAAA" {
 		t.Fatalf("roundtrip 不符: %+v", cfg2)
 	}
-	if cfg2.Protocol != Protocol || len(cfg2.BaseUrls) == 0 {
-		t.Fatalf("normalize 缺省值不符: %+v", cfg2)
+	if cfg2.Protocol != Protocol {
+		t.Fatalf("normalize protocol 不符: %+v", cfg2)
+	}
+}
+
+func TestBaseURLsSealedOnDiskNoPlaintextURL(t *testing.T) {
+	disableACL(t)
+	dir := t.TempDir()
+	p := Paths{DataDir: dir, ConfigPath: filepath.Join(dir, "config.json"), FallbackPath: filepath.Join(dir, "obs-config.json")}
+	cfg := &Config{
+		DeviceUID: "OBS-AAAAAAAAAAAA-G",
+		HostUID:   "OBS-AAAAAAAAAAAA",
+		Token:     "tok-seal",
+		BaseUrls:  []string{"https://line-one.example.test", "https://line-two.example.test"},
+		Settings: map[string]any{
+			"route_cf_base_url": "https://cf-upload.example.test",
+			"route_doh_urls":    "https://doh.example.test/resolve",
+			"capture_enabled":   true,
+		},
+	}
+	if err := cfg.Save(p); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(p.ConfigPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := string(raw)
+	for _, leak := range []string{"https://", "line-one.example.test", "cf-upload.example.test", "doh.example.test"} {
+		if strings.Contains(text, leak) {
+			t.Fatalf("磁盘 config.json 泄露明文 URL 片段 %q: %s", leak, text)
+		}
+	}
+	cfg2, err := Load(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(cfg2.BaseUrls) != 2 || cfg2.BaseUrls[0] != "https://line-one.example.test" {
+		t.Fatalf("DPAPI base_urls 解密回读失败: %+v", cfg2.BaseUrls)
+	}
+	if cfg2.Token != "tok-seal" {
+		t.Fatalf("token 应保持可读（兼容回滚）: %q", cfg2.Token)
 	}
 }
 

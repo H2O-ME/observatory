@@ -25,6 +25,7 @@ import (
 
 	"github.com/H2O-ME/observatory/agent-go/internal/command"
 	"github.com/H2O-ME/observatory/agent-go/internal/service"
+	"github.com/H2O-ME/observatory/agent-go/internal/winacl"
 	"github.com/H2O-ME/observatory/agent-go/internal/winproc"
 )
 
@@ -34,22 +35,21 @@ const (
 	VersionFile = "VERSION"
 	MarkerFile  = "GOAGENT"
 
-	RC_OK               = 0
-	RC_PAYLOAD_MISSING  = 2
-	RC_SWAP_FAILED      = 3
-	RC_PRECHECK_FAILED  = 4
-	RC_ROLLED_BACK      = 5
-	RC_ROLLBACK_FAILED  = 6
-	RC_TARGET_INVALID   = 7
-	RC_INTERRUPTED      = 8
-	RC_OLD_PID_ALIVE    = 9
-	HelperGraceS        = 20 * time.Second
-	SwapWaitS           = 120 * time.Second
-	helperPollInterval  = 150 * time.Millisecond
-	maxArchiveEntries   = 50_000
-	maxExtractedBytes   = int64(2 * 1024 * 1024 * 1024)
-	avProbeName         = "api-ms-win-core-console-l1-1-0.dll"
-	stagingFallbackName = "ObservatoryGo-staging"
+	RC_OK              = 0
+	RC_PAYLOAD_MISSING = 2
+	RC_SWAP_FAILED     = 3
+	RC_PRECHECK_FAILED = 4
+	RC_ROLLED_BACK     = 5
+	RC_ROLLBACK_FAILED = 6
+	RC_TARGET_INVALID  = 7
+	RC_INTERRUPTED     = 8
+	RC_OLD_PID_ALIVE   = 9
+	HelperGraceS       = 20 * time.Second
+	SwapWaitS          = 120 * time.Second
+	helperPollInterval = 150 * time.Millisecond
+	maxArchiveEntries  = 50_000
+	maxExtractedBytes  = int64(2 * 1024 * 1024 * 1024)
+	avProbeName        = "api-ms-win-core-console-l1-1-0.dll"
 )
 
 var (
@@ -384,38 +384,6 @@ func cleanupStaging(directory string) {
 	}
 }
 
-func stagingFallbacks(primary, installDir string) []string {
-	if installDir == "" {
-		installDir = primary
-	}
-	seen := map[string]bool{}
-	var candidates []string
-	add := func(path string) {
-		if path == "" || seen[path] || !winproc.SameVolume(path, installDir) {
-			return
-		}
-		seen[path] = true
-		candidates = append(candidates, path)
-	}
-	for _, envName := range []string{"TEMP", "TMP"} {
-		if value := strings.TrimSpace(os.Getenv(envName)); value != "" {
-			add(filepath.Join(value, stagingFallbackName))
-		}
-	}
-	if local := strings.TrimSpace(os.Getenv("LOCALAPPDATA")); local != "" {
-		add(filepath.Join(local, "Temp", stagingFallbackName))
-	}
-	// 只使用本进程/当前账户 TEMP、LOCALAPPDATA\Temp 与系统 Windows\Temp。
-	// 绝不枚举其他用户 Profile 下的 Temp：SYSTEM 更新若落入普通用户可写
-	// 目录会形成本地提权面。
-	systemDrive := strings.TrimRight(os.Getenv("SystemDrive"), `\/`)
-	if systemDrive == "" {
-		systemDrive = `C:`
-	}
-	add(systemDrive + `\Windows\Temp\` + stagingFallbackName)
-	return candidates
-}
-
 func probeStagingWritable(directory string) bool {
 	if err := os.MkdirAll(directory, 0o700); err != nil {
 		return false
@@ -630,27 +598,13 @@ func Apply(ctx context.Context, opts ApplyOptions) (int, error) {
 		return 0, fmt.Errorf("创建 staging 目录失败: %w", err)
 	}
 	cleanupStaging(primary)
-	fallbacks := stagingFallbacks(primary, opts.InstallDir)
-	for _, candidate := range fallbacks {
-		if dirExists(candidate) {
-			cleanupStaging(candidate)
-		}
+	// staging 只允许使用调用方配置的 %ProgramData%\ObservatoryGo\staging；
+	// 绝不回退到 %TEMP% / os.TempDir() / C:\Windows\Temp 执行下载与解压
+	// （沙箱 dropper 特征，且 SYSTEM 落入普通用户可写目录会造成提权面）。
+	if !probeStagingWritable(primary) {
+		return 0, fmt.Errorf("staging 目录不可用: %s（拒绝降级到临时目录执行更新）", primary)
 	}
 	staging := primary
-	if opts.InstallDir != "" && !probeStagingWritable(primary) {
-		probeFound := false
-		for _, candidate := range fallbacks {
-			if probeStagingWritable(candidate) {
-				staging = candidate
-				log.Printf("staging 目录不可写，改用回退目录 %s", candidate)
-				probeFound = true
-				break
-			}
-		}
-		if !probeFound {
-			log.Printf("staging 目录探针失败，仍尝试使用 %s", primary)
-		}
-	}
 	if opts.SizeBytes > 0 {
 		if opts.SizeBytes > 1<<62 {
 			return 0, fmt.Errorf("size_bytes 超出合理范围: %d", opts.SizeBytes)
@@ -681,26 +635,14 @@ func Apply(ctx context.Context, opts ApplyOptions) (int, error) {
 	}
 	opts.emit("update_extracting", map[string]any{"version": version})
 
-	extractCandidates := append([]string{staging}, fallbacks...)
-	var extractionErrors []string
-	payloadRoot := ""
-	for _, candidate := range extractCandidates {
-		destination := filepath.Join(candidate, "payload-"+version)
-		root, err := ExtractPayload(archive, destination, maxArchiveEntries, maxExtractedBytes)
-		if err == nil {
-			payloadRoot = root
-			staging = candidate
-			break
-		}
-		if !isPermissionError(err) {
-			return 0, err
-		}
-		extractionErrors = append(extractionErrors, fmt.Sprintf("%s: %v", candidate, err))
+	destination := filepath.Join(staging, "payload-"+version)
+	payloadRoot, err := ExtractPayload(archive, destination, maxArchiveEntries, maxExtractedBytes)
+	if err != nil {
 		_ = os.RemoveAll(destination)
-		log.Printf("解压被文件防护拦截（%v），尝试下一个 staging 目录", err)
-	}
-	if payloadRoot == "" {
-		return 0, fmt.Errorf("解压被文件防护持续拦截（已尝试回退目录）：%s", strings.Join(extractionErrors, " | "))
+		if isPermissionError(err) {
+			return 0, fmt.Errorf("解压被文件防护拦截（%s）：%w", staging, err)
+		}
+		return 0, err
 	}
 	if err := os.WriteFile(filepath.Join(payloadRoot, VersionFile), []byte(version), 0o644); err != nil {
 		return 0, fmt.Errorf("写入 VERSION 失败: %w", err)
@@ -955,37 +897,16 @@ func preserveConfig(plan swapPlan) {
 	}
 }
 
-func resetInstallACL(path string) {
-	systemRoot := strings.TrimRight(os.Getenv("SystemRoot"), `\/`)
-	if systemRoot == "" {
-		systemRoot = `C:\Windows`
-	}
-	icacls := filepath.Join(systemRoot, "System32", "icacls.exe")
-	out, code, err := winproc.RunExe(icacls, []string{path, "/reset", "/t", "/c"}, 60*time.Second)
-	if err != nil || code != 0 {
-		log.Printf("icacls /reset %s 失败（rc=%d）：%v %s", path, code, err, strings.TrimSpace(out))
-	}
-}
-
-// hardenInstallConfigs 对保留到新安装目录的配置/回退配置重新收紧 ACL：
-// icacls /reset 会重置整棵安装树 DACL，而回退配置里含设备令牌/准入密钥，
-// 不能让本地 Users 通过 Program Files 默认权限读到。
+// hardenInstallConfigs 对保留到新安装目录的配置/回退配置收紧 ACL：
+// 回退配置里含设备令牌/准入密钥，不能让本地 Users 通过 Program Files 默认权限读到。
 func hardenInstallConfigs(installDir string) {
-	systemRoot := strings.TrimRight(os.Getenv("SystemRoot"), `\/`)
-	if systemRoot == "" {
-		systemRoot = `C:\Windows`
-	}
-	icacls := filepath.Join(systemRoot, "System32", "icacls.exe")
 	for _, name := range []string{"observatory-config.json", "config.json", "config.json.bak"} {
 		path := filepath.Join(installDir, name)
 		if !fileExists(path) {
 			continue
 		}
-		out, code, err := winproc.RunExe(icacls, []string{
-			path, "/inheritance:r", "/grant:r", "SYSTEM:(F)", "/grant:r", "Administrators:(F)",
-		}, 30*time.Second)
-		if err != nil || code != 0 {
-			log.Printf("harden preserved config %s failed: rc=%d %v %s", path, code, err, strings.TrimSpace(out))
+		if err := winacl.HardenFile(path); err != nil {
+			log.Printf("harden preserved config %s failed: %v", path, err)
 		}
 	}
 }
@@ -1014,7 +935,7 @@ func swapDirectories(plan swapPlan) (bool, error) {
 		return rolledBack, fmt.Errorf("目录替换失败: %w", err)
 	}
 	log.Printf("swap complete: %s -> %s", plan.Payload, plan.InstallDir)
-	resetInstallACL(plan.InstallDir)
+	// 不再整树 reset 安装目录 DACL：新目录位于 Program Files 下，直接继承父目录 ACL。
 	hardenInstallConfigs(plan.InstallDir)
 	return false, nil
 }

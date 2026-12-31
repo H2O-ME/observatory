@@ -518,7 +518,7 @@ jobs:
           cd agent-go
           version="$(<VERSION)"
           mkdir -p dist
-          GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" \
+          GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -ldflags "-s -w -H=windowsgui" \
             -o dist/observatory-agent.exe ./cmd/agent
           printf '%s' "$version" > dist/VERSION
           printf 'observatory-goagent\n' > dist/GOAGENT

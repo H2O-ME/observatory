@@ -1,14 +1,12 @@
-﻿# Go 受控端构建：exe（console 子系统）+ VERSION → zip + sha256。
-# 产物在 dist/；不接发布链路（阶段 1 只出并存灰度包）。
-# zip 文件名带版本号：上传到控制台「版本与更新」时由服务端识别为 goagent 包，
-# 独立版本线、绝不进入 Python 自动更新 offer。
+﻿# Go 受控端构建：exe（windowsgui 子系统，服务模式无控制台窗口；--console 仍输出 stderr）
+# + VERSION → zip + sha256。cmd/agent/rsrc.syso 内嵌 VERSIONINFO 与 asInvoker manifest。
 $ErrorActionPreference = "Stop"
 Set-Location -Path $PSScriptRoot
 
 $go = "go"
 if ($env:GO_EXE) { $go = $env:GO_EXE }
 
-& $go build -trimpath -ldflags "-s -w" -o dist/observatory-agent.exe ./cmd/agent
+& $go build -trimpath -ldflags "-s -w -H=windowsgui" -o dist/observatory-agent.exe ./cmd/agent
 if ($LASTEXITCODE -ne 0) { exit 1 }
 
 $version = (Get-Content (Join-Path $PSScriptRoot "VERSION") -Raw).Trim()

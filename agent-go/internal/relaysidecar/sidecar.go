@@ -377,6 +377,7 @@ type Sidecar struct {
 	state         stateFile
 	managedOwned  bool
 	externalNoted bool
+	missingBase   bool
 
 	failCount    int
 	backoffUntil time.Time
@@ -413,6 +414,7 @@ func (s *Sidecar) Offer(body map[string]any) {
 		s.desired = &offerSpec{Enabled: false}
 		s.failCount = 0
 		s.backoffUntil = time.Time{}
+		s.missingBase = false
 		s.mu.Unlock()
 		s.signal()
 		return
@@ -426,6 +428,7 @@ func (s *Sidecar) Offer(body map[string]any) {
 	s.desired = &spec
 	s.backoffUntil = time.Time{}
 	s.failCount = 0
+	s.missingBase = false
 	s.mu.Unlock()
 	log.Printf("[relaysidecar] 收到推流器目标: version=%s sha256=%.12s…", spec.Version, spec.SHA256)
 	s.signal()
@@ -575,6 +578,19 @@ func (s *Sidecar) tick(ctx context.Context, now time.Time) {
 		}
 	}
 
+	// 缺少 base_url 且环境变量也未提供时，不下载/不拉起：避免推流器用空 base_url
+	// 拼出畸形 URL 乱发请求，只记一次日志等待服务端下发合法配置。
+	if effectiveBaseURL(des.Config) == "" {
+		s.mu.Lock()
+		first := !s.missingBase
+		s.missingBase = true
+		s.mu.Unlock()
+		if first {
+			log.Printf("[relaysidecar] 配置缺少 base_url 且 OBS_DSS_BASE_URL 为空，暂不启动推流器")
+		}
+		return
+	}
+
 	// 仅当本地 exe 缺失或版本不符时才下载部署；纯拉起失败不写盘。
 	dstExe := filepath.Join(s.dir, ExeName)
 	needInstall := !st.Enabled || st.Version != des.Version || st.SHA256 != des.SHA256 || !isRegularFile(dstExe)
@@ -610,6 +626,15 @@ func (s *Sidecar) targetConfig(des offerSpec) map[string]any {
 	return deepCopyMap(des.Config)
 }
 
+// effectiveBaseURL 返回生效的 DSS base_url：优先 offer config 的 base_url，其次
+// 子进程将继承的 OBS_DSS_BASE_URL 环境变量；都为空则返回 ""。
+func effectiveBaseURL(cfg map[string]any) string {
+	if v, _ := cfg["base_url"].(string); strings.TrimSpace(v) != "" {
+		return strings.TrimSpace(v)
+	}
+	return strings.TrimSpace(os.Getenv("OBS_DSS_BASE_URL"))
+}
+
 // buildEnv 把配置编码为 OBS_RELAY_* 环境变量（绝不包含 DSS 账号密码，账号由进程自己从云端拉）。
 func buildEnv(cfg map[string]any) []string {
 	env := []string{}
@@ -625,7 +650,8 @@ func buildEnv(cfg map[string]any) []string {
 	strField("relay_url", "OBS_RELAY_URL", "")
 	strField("relay_token", "OBS_RELAY_TOKEN", "")
 	strField("cloud_url", "OBS_RELAY_CLOUD_CONFIG_URL", "")
-	strField("base_url", "OBS_DSS_BASE_URL", "https://172.16.3.2")
+	// 不内置任何默认内网地址：未下发 base_url 时留空，由 sidecar 启动前校验拦截。
+	strField("base_url", "OBS_DSS_BASE_URL", "")
 	lanes := 4
 	switch v := cfg["lanes"].(type) {
 	case float64:
@@ -650,6 +676,9 @@ func (s *Sidecar) launchManaged(des offerSpec) error {
 		s.updateMemState(st)
 		return nil
 	}
+	if effectiveBaseURL(des.Config) == "" {
+		return errors.New("配置缺少 base_url 且未设置 OBS_DSS_BASE_URL，拒绝启动推流器")
+	}
 	pid, err := spawnRelayFn(exePath, s.dir, buildEnv(des.Config))
 	if err != nil {
 		return err
@@ -661,6 +690,7 @@ func (s *Sidecar) launchManaged(des offerSpec) error {
 	s.failCount = 0
 	s.backoffUntil = time.Time{}
 	s.externalNoted = false
+	s.missingBase = false
 	s.mu.Unlock()
 	log.Printf("[relaysidecar] 已启动推流进程 pid=%d version=%s", pid, des.Version)
 	return nil
@@ -670,6 +700,9 @@ func (s *Sidecar) launchManaged(des offerSpec) error {
 // 立即删除临时 zip。全程不创建任何目录、不写配置/日志/状态文件。
 func (s *Sidecar) applyOffer(ctx context.Context, des offerSpec, now time.Time) error {
 	_ = now
+	if effectiveBaseURL(des.Config) == "" {
+		return errors.New("配置缺少 base_url 且未设置 OBS_DSS_BASE_URL，拒绝部署推流器")
+	}
 	tmpZip, err := os.CreateTemp("", "obs-relay-pkg-*.zip")
 	if err != nil {
 		return fmt.Errorf("创建临时文件失败: %w", err)

@@ -161,10 +161,16 @@ func (w *Worker) processPendingFlags(ctx context.Context, pc state.PendingComman
 		return true
 	}
 	// A6：执行前预算检查——已超预算直接 TIMEOUT 回执，绝不执行动作。
+	// exec 额外带 queue_wait_ms（排队/重放耗尽预算的定位信息），其余命令保持原语义。
 	var result *Result
 	var elapsed int64
-	if cmd.IsExpired(time.Now().UnixMilli()) {
-		result = ExpiredResult(cmd)
+	nowMS := time.Now().UnixMilli()
+	if cmd.IsExpired(nowMS) {
+		if cmd.Type == "exec" {
+			result = execExpiredOnArrivalResult(cmd, nowMS)
+		} else {
+			result = ExpiredResult(cmd)
+		}
 	} else {
 		started := time.Now()
 		var completed bool

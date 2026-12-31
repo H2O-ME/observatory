@@ -233,7 +233,7 @@ func runInstall(baseURLs []string, enrollCode, exePath string) int {
 	}
 	fmt.Printf("版本：%s\n", app.ResolveVersion())
 	fmt.Printf("设备标识：%s\n", cfg.DeviceUID)
-	fmt.Printf("服务器：%s\n", joinURLs(cfg.BaseUrls))
+	fmt.Printf("服务器线路：%d 条（地址已加密存储，不打印）\n", len(cfg.BaseUrls))
 	fmt.Printf("服务启动：%s\n", boolText(started, "成功", "未确认（请查看服务状态）"))
 	if !started {
 		return 1
@@ -354,7 +354,7 @@ func runDoctor() int {
 	fmt.Printf("设备标识        : %s\n", cfg.DeviceUID)
 	fmt.Printf("已注册          : %s\n", boolText(cfg.Token != "", "是", "否"))
 	fmt.Printf("准入密钥        : %s\n", boolText(cfg.EnrollKey != "", "已配置", "未配置（服务端开放注册）"))
-	fmt.Printf("服务器地址      : %s\n", joinURLs(cfg.BaseUrls))
+	fmt.Printf("服务器线路      : %d 条（地址已加密存储，不打印）\n", len(cfg.BaseUrls))
 	fmt.Printf("心跳间隔        : %ds\n", cfg.HeartbeatIntervalS())
 	st, exists, serr := service.Status()
 	if serr != nil {
@@ -427,17 +427,6 @@ func urlFlag(name, help string) *urlList {
 	l := new(urlList)
 	flag.Var(l, name, help)
 	return l
-}
-
-func joinURLs(urls []string) string {
-	out := ""
-	for i, u := range urls {
-		if i > 0 {
-			out += ", "
-		}
-		out += u
-	}
-	return out
 }
 
 func trimSpace(s string) string {

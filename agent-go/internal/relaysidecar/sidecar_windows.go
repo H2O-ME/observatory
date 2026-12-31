@@ -5,6 +5,7 @@ package relaysidecar
 import (
 	"errors"
 	"fmt"
+	"log"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -23,9 +24,9 @@ var (
 	findRelayProcessFn = findRelayProcess
 )
 
-// findRelayProcess 用 Toolhelp32 快照查找本机正在运行的 obs-relay-agent.exe。
-// 优先比对完整可执行文件路径，
-// 若路径查询权限不足则按文件名兜底；返回第一个匹配 pid。
+// findRelayProcess 用 Toolhelp32 快照查找本机正在运行的受管 obs-relay-agent.exe。
+// 严格比对完整可执行文件路径：只有成功读取镜像路径且规范化后等于托管目录内
+// exe 完整路径时才认领；无法确认路径的同名进程只记录日志并拒绝接管，绝不乱杀。
 func findRelayProcess(dir string) (int, bool) {
 	snap, err := windows.CreateToolhelp32Snapshot(windows.TH32CS_SNAPPROCESS, 0)
 	if err != nil {
@@ -33,7 +34,7 @@ func findRelayProcess(dir string) (int, bool) {
 	}
 	defer windows.CloseHandle(snap)
 
-	wantFull := strings.ToLower(filepath.Clean(filepath.Join(dir, ExeName)))
+	wantFull := filepath.Join(dir, ExeName)
 	var pe windows.ProcessEntry32
 	pe.Size = uint32(unsafe.Sizeof(pe))
 	if err := windows.Process32First(snap, &pe); err != nil {
@@ -56,20 +57,38 @@ func findRelayProcess(dir string) (int, bool) {
 	return 0, false
 }
 
+// normalizeProcessImagePath 规范化 Windows 镜像路径用于严格比较（去 \\?\ 前缀/绝对化/统一大小写）。
+func normalizeProcessImagePath(p string) string {
+	p = strings.TrimSpace(p)
+	p = strings.TrimPrefix(p, `\\?\`)
+	if p == "" {
+		return ""
+	}
+	if abs, err := filepath.Abs(p); err == nil {
+		p = abs
+	}
+	return strings.ToLower(filepath.Clean(p))
+}
+
 func matchProcessImage(pid uint32, wantFull string) bool {
+	want := normalizeProcessImagePath(wantFull)
+	if want == "" {
+		return false
+	}
 	h, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, pid)
 	if err != nil {
-		// 打不开句柄（权限限制等）：文件名已匹配，保守认为可能是同一推流器，避免双开。
-		return true
+		log.Printf("[relaysidecar] 同名进程 pid=%d 无法打开句柄（%v），无法确认镜像路径，拒绝认领接管", pid, err)
+		return false
 	}
 	defer windows.CloseHandle(h)
 	buf := make([]uint16, 32768)
 	size := uint32(len(buf))
 	if err := windows.QueryFullProcessImageName(h, 0, &buf[0], &size); err != nil {
-		return true
+		log.Printf("[relaysidecar] 同名进程 pid=%d 查询完整镜像路径失败（%v），拒绝认领接管", pid, err)
+		return false
 	}
-	full := strings.ToLower(filepath.Clean(windows.UTF16ToString(buf[:size])))
-	return full == wantFull || strings.EqualFold(full, wantFull)
+	full := normalizeProcessImagePath(windows.UTF16ToString(buf[:size]))
+	return full != "" && full == want
 }
 
 // stopRelayProcess 终止由本守护器托管的推流进程并等待最多 timeout 退出。

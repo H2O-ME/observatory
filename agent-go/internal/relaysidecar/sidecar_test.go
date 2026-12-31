@@ -27,7 +27,7 @@ func validOfferBody() map[string]any {
 			"relay_url":   "wss://relay.example/ws",
 			"relay_token": "super-secret-token",
 			"cloud_url":   "https://relay.example/api/v1/dss-relay/config",
-			"base_url":    "https://172.16.3.2",
+			"base_url":    "https://dss.example",
 			"lanes":       4,
 		},
 	}
@@ -398,6 +398,42 @@ func mustOffer(t *testing.T, body map[string]any) offerSpec {
 		t.Fatalf("parseOffer: %v", err)
 	}
 	return spec
+}
+
+func TestBuildEnvNoDefaultBaseURL(t *testing.T) {
+	t.Setenv("OBS_DSS_BASE_URL", "")
+	env := buildEnv(map[string]any{"relay_url": "wss://relay.example/ws"})
+	joined := strings.Join(env, "\n")
+	if strings.Contains(joined, "OBS_DSS_BASE_URL") {
+		t.Fatalf("未下发 base_url 时不得注入默认内网地址: %v", env)
+	}
+	env = buildEnv(map[string]any{"base_url": "https://dss.example"})
+	if !strings.Contains(strings.Join(env, "\n"), "OBS_DSS_BASE_URL=https://dss.example") {
+		t.Fatalf("下发 base_url 应透传到环境变量: %v", env)
+	}
+}
+
+func TestMissingBaseURLDoesNotLaunchOrDownload(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("OBS_DSS_BASE_URL", "")
+	cleanup, spawned, _ := stubPlatform(map[int]bool{}, 0, nil)
+	defer cleanup()
+
+	downloads := 0
+	dl := func(ctx context.Context, relURL, destination string) error {
+		downloads++
+		return nil
+	}
+	s := New(Options{Dir: dir, Download: dl})
+	offer := validOfferBody()
+	cfg := deepCopyMap(offer["config"].(map[string]any))
+	delete(cfg, "base_url")
+	offer["config"] = cfg
+	s.Offer(offer)
+	s.tick(context.Background(), time.Now())
+	if downloads != 0 || len(*spawned) != 0 {
+		t.Fatalf("缺少 base_url 且 env 为空时不应下载/拉起推流器: downloads=%d spawned=%v", downloads, *spawned)
+	}
 }
 
 func TestExternalRelayInstanceNotKilledAndNotDuplicated(t *testing.T) {

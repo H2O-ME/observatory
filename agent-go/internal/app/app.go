@@ -36,7 +36,7 @@ import (
 )
 
 // FALLBACK_VERSION 与 Python version.py 保持一致；正常取 exe 旁的 VERSION 文件。
-const FALLBACK_VERSION = "0.3.67"
+const FALLBACK_VERSION = "0.3.68"
 
 var versionRE = regexp.MustCompile(`^\d+\.\d+\.\d+$`)
 
@@ -168,11 +168,12 @@ func Build(console bool) (*App, error) {
 	client := link.NewClient(cfg.BaseUrls, cfg.Token, version)
 	clock := &link.Clock{}
 
+	cfBaseURL := strings.TrimSpace(cfg.StrSetting("route_cf_base_url", ""))
 	uploader := netroute.NewManager(netroute.Config{
-		Enabled:          cfg.TruthySetting("route_upload_cf_enabled", true),
-		CFBaseURL:        netroute.DefaultCFBaseURL,
-		PreferredDomains: netroute.ParseList(cfg.StrSetting("route_cf_preferred_domains", netroute.DefaultPreferredDomain)),
-		DoHURLs:          netroute.ParseList(cfg.StrSetting("route_doh_urls", netroute.DefaultDoHURL)),
+		Enabled:          cfg.TruthySetting("route_upload_cf_enabled", true) && cfBaseURL != "",
+		CFBaseURL:        cfBaseURL,
+		PreferredDomains: netroute.ParseList(cfg.StrSetting("route_cf_preferred_domains", "")),
+		DoHURLs:          netroute.ParseList(cfg.StrSetting("route_doh_urls", "")),
 		ECHMode:          netroute.NormalizeECHMode(cfg.StrSetting("route_ech_mode", netroute.ECHModeAuto)),
 	}, link.TLSConfigFromEnv())
 	client.SetFrameUploader(uploader)
@@ -764,17 +765,18 @@ func (a *App) applyServerConfigLocked(raw map[string]any) bool {
 			a.wakeCapture()
 		}
 		if a.uploader != nil {
+			cfBaseURL := strings.TrimSpace(a.Config.StrSetting("route_cf_base_url", ""))
 			a.uploader.UpdateConfig(netroute.Config{
-				Enabled:          a.Config.TruthySetting("route_upload_cf_enabled", true),
-				CFBaseURL:        netroute.DefaultCFBaseURL,
-				PreferredDomains: netroute.ParseList(a.Config.StrSetting("route_cf_preferred_domains", netroute.DefaultPreferredDomain)),
-				DoHURLs:          netroute.ParseList(a.Config.StrSetting("route_doh_urls", netroute.DefaultDoHURL)),
+				Enabled:          a.Config.TruthySetting("route_upload_cf_enabled", true) && cfBaseURL != "",
+				CFBaseURL:        cfBaseURL,
+				PreferredDomains: netroute.ParseList(a.Config.StrSetting("route_cf_preferred_domains", "")),
+				DoHURLs:          netroute.ParseList(a.Config.StrSetting("route_doh_urls", "")),
 				ECHMode:          netroute.NormalizeECHMode(a.Config.StrSetting("route_ech_mode", netroute.ECHModeAuto)),
 			})
-			// 主链路（ESA）同样由受控端本机走下发 DoH 解析。
+			// 主链路同样由受控端本机走下发 DoH 解析；未下发 DoH 时回系统 DNS。
 			dohOnly := netroute.NewManager(netroute.Config{
 				Enabled: true,
-				DoHURLs: netroute.ParseList(a.Config.StrSetting("route_doh_urls", netroute.DefaultDoHURL)),
+				DoHURLs: netroute.ParseList(a.Config.StrSetting("route_doh_urls", "")),
 			}, link.TLSConfigFromEnv())
 			a.client.SetDohResolver(dohOnly)
 		}
@@ -795,8 +797,8 @@ func (a *App) Run(ctx context.Context) error {
 	go a.Link.HeartbeatLoop(runCtx)
 	go a.routeWatchLoop(runCtx)
 	go a.configFlushLoop(runCtx)
-	// 清理 0.3.60 曾注册的周期计划任务（会触发 Defender 持久化驻留误报）；只走 SCM 原生保活。
-	service.RemoveLegacyWatchdog()
+	// 历史计划任务清理已移至安装器/更新 helper 执行一次；运行期主服务不再派生 schtasks.exe，
+	// 只走 SCM 原生自启与失败恢复，减少「服务进程操作计划任务」的沙箱暴露面。
 	if a.relaySidecar != nil {
 		go a.relaySidecar.Run(runCtx)
 	}
