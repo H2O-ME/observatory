@@ -3,6 +3,7 @@
 package config
 
 import (
+	"bytes"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
@@ -217,7 +218,74 @@ func Load(p Paths) (*Config, error) {
 	if len(cfg.BaseUrls) == 0 {
 		cfg.BaseUrls = extractBaseURLs(primaryRaw)
 	}
+	// best-effort 清理升级/隔离场景遗留的本地明文 URL 文件（.corrupt-* 与陈旧 .tmp）。
+	if p.ConfigPath != "" {
+		scrubLocalPlaintextArtifacts(filepath.Dir(p.ConfigPath))
+	}
 	return finishLoad(cfg)
+}
+
+// hasPlaintextBaseURLs 判断原始配置字节是否含明文 base_urls 数组。
+// 优先解析 JSON 精确判断键名；解析失败（损坏文件）时退回字节匹配，
+// 但排除 base_urls_dpapi 字段，避免误伤已加密配置。
+func hasPlaintextBaseURLs(raw []byte) bool {
+	if len(raw) == 0 {
+		return false
+	}
+	if obj, ok := parseConfigObject(raw); ok {
+		v, exists := obj["base_urls"]
+		if !exists || v == nil {
+			return false
+		}
+		arr, isArray := v.([]any)
+		return isArray && len(arr) > 0
+	}
+	return bytes.Contains(raw, []byte(`"base_urls"`)) && !bytes.Contains(raw, []byte(`"base_urls_dpapi"`))
+}
+
+// scrubLocalPlaintextArtifacts best-effort 清理 dir 下历史遗留的明文 URL 文件：
+//   - config.json.corrupt-*：含明文 base_urls 时删键并原子写回；解析失败则删除该隔离文件；
+//   - config.json.*.tmp：仅删除修改时间超过 1 小时的陈旧临时文件，避免误删并发 Save。
+func scrubLocalPlaintextArtifacts(dir string) {
+	if dir == "" {
+		return
+	}
+	if matches, err := filepath.Glob(filepath.Join(dir, "config.json.corrupt-*")); err == nil {
+		for _, name := range matches {
+			raw, err := os.ReadFile(name)
+			if err != nil || !hasPlaintextBaseURLs(raw) {
+				continue
+			}
+			obj, ok := parseConfigObject(raw)
+			if !ok {
+				if err := os.Remove(name); err != nil {
+					log.Printf("删除含明文 URL 的损坏隔离配置 %s 失败: %v", name, err)
+				}
+				continue
+			}
+			delete(obj, "base_urls")
+			blob, err := json.Marshal(obj)
+			if err != nil {
+				continue
+			}
+			if err := writeAtomicFile(name, blob); err != nil {
+				log.Printf("脱敏隔离配置 %s 失败: %v", name, err)
+			}
+		}
+	}
+	if matches, err := filepath.Glob(filepath.Join(dir, "config.json.*.tmp")); err == nil {
+		for _, name := range matches {
+			info, err := os.Stat(name)
+			if err != nil || !info.Mode().IsRegular() {
+				continue
+			}
+			if time.Since(info.ModTime()) > time.Hour {
+				if err := os.Remove(name); err != nil {
+					log.Printf("清理陈旧配置临时文件 %s 失败: %v", name, err)
+				}
+			}
+		}
+	}
 }
 
 // extractBaseURLs 优先解密 base_urls_dpapi，失败/缺失时回退旧版明文 base_urls（兼容旧配置迁移）。
@@ -607,26 +675,30 @@ func atomicWriteWithBackup(path string, blob []byte) error {
 	// 临时名带 pid：服务与 CLI（--install/--doctor 之外的写入方）并发 save 时，
 	// 固定 ".tmp" 会互相覆盖出半截文件（Python F38 同款约束）。
 	tmp := fmt.Sprintf("%s.%d.tmp", path, os.Getpid())
-	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
-	if err != nil {
-		return err
-	}
-	if _, err := f.Write(blob); err != nil {
-		f.Close()
-		_ = os.Remove(tmp)
-		return err
-	}
-	if err := f.Sync(); err != nil {
-		f.Close()
-		_ = os.Remove(tmp)
-		return err
-	}
-	if err := f.Close(); err != nil {
-		_ = os.Remove(tmp)
+	if err := writeTempFile(tmp, blob); err != nil {
 		return err
 	}
 	// .bak 轮换：现文件存在则先让位（对齐 Python rotate：旧 bak 被直接覆盖）。
 	if _, err := os.Stat(path); err == nil {
+		// 旧文件含明文 base_urls（或读不出内容无法确认）时绝不 rename 成 .bak：
+		// 否则 .bak 会长期残留明文 URL。改为移除旧明文文件、替换新主文件，
+		// 再用本次的新加密 blob 原子覆盖 .bak，保证 .bak 有效且 token 一致。
+		oldRaw, readErr := os.ReadFile(path)
+		if readErr != nil || hasPlaintextBaseURLs(oldRaw) {
+			if err := os.Remove(path); err != nil {
+				_ = os.Remove(tmp)
+				return fmt.Errorf("移除旧明文配置失败: %w", err)
+			}
+			if err := os.Rename(tmp, path); err != nil {
+				_ = os.Remove(tmp)
+				return fmt.Errorf("原子替换失败: %w", err)
+			}
+			_ = os.Remove(path + ".bak")
+			if err := writeAtomicFile(path+".bak", blob); err != nil {
+				log.Printf("写入新加密配置 .bak 失败: %v", err)
+			}
+			return nil
+		}
 		_ = os.Remove(path + ".bak")
 		if err := os.Rename(path, path+".bak"); err != nil {
 			_ = os.Remove(tmp)
@@ -645,6 +717,45 @@ func atomicWriteWithBackup(path string, blob []byte) error {
 	if err := os.Rename(tmp, path); err != nil {
 		_ = os.Remove(tmp)
 		return fmt.Errorf("原子替换失败: %w", err)
+	}
+	return nil
+}
+
+// writeTempFile 以 0600 写入并 fsync 临时文件（调用方负责 rename/清理）。
+func writeTempFile(tmp string, blob []byte) error {
+	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+	if err != nil {
+		return err
+	}
+	if _, err := f.Write(blob); err != nil {
+		f.Close()
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		f.Close()
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	return nil
+}
+
+// writeAtomicFile 无备份的单文件原子写：同目录临时文件 + rename。
+func writeAtomicFile(path string, blob []byte) error {
+	if dir := filepath.Dir(path); dir != "" {
+		_ = os.MkdirAll(dir, 0o700)
+	}
+	tmp := fmt.Sprintf("%s.%d.tmp", path, os.Getpid())
+	if err := writeTempFile(tmp, blob); err != nil {
+		return err
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		_ = os.Remove(tmp)
+		return err
 	}
 	return nil
 }

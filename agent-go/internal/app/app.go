@@ -36,7 +36,7 @@ import (
 )
 
 // FALLBACK_VERSION 与 Python version.py 保持一致；正常取 exe 旁的 VERSION 文件。
-const FALLBACK_VERSION = "0.3.68"
+const FALLBACK_VERSION = "0.3.69"
 
 var versionRE = regexp.MustCompile(`^\d+\.\d+\.\d+$`)
 
