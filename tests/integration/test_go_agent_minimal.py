@@ -387,7 +387,11 @@ def test_go_agent_screenshot_roundtrip(server: RealServer, go_agent: GoAgent) ->
     frame_id = _wait(frame_uploaded, timeout_s=30, what="Go 截图上帧")
     latest = server.console("GET", f"/api/v1/devices/{uid}/frames/latest")
     data = latest.get("data") or latest
-    assert (data.get("frame") or {}).get("id") == frame_id
+    # 后台周期采屏可能在读到 frame_id 后又上传了新帧：latest 应 >= frame_id，且目标帧可读取。
+    latest_id = (data.get("frame") or {}).get("id")
+    assert isinstance(latest_id, int) and latest_id >= int(frame_id)
+    by_id = server.console("GET", f"/api/v1/devices/{uid}/frames/{frame_id}?variant=full")
+    assert by_id is not None
 
 
 def test_go_agent_control_start_input_stop_pad(server: RealServer, go_agent: GoAgent) -> None:
@@ -542,17 +546,26 @@ def _enroll(server: RealServer, uid: str, token: str = "") -> tuple[int, dict]:
     return response.status_code, dict(response.json())
 
 
-def test_go_agent_restart_replays_pending(server: RealServer, go_agent: GoAgent) -> None:
+def test_go_agent_restart_replays_pending(server: RealServer, go_agent: GoAgent, tmp_path_factory) -> None:
     uid = _device_uid(go_agent)
-    # 长命令 + 立即杀掉 agent：pending 已落盘、结果未送达。
-    record = _send(server, uid, "exec", {"command": "powershell -NoProfile -Command \"Start-Sleep -Seconds 25\"", "timeout_s": 60}, confirm=True)
+    marker_dir = tmp_path_factory.mktemp("go-replay-marker")
+    marker = str(marker_dir / "exec-marker.txt")
+    # 非幂等 exec（先落一次标记再 sleep 25s）+ 立即杀掉 agent：pending 已落盘、结果未送达。
+    record = _send(
+        server,
+        uid,
+        "exec",
+        {"command": f"echo started >> \"{marker}\" & powershell -NoProfile -Command \"Start-Sleep -Seconds 25\"", "timeout_s": 60},
+        confirm=True,
+    )
     command_id = str(record["id"])
 
-    def pending_persisted() -> bool:
+    def marker_written_and_pending() -> bool:
         pending = go_agent.state().get("pending_commands") or []
-        return any(str(p.get("id")) == command_id or p.get("command_id") == command_id for p in pending)
+        has_pending = any(str(p.get("id")) == command_id or p.get("command_id") == command_id for p in pending)
+        return has_pending and Path(marker).exists() and len(Path(marker).read_text().splitlines()) == 1
 
-    _wait(pending_persisted, timeout_s=60, what="pending 命令落盘")
+    _wait(marker_written_and_pending, timeout_s=60, what="exec 首次执行标记写入且 pending 落盘")
 
     go_agent.stop()
     revived = GoAgent(go_agent.data_dir, server)
@@ -560,8 +573,10 @@ def test_go_agent_restart_replays_pending(server: RealServer, go_agent: GoAgent)
         result = _wait_command(server, uid, command_id, timeout_s=120)
         assert result["status"] == "ok", result
         payload = result.get("result") or {}
-        # 重启后重执行：25s sleep 正常跑完（exit 0；本机火绒拦 ICMP 不用 ping）。
-        assert payload.get("exit_code") == 0, json.dumps(payload, ensure_ascii=False)
+        # 新契约：进程重启后非幂等 exec 绝不重放，回执标记 skipped_replay，且 marker 行数保持 1。
+        assert payload.get("skipped_replay") is True, json.dumps(payload, ensure_ascii=False)
+        time.sleep(2)
+        assert len(Path(marker).read_text().splitlines()) == 1, "重启后 exec 不得再次执行"
     finally:
         revived.stop()
 
