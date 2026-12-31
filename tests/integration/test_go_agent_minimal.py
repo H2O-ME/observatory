@@ -387,11 +387,11 @@ def test_go_agent_screenshot_roundtrip(server: RealServer, go_agent: GoAgent) ->
     frame_id = _wait(frame_uploaded, timeout_s=30, what="Go 截图上帧")
     latest = server.console("GET", f"/api/v1/devices/{uid}/frames/latest")
     data = latest.get("data") or latest
-    # 后台周期采屏可能在读到 frame_id 后又上传了新帧：latest 应 >= frame_id，且目标帧可读取。
+    # 后台周期采屏可能在读到 frame_id 后又上传了新帧：latest 应 >= frame_id，且目标帧图片可下载。
     latest_id = (data.get("frame") or {}).get("id")
     assert isinstance(latest_id, int) and latest_id >= int(frame_id)
-    by_id = server.console("GET", f"/api/v1/devices/{uid}/frames/{frame_id}?variant=full")
-    assert by_id is not None
+    img_resp = server.client.get(f"/api/v1/devices/{uid}/frames/{frame_id}?variant=full")
+    assert img_resp.status_code == 200 and len(img_resp.content) > 0
 
 
 def test_go_agent_control_start_input_stop_pad(server: RealServer, go_agent: GoAgent) -> None:
