@@ -40,6 +40,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
 import logging
 import os
 import re
@@ -84,6 +85,18 @@ LAUNCH_COOLDOWN_S = 30.0
 LAUNCH_BACKOFF_MAX_S = 1800.0
 #: 重启/更新/卸载前给上行信封留出的发送时间（之后进程可能立即退出）。
 RESULT_FLUSH_S = 1.0
+#: 电源命令（shutdown /s|/r /t 5）提交后等服务端收到 result 再进入倒计时的排空上限（秒）。
+POWER_RESULT_FLUSH_S = 3.0
+#: worker 会话进程存在但管道一直未连上的宽限期（秒）：超过则视为假死/启动卡死，
+#: 强杀旧 PID 后按退避重拉（否则 _process_alive 一直为 True 却永远无 worker）。
+WORKER_PIPE_DISCONNECT_GRACE_S = 60.0
+#: worker 心跳里上报的采集循环进度超过该秒数未推进则判定采集线程卡死，强杀重拉。
+WORKER_LOOP_STALL_S = 180.0
+#: 持久化防重放账本 meta key 与容量：执行前先落盘 command_id，重启后若该命令仍
+#: 被服务端重投则直接结算不重跑（防 exec Stop-Service 自杀循环）。
+EXEC_GUARD_META_KEY = "started_nonidem_commands_v1"
+EXEC_GUARD_LEDGER_MAX = 64
+NON_REPLAY_SERVICE_TYPES = frozenset({"exec", "reboot", "poweroff"})
 #: 控制会话 TTL 的兜底清理间隔（服务端会发 control stop，这里只防泄漏）。
 CONTROL_REAP_S = 300.0
 #: 控制会话租约的默认/上下限（秒）。服务端在 ``control`` 信封里下发 ``ttl_s``
@@ -369,8 +382,13 @@ class ServiceRuntime:
         self._stop_flag = threading.Event()
         self._pipes: dict[int, Any] = {}
         self._processes: dict[int, int] = {}
+        self._process_started_mono: dict[int, float] = {}
+        self._worker_progress_ms: dict[int, int] = {}
+        self._worker_progress_at: dict[int, float] = {}
         self._local_workers: dict[int, Any] = {}
         self._launch_failures: dict[int, tuple[int, float]] = {}
+        self._replaying_history: bool = False
+        self._guard_lock = threading.Lock()
         self._sessions: list[Any] = []
         self._session_state: dict[int, dict[str, Any]] = {}
         #: A3：控制会话租约表（token → 本地租约，单调时钟到期）。
@@ -762,11 +780,33 @@ class ServiceRuntime:
             pipe = self._create_pipe_server(session_id)
             if pipe is None:
                 return
+        now_mono = time.monotonic()
         if pipe.connected.is_set():
             self._launch_failures.pop(session_id, None)
+            # 采集循环卡死检测：心跳线程仍在发心跳（进程活着、管道在线），但上报的
+            # capture progress 长期不推进 → BitBlt/Win32 卡死，强杀重拉。
+            progress_ms = self._worker_progress_ms.get(session_id)
+            progress_at = self._worker_progress_at.get(session_id, now_mono)
+            if progress_ms is not None and now_mono - progress_at > WORKER_LOOP_STALL_S:
+                log.error(
+                    "会话 %s worker 采集循环超过 %.0fs 未推进（progress=%s），强杀旧 worker 重拉",
+                    session_id,
+                    now_mono - progress_at,
+                    progress_ms,
+                )
+                self._kill_unresponsive_worker(session_id, pipe)
             return
         pid = self._processes.get(session_id)
         if pid and self._process_alive(pid):
+            started_at = self._process_started_mono.get(session_id, now_mono)
+            if now_mono - started_at > WORKER_PIPE_DISCONNECT_GRACE_S:
+                log.error(
+                    "会话 %s worker 进程 %s 存活超过 %.0fs 但未连上管道，强杀重拉",
+                    session_id,
+                    pid,
+                    now_mono - started_at,
+                )
+                self._kill_unresponsive_worker(session_id, pipe)
             return
         failures, last_attempt = self._launch_failures.get(session_id, (0, 0.0))
         now = time.monotonic()
@@ -782,6 +822,37 @@ class ServiceRuntime:
             )
         self._launch_failures[session_id] = (failures + 1, now)
         self._launch_worker(session_id)
+
+    def _kill_unresponsive_worker(self, session_id: int, pipe: Any) -> None:
+        """强杀假死/卡死的旧 worker 并复位管道状态，下一轮 _ensure_worker 重新拉起。"""
+
+        pid = self._processes.pop(session_id, None)
+        with contextlib.suppress(Exception):
+            pipe.force_close()
+        self._process_started_mono.pop(session_id, None)
+        self._worker_progress_ms.pop(session_id, None)
+        self._worker_progress_at.pop(session_id, None)
+        self._launch_failures.pop(session_id, None)
+        if not pid:
+            return
+        # 只杀 PID 仍在跑的对应 worker 进程（避免误杀无关进程：用命令行含 worker 标识二次校验在
+        # _process_alive 内已确认句柄有效；此处 PID 来自 launch_worker 记录）。
+        try:
+            import subprocess
+
+            subprocess.run(
+                ["taskkill", "/PID", str(int(pid)), "/T", "/F"],
+                capture_output=True,
+                timeout=10,
+                check=False,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+        except Exception as exc:  # noqa: BLE001 - 杀失败下一轮退避重试
+            log.warning("强杀会话 %s 假死 worker pid=%s 失败：%s", session_id, pid, exc)
+        worker = self._local_workers.pop(session_id, None)
+        if worker is not None and getattr(worker, "poll", lambda: 0)() is None:
+            with contextlib.suppress(Exception):
+                worker.terminate()
 
     def _create_pipe_server(self, session_id: int) -> Any | None:
         try:
@@ -855,6 +926,7 @@ class ServiceRuntime:
                 return
             self._local_workers[session_id] = process
             self._processes[session_id] = int(process.pid)
+            self._process_started_mono[session_id] = time.monotonic()
             log.info("会话 %s 的 worker 已拉起（前台模式）pid=%s", session_id, process.pid)
             return
         try:
@@ -868,6 +940,7 @@ class ServiceRuntime:
             log.warning("会话 %s 拉起 worker 失败：%s", session_id, exc)
             return
         self._processes[session_id] = pid
+        self._process_started_mono[session_id] = time.monotonic()
         log.info("会话 %s 的 worker 已拉起 pid=%s", session_id, pid)
 
     def _process_alive(self, pid: int) -> bool:
@@ -914,6 +987,9 @@ class ServiceRuntime:
             except Exception as exc:  # noqa: BLE001 - 收尾失败只能记录
                 log.debug("停止会话 %s 的管道服务失败：%s", session_id, exc)
         self._processes.pop(session_id, None)
+        self._process_started_mono.pop(session_id, None)
+        self._worker_progress_ms.pop(session_id, None)
+        self._worker_progress_at.pop(session_id, None)
         worker = self._local_workers.pop(session_id, None)
         if worker is not None and worker.poll() is None:
             try:
@@ -1074,6 +1150,15 @@ class ServiceRuntime:
         if link is None:
             return
         body = envelope.body_dict
+        if envelope.type == "heartbeat":
+            prog = body.get("loop_progress_ms")
+            if isinstance(prog, int) and prog > 0:
+                prev = self._worker_progress_ms.get(session_id)
+                if prev is None or prog != prev:
+                    self._worker_progress_ms[session_id] = prog
+                    self._worker_progress_at[session_id] = time.monotonic()
+                elif session_id not in self._worker_progress_at:
+                    self._worker_progress_at[session_id] = time.monotonic()
         if envelope.type == "hello":
             state = self._session_state.setdefault(session_id, {})
             state.update(
@@ -1244,7 +1329,26 @@ class ServiceRuntime:
             )
             await self._send_result(command.id, expired_result(command))
             return
+        if command.type in NON_REPLAY_SERVICE_TYPES and self._was_executed_in_prior_boot(command.id):
+            log.warning(
+                "命令 %s（type=%s）在进程重启前已启动执行，本次为重投，拒绝重复执行",
+                command.id,
+                command.type,
+            )
+            await self._send_result(
+                command.id,
+                CommandResult(
+                    ok=True,
+                    result={
+                        "skipped_replay": True,
+                        "note": "该命令在进程重启前已开始执行，重启后不再重放；如需执行请重新下发",
+                    },
+                ),
+            )
+            return
         if command.type in self._dispatcher.handlers:
+            if command.type in NON_REPLAY_SERVICE_TYPES:
+                self._record_executing_command(command.id)
             # 0.3.21 看门狗：单条命令的处理器挂死（真机事故：常驻 PS 孙进程握
             # 住管道，exec 线程永不返回）绝不能冻结整个分发循环——串行 await
             # 一处挂，设备所有下行全灭。这里给处理器一个上限（exec 最长 600s
@@ -1270,8 +1374,65 @@ class ServiceRuntime:
                     error_code="TIMEOUT",
                 )
             await self._send_result(command.id, result)
+            if command.type in ("reboot", "poweroff") and result.ok:
+                # shutdown /s|/r /t 5 已进入倒计时：回执刚入 outbox，等它真正出链路再断电，
+                # 避免服务端收不到 result 在机器开机后重投关机命令。
+                await self._drain_outbox_brief(POWER_RESULT_FLUSH_S)
             return
         await self._forward_to_worker(command)
+
+    def _read_exec_guard_ledger(self) -> list[str]:
+        link = self._link
+        outbox = getattr(link, "outbox", None) if link is not None else None
+        getter = getattr(outbox, "get_persistent_meta", None)
+        if not callable(getter):
+            return []
+        try:
+            raw = str(getter(EXEC_GUARD_META_KEY) or "")
+        except Exception:  # noqa: BLE001 - 测试替身/存储异常时不影响命令链路
+            return []
+        if not raw:
+            return []
+        try:
+            data = json.loads(raw)
+            ids = data.get("ids") if isinstance(data, dict) else None
+            return [str(x) for x in ids] if isinstance(ids, list) else []
+        except (ValueError, TypeError):
+            return []
+
+    def _was_executed_in_prior_boot(self, command_id: str) -> bool:
+        if self._dispatcher.receipt(command_id) is not None:
+            return False
+        with self._guard_lock:
+            return command_id in self._read_exec_guard_ledger()
+
+    def _record_executing_command(self, command_id: str) -> None:
+        with self._guard_lock:
+            ids = [x for x in self._read_exec_guard_ledger() if x != command_id]
+            ids.append(command_id)
+            ids = ids[-EXEC_GUARD_LEDGER_MAX:]
+            link = self._link
+            outbox = getattr(link, "outbox", None) if link is not None else None
+            setter = getattr(outbox, "set_persistent_meta", None)
+            if callable(setter):
+                try:
+                    setter(EXEC_GUARD_META_KEY, json.dumps({"ids": ids}, separators=(",", ":")))
+                except Exception:  # noqa: BLE001
+                    log.warning("写入防重放账本失败 command_id=%s", command_id)
+
+    async def _drain_outbox_brief(self, max_wait_s: float) -> None:
+        link = self._link
+        if link is None:
+            return
+        deadline = time.monotonic() + max(0.0, max_wait_s)
+        while time.monotonic() < deadline:
+            try:
+                pending = int(link.outbox_stats().get("pending", 1))
+            except Exception:  # noqa: BLE001
+                return
+            if pending <= 0:
+                return
+            await asyncio.sleep(0.1)
 
     async def _dispatch_internal(self, command_type: str, payload: dict[str, Any]) -> CommandResult:
         """协议级下行（update_offer / uninstall 信封）走同一套处理器，但不回执。
@@ -2118,6 +2279,7 @@ class WorkerRuntime:
         self._control_thread: threading.Thread | None = None
         self._capture_thread: threading.Thread | None = None
         self._heartbeat_thread: threading.Thread | None = None
+        self._loop_progress_ms: int = int(time.monotonic() * 1000)
 
     # -- 生命周期 --------------------------------------------------------
     def run(self) -> int:
@@ -2407,6 +2569,8 @@ class WorkerRuntime:
 
     def _capture_loop(self) -> None:
         while not self._stop.is_set():
+            # 单调毫秒心跳标记：服务进程据此识别采集线程卡死在 Win32 调用里的假死。
+            self._loop_progress_ms = int(time.monotonic() * 1000)
             self._engine.set_control_active(bool(self._control_session))
             try:
                 frame = self._engine.poll()
@@ -2438,6 +2602,7 @@ class WorkerRuntime:
                     "session_id": self.session_id,
                     "capture": health,
                     "control_active": bool(self._control_session),
+                    "loop_progress_ms": int(getattr(self, "_loop_progress_ms", 0) or 0),
                     "device_time_ms": _now_ms(),
                 },
             )

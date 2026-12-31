@@ -102,8 +102,9 @@ def test_command_journal_replay_exhaustion_marks_failed(tmp_dir: Path) -> None:
         assert error_code == "REPLAY_EXHAUSTED"
 
 
-def test_restart_agent_not_replayed_across_reconnects(tmp_dir: Path) -> None:
-    """restart_agent 是非幂等自退命令：首次补投后禁止跨重连再次重放（防进程自杀循环）。"""
+@pytest.mark.parametrize("command_type", ["restart_agent", "reboot", "poweroff"])
+def test_restart_agent_not_replayed_across_reconnects(tmp_dir: Path, command_type: str) -> None:
+    """restart_agent/reboot/poweroff 非幂等自退：首次补投后禁止跨重连再次重放。"""
 
     from observatory.link.journal import replay_backoff_ms
     from tests.helpers import running_app, seed_device
@@ -113,7 +114,7 @@ def test_restart_agent_not_replayed_across_reconnects(tmp_dir: Path) -> None:
 
         async def scenario() -> tuple[int, int, int]:
             journal = client.app.state.journal
-            rec = await journal.create(device_id, "restart_agent", {})
+            rec = await journal.create(device_id, command_type, {})
             first = [r.id for r in await journal.replay_for_device(device_id)]
             journal._clock = _StepClock(journal._clock.now_ms() + replay_backoff_ms(1) + 5_000)
             second = [r.id for r in await journal.replay_for_device(device_id)]
@@ -122,7 +123,7 @@ def test_restart_agent_not_replayed_across_reconnects(tmp_dir: Path) -> None:
             return len(first), len(second), len(third)
 
         counts = client.portal.call(scenario)
-        assert counts == (1, 0, 0), f"restart_agent 只允许补投一次，实际次数 {counts}"
+        assert counts == (1, 0, 0), f"{command_type} 只允许补投一次，实际次数 {counts}"
 
 
 def test_frame_idempotency_key(tmp_dir: Path) -> None:

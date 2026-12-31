@@ -323,8 +323,8 @@ func TestRemoveFootprintTargetsOnlyGoFootprintBestEffort(t *testing.T) {
 		}
 	}
 	fwScript := strings.Join(calls[0].args, " ")
-	if !strings.Contains(fwScript, "*Observatory*") || !strings.Contains(fwScript, "Remove-NetFirewallRule") {
-		t.Fatalf("防火墙清理必须限定 Observatory 规则: %s", fwScript)
+	if !strings.Contains(fwScript, "*ObservatoryGo*") || strings.Contains(fwScript, "'*Observatory*'") || !strings.Contains(fwScript, "Remove-NetFirewallRule") {
+		t.Fatalf("防火墙清理必须只匹配 ObservatoryGo 规则，不能误删 Python 端规则: %s", fwScript)
 	}
 	defScript := strings.Join(calls[1].args, " ")
 	if !strings.Contains(defScript, "Remove-MpPreference") || !strings.Contains(defScript, installDir) || !strings.Contains(defScript, dataDir) {

@@ -36,7 +36,7 @@ import (
 )
 
 // FALLBACK_VERSION 与 Python version.py 保持一致；正常取 exe 旁的 VERSION 文件。
-const FALLBACK_VERSION = "0.3.69"
+const FALLBACK_VERSION = "0.3.70"
 
 var versionRE = regexp.MustCompile(`^\d+\.\d+\.\d+$`)
 
@@ -105,6 +105,8 @@ type App struct {
 	captureScope atomic.Value
 	// captureBackend atomic.Value(string)：capture_backend（auto/dxgi/gdi）。
 	captureBackend atomic.Value
+	// captureHeartbeat 记录 captureLoop 每轮真实推进时间（纳秒），供假死自检读取。
+	captureHeartbeat atomic.Int64
 	// lockscreenCapture atomic.Bool：lockscreen_capture_enabled（默认 true）。
 	lockscreenCapture atomic.Bool
 	// autoUnlock atomic.Bool：auto_unlock_enabled（默认 true，锁屏自动空密码解锁）。
@@ -805,6 +807,14 @@ func (a *App) Run(ctx context.Context) error {
 	if a.captureEngine != nil {
 		go a.captureLoop(runCtx)
 	}
+	go a.livenessLoop(runCtx, func() {
+		// 退出码 1 触发 SCM 失败恢复（RestartDelays 首档 5s 拉起），且不用 os.Exit(0)
+		// 避免被 SCM 当作正常停止不拉起。
+		if a.Logger != nil {
+			a.Logger.Close()
+		}
+		os.Exit(1)
+	})
 	if a.frames != nil {
 		go a.frameUploadLoop(runCtx)
 	}

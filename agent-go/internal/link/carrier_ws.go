@@ -185,6 +185,7 @@ func (l *Link) runWS(ctx context.Context) error {
 				readErrCh <- mapWSClose(err)
 				return
 			}
+			l.noteInbound()
 			if l.isClosing() {
 				readErrCh <- Closed()
 				return

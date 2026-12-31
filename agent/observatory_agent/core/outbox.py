@@ -445,6 +445,24 @@ class Outbox:
             lambda: self._store.set_meta("last_downlink_id", self._last_downlink_id),
         )
 
+    def get_persistent_meta(self, key: str) -> str:
+        """读取持久化 meta（跨重启防重放账本；纯内存队列返回空串）。"""
+
+        if self._store is None:
+            return ""
+        try:
+            return str(self._store.get_meta(key) or "")
+        except Exception as exc:  # noqa: BLE001
+            self._log.warning("读取 outbox_meta[%s] 失败：%s", key, exc)
+            return ""
+
+    def set_persistent_meta(self, key: str, value: str) -> None:
+        """立即落盘写入持久化 meta（best-effort，失败记日志不抛异常）。"""
+
+        if self._store is None:
+            return
+        self._store_call(f"meta:{key}", lambda: self._store.set_meta(key, value))
+
     @property
     def pending_count(self) -> int:
         return len(self._entries)

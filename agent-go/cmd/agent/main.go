@@ -277,7 +277,8 @@ func runUninstall(purge bool) int {
 	_ = removed
 
 	// 本 CLI 进程自身就在安装目录里运行（exe 无法删除正在使用的自己）：
-	// 删不掉的残留登记为重启时删除，并如实告知结果。
+	// 删不掉的残留登记为重启时删除，并如实告知结果。footprint 与 .old/.bak 兄弟残留一并清理。
+	uninstall.CleanupLocalFootprint(installDir, paths.DataDir)
 	installRemoved := removeTree(cleanDir)
 	if !installRemoved {
 		winproc.ScheduleDeleteTree(installDir)

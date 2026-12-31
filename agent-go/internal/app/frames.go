@@ -111,6 +111,7 @@ func (a *App) captureLoop(ctx context.Context) {
 		if ctx.Err() != nil {
 			return
 		}
+		a.captureHeartbeat.Store(time.Now().UnixNano())
 		now := time.Now().UnixMilli()
 		a.captureEngine.Poll(now)
 		due := a.captureEngine.NextDueInMS(now)

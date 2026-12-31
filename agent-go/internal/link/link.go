@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"log"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/gorilla/websocket"
@@ -89,6 +90,29 @@ type Link struct {
 	ctrlSendMS    []float64
 	ctrlDrops     int
 	ctrlDropsSeen int
+
+	// 假死自检专用原子指标：读它们绝不取 l.mu（防止锁死时自检器一并卡死）。
+	carrierActive   atomic.Bool
+	lastInboundNano atomic.Int64
+}
+
+// noteInbound 记录收到任何服务端 WS/HTTP 有效字节（读泵/轮询循环存活证据）。
+func (l *Link) noteInbound() {
+	l.lastInboundNano.Store(time.Now().UnixNano())
+}
+
+// LastInboundAge 距上次收到服务端下行/应答的时长；从未收到返回 -1。
+func (l *Link) LastInboundAge() time.Duration {
+	v := l.lastInboundNano.Load()
+	if v == 0 {
+		return -1
+	}
+	return time.Since(time.Unix(0, v))
+}
+
+// CarrierActive 载体当前是否在线（原子读取，不加锁）。
+func (l *Link) CarrierActive() bool {
+	return l.carrierActive.Load()
 }
 
 // controlFrame 待写出的最新一帧控制画面（0.3.43：存载荷以便按 seq/base 合并增量）。
@@ -189,6 +213,7 @@ func (l *Link) setLastError(err error) {
 
 // setCarrier 载体切换（link.py:1589-1610）。
 func (l *Link) setCarrier(carrier, reason string) {
+	l.carrierActive.Store(carrier != "")
 	l.mu.Lock()
 	previous := l.carrier
 	if previous == carrier {
@@ -197,6 +222,10 @@ func (l *Link) setCarrier(carrier, reason string) {
 	}
 	l.carrier = carrier
 	l.mu.Unlock()
+	if carrier != "" {
+		// 载体刚上线（可能尚未收到任何字节）给一个全新观察窗口，避免启动即误杀。
+		l.lastInboundNano.Store(time.Now().UnixNano())
+	}
 	if carrier == "" {
 		log.Printf("链路载体下线（%s）", reason)
 	} else {

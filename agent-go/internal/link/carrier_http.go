@@ -205,6 +205,7 @@ func (l *Link) httpRound(ctx context.Context) error {
 	if err := RaiseForStatus(resp, sentIDs, "link"); err != nil {
 		return err
 	}
+	l.noteInbound()
 	downlink, err := envelope.ParseDownlinkBatch(resp.Body)
 	if err != nil {
 		return Unavailable("下行批次解析失败: %v", err)

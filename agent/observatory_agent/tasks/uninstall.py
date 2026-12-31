@@ -580,6 +580,8 @@ def run_purge_helper(
     steps: list[tuple[str, Callable[[], Any]]] = [
         ("stop service", lambda: _clean_service_step(service)),
         ("remove footprint", _remove_footprint),
+        ("remove scheduled task leftovers", _remove_scheduled_task_leftovers),
+        ("remove user worker logs and temp", _remove_user_logs_and_temp),
         ("remove install dir", lambda: _remove_tree(install, sleep=sleep)),
         (
             "remove data dir",
@@ -718,6 +720,101 @@ def _remove_registry_keys() -> None:
             log.warning("registry cleanup failed for %s: %s", path, exc)
 
 
+def _remove_scheduled_task_leftovers() -> None:
+    """删除历史守护任务 \\Observatory 与一次性重启任务残留（只删不建）。"""
+
+    if os.name != "nt":
+        return
+    for task_name in ("\\Observatory", "\\ObservatoryAgent-Restart", f"\\{PRODUCT}-Restart"):
+        try:
+            subprocess.run(
+                ["schtasks.exe", "/Delete", "/TN", task_name, "/F"],
+                capture_output=True,
+                timeout=15,
+                check=False,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+        except Exception as exc:  # noqa: BLE001 - best-effort
+            log.debug("delete scheduled task %s failed: %s", task_name, exc)
+
+
+def _remove_user_logs_and_temp() -> None:
+    """清理各登录用户 %LOCALAPPDATA%\\Observatory 日志与 %TEMP% 安装/更新残留（best-effort）。"""
+
+    if os.name != "nt":
+        return
+    local_roots: set[Path] = set()
+    # 1) ProfileList 下所有真实用户 profile（覆盖离线/未登录用户历史 worker 日志）。
+    try:
+        import winreg
+
+        with winreg.OpenKey(
+            winreg.HKEY_LOCAL_MACHINE,
+            r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList",
+        ) as key:
+            index = 0
+            while True:
+                try:
+                    sub = winreg.EnumKey(key, index)
+                except OSError:
+                    break
+                index += 1
+                # 只处理 S-1-5-21-* 普通用户 SID（跳过 systemprofile/服务账户）。
+                if not sub.startswith("S-1-5-21-"):
+                    continue
+                try:
+                    with winreg.OpenKey(key, sub) as subkey:
+                        profile = str(winreg.QueryValueEx(subkey, "ProfileImagePath")[0] or "").strip()
+                    if profile:
+                        local_roots.add(Path(os.path.expandvars(profile)) / "AppData" / "Local" / PRODUCT)
+                except OSError:
+                    continue
+    except Exception as exc:  # noqa: BLE001
+        log.debug("ProfileList enumeration skipped: %s", exc)
+    for extra in (
+        os.environ.get("LOCALAPPDATA"),
+        os.path.join(os.environ.get("SystemDrive", "C:"), "Windows", "System32", "config", "systemprofile", "AppData", "Local"),
+    ):
+        if extra:
+            local_roots.add(Path(extra) / PRODUCT)
+
+    for target in sorted(local_roots, key=str):
+        if target.name.lower() != PRODUCT.lower():
+            continue
+        try:
+            if target.is_dir():
+                shutil.rmtree(target, ignore_errors=True)
+                if target.exists():
+                    _schedule_self_delete(target)
+        except Exception as exc:  # noqa: BLE001
+            log.debug("worker log cleanup failed for %s: %s", target, exc)
+
+    # 2) %TEMP% 与 C:\Windows\Temp 的 observatory 安装/更新/卸载残留文件。
+    temp_roots = {Path(os.environ.get("TEMP") or r"C:\Windows\Temp"), Path(r"C:\Windows\Temp")}
+    patterns = (
+        "observatory-*.zip",
+        "observatory-*.log",
+        "observatory-*.err",
+        "observatory-usb-*",
+        "observatory-install-*",
+    )
+    for temp_root in temp_roots:
+        try:
+            if not temp_root.is_dir():
+                continue
+            for pat in patterns:
+                for item in temp_root.glob(pat):
+                    try:
+                        if item.is_dir():
+                            shutil.rmtree(item, ignore_errors=True)
+                        else:
+                            item.unlink(missing_ok=True)
+                    except Exception:  # noqa: BLE001
+                        _schedule_self_delete(item)
+        except Exception as exc:  # noqa: BLE001
+            log.debug("temp cleanup skipped for %s: %s", temp_root, exc)
+
+
 def _remove_tree(root: Path, *, sleep: Callable[[float], None]) -> bool:
     for attempt in range(1, REMOVE_ATTEMPTS + 1):
         if not root.exists():
@@ -774,9 +871,12 @@ def _schedule_self_delete(root: Path) -> None:
     except Exception as exc:  # noqa: BLE001 - 无法登记时至少已记录
         log.warning("self-delete scheduling unavailable: %s", exc)
         return
-    candidates = [root]
+    # 必须先子项后父目录（MoveFileEx DELAY_UNTIL_REBOOT 在开机按登记顺序执行，
+    # 先登记 root 会在子项仍占着目录时删除失败留下空壳/残文件）。
+    candidates: list[Path] = []
     if root.is_dir():
-        candidates.extend(sorted(root.rglob("*"), reverse=True))
+        candidates.extend(sorted(root.rglob("*"), key=lambda p: len(p.parts), reverse=True))
+    candidates.append(root)
     for candidate in candidates:
         try:
             if kernel32.MoveFileExW(str(candidate), None, _MOVEFILE_DELAY_UNTIL_REBOOT):

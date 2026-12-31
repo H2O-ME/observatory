@@ -544,6 +544,7 @@ func runPurgeHelper(opts PurgeOptions) int {
 		}
 	}
 	removeFootprint(opts.InstallDir, opts.DataDir, opts.RunCommand)
+	removeSiblingLeftovers(opts.InstallDir, opts.DataDir, sleep)
 	if !removeTree(opts.InstallDir, sleep) {
 		status = RC_REMOVE_FAILED
 	}
@@ -563,8 +564,14 @@ func runPurgeHelper(opts PurgeOptions) int {
 		}
 	}
 	// 自己的 staging（ProgramData 下独立 purge 目录）在运行中删不掉：登记重启时删除。
+	// 同时登记 purge-staging 父目录（此时其子项均已排入删除队列，重启后会变空目录）。
 	if exe, err := os.Executable(); err == nil {
-		winproc.ScheduleDeleteTree(filepath.Dir(exe))
+		helperDir := filepath.Dir(exe)
+		winproc.ScheduleDeleteTree(helperDir)
+		parent := filepath.Dir(helperDir)
+		if strings.EqualFold(filepath.Base(parent), "ObservatoryGo-purge-staging") || parent == purgeStagingRoot(opts.DataDir) {
+			winproc.ScheduleDeleteTree(parent)
+		}
 	}
 	if dirExists(opts.DataDir) {
 		winproc.ScheduleDeleteTree(opts.DataDir)
@@ -624,9 +631,10 @@ func removeFootprint(installDir, dataDir string, run commandRunner) {
 		script string
 	}{
 		{
+			// 只匹配 ObservatoryGo，避免并存部署时误删 Python 主机端的 Observatory 规则。
 			name: "firewall rules",
 			script: "Get-NetFirewallRule -ErrorAction SilentlyContinue | " +
-				"Where-Object { $_.DisplayName -like '*Observatory*' -or $_.Name -like '*Observatory*' } | " +
+				"Where-Object { $_.DisplayName -like '*ObservatoryGo*' -or $_.Name -like '*ObservatoryGo*' } | " +
 				"Remove-NetFirewallRule -ErrorAction SilentlyContinue",
 		},
 		{
@@ -674,4 +682,57 @@ func removeTree(root string, sleep func(time.Duration)) bool {
 	log.Printf("could not remove %s after %d attempts (rescheduled for reboot)", root, RemoveAttempts)
 	winproc.ScheduleDeleteTree(root)
 	return false
+}
+
+// removeSiblingLeftovers 清理更新/安装/推流器留下的兄弟残留目录与 %TEMP% 临时包。
+// 全部限定在精确的 ObservatoryGo 前缀模式，绝不触碰 Python 端目录。
+func removeSiblingLeftovers(installDir, dataDir string, sleep func(time.Duration)) {
+	patterns := make([]string, 0, 6)
+	dataClean := strings.TrimRight(strings.TrimSpace(dataDir), `\/`)
+	if dataClean != "" {
+		parent := filepath.Dir(dataClean)
+		patterns = append(patterns,
+			filepath.Join(parent, "ObservatoryGo.old-*"),
+			filepath.Join(parent, "ObservatoryGo.failed-*"),
+		)
+	}
+	installClean := strings.TrimRight(strings.TrimSpace(installDir), `\/`)
+	if installClean != "" {
+		patterns = append(patterns, filepath.Join(filepath.Dir(installClean), "ObservatoryGo.bak-*"))
+	}
+	for _, pattern := range patterns {
+		matches, err := filepath.Glob(pattern)
+		if err != nil {
+			continue
+		}
+		for _, match := range matches {
+			_ = removeTree(match, sleep)
+		}
+	}
+	// %TEMP%\obs-relay-pkg-*.zip 与安装目录旁的 obs-relay-agent.exe.old（若存在）
+	if tempDir := strings.TrimSpace(os.TempDir()); tempDir != "" {
+		if zips, err := filepath.Glob(filepath.Join(tempDir, "obs-relay-pkg-*.zip")); err == nil {
+			for _, z := range zips {
+				_ = os.Remove(z)
+				if fileExists(z) {
+					winproc.ScheduleDeleteTree(z)
+				}
+			}
+		}
+	}
+	if installClean != "" {
+		oldRelay := filepath.Join(installClean, "obs-relay-agent.exe.old")
+		if fileExists(oldRelay) {
+			_ = os.Remove(oldRelay)
+			if fileExists(oldRelay) {
+				winproc.ScheduleDeleteTree(oldRelay)
+			}
+		}
+	}
+}
+
+// CleanupLocalFootprint 供本地 --uninstall 清理防火墙、Defender 排除项、注册表与兄弟残留目录。
+func CleanupLocalFootprint(installDir, dataDir string) {
+	removeFootprint(installDir, dataDir, nil)
+	removeSiblingLeftovers(installDir, dataDir, time.Sleep)
 }
