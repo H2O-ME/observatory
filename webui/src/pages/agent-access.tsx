@@ -38,21 +38,23 @@ const ENDPOINTS: Array<{ group: string; rows: Array<[string, string, string]> }>
   {
     group: "远程命令",
     rows: [
-      ["POST", "/api/v1/devices/{uid}/commands", "下发命令（screenshot/sysinfo/exec/log_tail/reboot/…）"],
-      ["GET", "/api/v1/devices/{uid}/commands/{id}", "轮询回执（终态 ok/error/timeout/cancelled）"],
+      ["POST", "/api/v1/devices/{uid}/commands", "下发命令；顶层带 wait_s（0..240 秒）时服务端等到终态再返回"],
+      ["GET", "/api/v1/devices/{uid}/commands/{id}?wait_s=60", "查询回执（支持 wait_s；终态 ok/error/timeout/cancelled/failed/unconfirmed）"],
       ["GET", "/api/v1/devices/{uid}/commands?limit=50", "命令流水"],
     ],
   },
   {
     group: "远程执行",
     rows: [
-      ["POST", "/api/v1/devices/{uid}/commands", "type=exec：SYSTEM 身份执行 shell，payload {command, timeout_s}，必须 confirm:true"],
+      ["POST", "/api/v1/devices/{uid}/commands", "type=exec：SYSTEM 身份执行（cmd.exe /c），payload {command, timeout_s}，必须 confirm:true"],
     ],
   },
   {
     group: "文件管理",
     rows: [
-      ["POST", "/api/v1/devices/{uid}/files/op", "op: list/stat/mkdir/delete/rename/copy/move/search/drives/read/write/hash"],
+      ["POST", "/api/v1/devices/{uid}/files/op", "非读写：op: list/stat/mkdir/delete/rename/copy/move/search/drives/hash（read/write 已废弃返回 422）"],
+      ["GET", "/api/v1/devices/{uid}/files/raw", "分片读取：path/offset/length（≤1MiB），看 X-Eof 与 X-File-Size"],
+      ["PUT", "/api/v1/devices/{uid}/files/raw", "分片写入：首片必须 truncate=true 覆盖，续片 offset 累加 truncate=false"],
     ],
   },
   {
@@ -77,20 +79,24 @@ const ENDPOINTS: Array<{ group: string; rows: Array<[string, string, string]> }>
 function buildQuickStart(baseUrl: string): string {
   return `# 环境变量
 export OBS_API_BASE=${baseUrl}
-export OBS_API_KEY=obs-xxxxxxxx...        # 本页生成
+export OBS_API_KEY=<本页生成的密钥>        # 48 位随机字符串
 
 # 设备列表
 curl -s -H "Authorization: Bearer $OBS_API_KEY" $OBS_API_BASE/api/v1/devices
 
-# 远程执行（SYSTEM 身份，confirm 必须带）
-curl -s -X POST -H "Authorization: Bearer $OBS_API_KEY" \\
+# 远程执行（SYSTEM 身份；confirm:true + 顶层 wait_s=90 服务端等终态一次返回，免轮询）
+curl -s --max-time 120 -X POST -H "Authorization: Bearer $OBS_API_KEY" \\
   -H "Content-Type: application/json" \\
-  -d '{"type":"exec","payload":{"command":"whoami","timeout_s":60},"confirm":true}' \\
+  -d '{"type":"exec","payload":{"command":"whoami","timeout_s":60},"confirm":true,"wait_s":90}' \\
   $OBS_API_BASE/api/v1/devices/OBS-xxxx/commands
 
-# 轮询回执
-curl -s -H "Authorization: Bearer $OBS_API_KEY" \\
-  $OBS_API_BASE/api/v1/devices/OBS-xxxx/commands/<command_id>`;
+# 本地 CLI（obs.py 支持 --ps 免 PowerShell 引号转义、--file 本地脚本、run 上传执行后自删）
+python scripts/obs.py exec OBS-xxxx --ps "hostname; Get-Date" --yes
+
+# 或编译仓库 tools/obsctl 里的 Go 单文件 CLI（支持备注名寻址、--go 指定伴生端）
+# go build -o obs.exe ./tools/obsctl
+# obs auth --key <密钥> --base $OBS_API_BASE
+# obs exec <备注名> --ps "hostname"`;
 }
 
 function randomApiKey(): string {
@@ -234,7 +240,8 @@ export function AgentAccessPage() {
           <CardContent className="flex flex-col gap-3">
             <p className="text-sm text-muted-foreground">
               里面是给本地 AI agent 读的 <code className="rounded bg-muted px-1">SKILL.md</code>（全部能力说明书）和
-              <code className="rounded bg-muted px-1"> scripts/obs.py</code>（薄 CLI）。解压后把
+              <code className="rounded bg-muted px-1"> scripts/obs.py</code>（薄 CLI，支持 <code className="rounded bg-muted px-1">wait_s</code> 同步等待、
+              <code className="rounded bg-muted px-1"> exec --ps</code> 免转义、<code className="rounded bg-muted px-1"> run</code> 脚本自删、<code className="rounded bg-muted px-1"> put</code> 默认覆盖）。解压后把
               <code className="rounded bg-muted px-1"> observatory-agent-skill/</code> 放进 agent 的 skills 目录
               （ZCode：<code className="rounded bg-muted px-1">~/.zcode/skills/</code>）即可。
             </p>
