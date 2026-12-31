@@ -490,9 +490,8 @@ class RemoteHub:
                         self._consecutive_first_timeouts += 1
                     else:
                         self._consecutive_first_timeouts = 0
-                    too_many_restarts = len(self._recent_restarts) >= RELAY_RESTART_LIMIT - 1
                     single_self_loop = reason == "first-media timeout" and only_self and self._consecutive_first_timeouts >= 2
-                    if too_many_restarts or single_self_loop:
+                    if single_self_loop:
                         log.warning(
                             "dss relay hub %s %s unhealthy (%s, restarts=%s, recent=%s, only_self=%s); cooling down %ss",
                             self.mode, self.cid, reason, self.restart_count, len(self._recent_restarts), only_self,
