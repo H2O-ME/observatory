@@ -30,6 +30,7 @@ from fastapi import APIRouter, Depends, Request, WebSocket, WebSocketDisconnect
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from .. import presence
 from ..core.clock import now_ms
 from ..core.db import get_session
 from ..core.errors import AppError
@@ -88,13 +89,19 @@ def _video_capture_blocked_reason(snapshot: dict[str, Any]) -> str | None:
     capture_state = str(capture.get("state") or "").strip().lower()
     session_state = str(capture.get("session_state") or "").strip().upper()
     error_kind = str(capture.get("error_kind") or "").strip().lower()
+    detail = str(capture.get("reason") or "").strip()
+    # Python 主机 worker 采屏关闭（disabled/「采集已关闭」）被 runtime 汇总为 starting，
+    # 而正常机器刚启动的 starting 不应误伤，故只拦明确停用原因。
+    disabled_reason = capture_state == "disabled" or (
+        capture_state == "starting" and "采集已关闭" in detail
+    )
     if (
-        capture_state not in _VIDEO_BLOCKING_CAPTURE_STATES
+        not disabled_reason
+        and capture_state not in _VIDEO_BLOCKING_CAPTURE_STATES
         and session_state not in _VIDEO_BLOCKING_SESSION_STATES
         and error_kind not in _VIDEO_BLOCKING_ERROR_KINDS
     ):
         return None
-    detail = str(capture.get("reason") or "").strip()
     if detail:
         return detail
     reason = str(snapshot.get("reason") or "").strip()
@@ -414,6 +421,19 @@ async def create_control_grant(
         raise AppError.unsupported(str(snapshot.get("reason") or "设备当前不可实时控制"))
     if video:
         blocked_reason = _video_capture_blocked_reason(snapshot)
+        if not blocked_reason and not presence.is_go_agent(device):
+            # SECURE_DESKTOP 是整机级桌面状态：Go 伴生已明确上报安全桌面（即使
+            # resolve_feature_target 回退到上报滞后/采集关闭的 host 行），视频模式同样出不了帧。
+            from .devices import _go_companion_device
+
+            comp = await _go_companion_device(session, device)  # noqa: PLC0415
+            if comp is not None and str(comp[2].get("state") or "") in {"online", "degraded"}:
+                comp_reason = _video_capture_blocked_reason(comp[2])
+                comp_cap = (comp[2].get("capture") or {}) if isinstance(comp[2].get("capture"), Mapping) else {}
+                comp_ss = str(comp_cap.get("session_state") or "").strip().upper()
+                comp_ek = str(comp_cap.get("error_kind") or "").strip().lower()
+                if comp_reason and (comp_ss == "SECURE_DESKTOP" or comp_ek == "secure_desktop"):
+                    blocked_reason = comp_reason
         if blocked_reason:
             raise AppError.unsupported(blocked_reason)
     agent_session = get_links(request).get(target.id)

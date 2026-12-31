@@ -90,6 +90,10 @@ def _prepare(monkeypatch, snapshot, *, target=None):
     async def _fake_audit(*args, **kwargs):
         return None
 
+    async def _fake_no_companion(session, host):  # noqa: ARG001
+        return None
+
+    monkeypatch.setattr(devices_mod, "_go_companion_device", _fake_no_companion)
     monkeypatch.setattr(control, "_load_device", _fake_load_device)
     monkeypatch.setattr(devices_mod, "resolve_feature_target", _fake_resolve)
     monkeypatch.setattr(control, "store", lambda: _Store())
@@ -157,6 +161,48 @@ def test_blocked_capture_video_grant_fails_even_if_capability_true(monkeypatch) 
         _grant({"confirm": True, "ttl_s": 60, "video": True})
     assert excinfo.value.http_status == 422
     assert "BitBlt" in excinfo.value.message
+
+
+def test_disabled_capture_reported_as_starting_fails_video_grant(monkeypatch) -> None:
+    """Python worker 上报 disabled(采集已关闭) 被汇总成 starting 时不得放行 video=true。"""
+
+    snapshot = _snapshot(
+        capture={"state": "starting", "reason": "采集已关闭", "at_ms": 1}
+    )
+    _prepare(monkeypatch, snapshot)
+    with pytest.raises(AppError) as excinfo:
+        _grant({"confirm": True, "ttl_s": 60, "video": True})
+    assert excinfo.value.http_status == 422
+    assert "采集已关闭" in excinfo.value.message
+
+
+def test_companion_secure_desktop_blocks_host_fallback_video_grant(monkeypatch) -> None:
+    """真机回归：Go 伴生报 SECURE_DESKTOP 时 resolve 回退到 host(starting/采集已关闭)，video=true 仍须 422。"""
+
+    host_snap = _snapshot(
+        capture={"state": "starting", "reason": "采屏启动中", "at_ms": 1},
+        control_cap=True,
+    )
+    _prepare(monkeypatch, host_snap)
+    comp_snap = _snapshot(
+        state="online",
+        capture={
+            "state": "blocked",
+            "reason": "采屏失败：GDI BitBlt 失败",
+            "session_state": "SECURE_DESKTOP",
+            "error_kind": "secure_desktop",
+            "at_ms": 1,
+        },
+        control_cap=False,
+    )
+
+    async def _fake_companion(session, host):  # noqa: ARG001
+        return SimpleNamespace(id=2, uid="OBS-HOST-G"), {}, comp_snap
+
+    monkeypatch.setattr(devices_mod, "_go_companion_device", _fake_companion)
+    with pytest.raises(AppError) as excinfo:
+        _grant({"confirm": True, "ttl_s": 60, "video": True})
+    assert excinfo.value.http_status == 422
 
 
 def test_secure_desktop_touchpad_mode_still_allowed(monkeypatch) -> None:
