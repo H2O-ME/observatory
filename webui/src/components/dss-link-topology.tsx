@@ -90,14 +90,21 @@ function fmtAge(age: number | null | undefined): string {
 /** 由最近一次查询结果判断本路当前展示文案（供直播胶囊与拓扑页共用）。 */
 export function linkSummary(topo: LinkTopology | null, cid?: string): { label: string; detail: string; warn: boolean } {
   if (!topo) return { label: "读取链路中…", detail: "", warn: false };
+  const st = topo.stream && (!cid || topo.stream.cid === cid) ? topo.stream : null;
   if (topo.mode === "direct") {
+    if (st && st.source_type === "direct" && (st.viewers ?? 0) > 0) {
+      return {
+        label: "云端直连",
+        detail: "已选择「仅云端直连」：当前画面由服务器经 CF 隧道直接拉 DSS 流。",
+        warn: false,
+      };
+    }
     return {
-      label: "云端直连",
-      detail: "已设置为「仅云端直连」模式，由服务器直接经 CF 隧道拉 DSS 流。",
+      label: "云端直连 · 待画面接入",
+      detail: "已选择仅云端直连：画面重连或下次打开后生效，首次出帧可能需要十几秒。",
       warn: false,
     };
   }
-  const st = topo.stream && (!cid || topo.stream.cid === cid) ? topo.stream : null;
   if (st && st.source_type === "relay") {
     const who = agentDisplayName(st.source_agent || "");
     return {
@@ -118,7 +125,7 @@ export function linkSummary(topo: LinkTopology | null, cid?: string): { label: s
   return {
     label: topo.relay_online ? `推流可用 · ${topo.lane_count} 条 lane` : "推流未接入",
     detail: topo.relay_online
-      ? "当前有推流器在线，打开监控后将优先使用。"
+      ? "自动模式：有校内推流器在线时优先使用，打开监控后生效。"
       : "当前无在线推流器，画面将使用服务器云端直连。",
     warn: !topo.relay_online,
   };
@@ -184,9 +191,12 @@ interface CardNode {
 export function DssLinkTopology({
   cid = "",
   compact = false,
+  onModeChanged,
 }: {
   cid?: string;
   compact?: boolean;
+  /** 用户手动切换链路模式后回调（auto | direct），供播放器立即重连画面。 */
+  onModeChanged?: (mode: "auto" | "direct") => void;
 }) {
   const [topo, setTopo] = useState<LinkTopology | null>(null);
   const [err, setErr] = useState("");
@@ -273,8 +283,10 @@ export function DssLinkTopology({
         method: "POST",
         body: JSON.stringify({ mode }),
       });
+      // 立即刷新摘要与徽标，并通知播放器重连（新模式对下一次连接生效）。
       await load();
       setTick((n) => n + 1);
+      onModeChanged?.(mode);
     } catch {
       setErr("切换链路模式失败，请重试");
     } finally {

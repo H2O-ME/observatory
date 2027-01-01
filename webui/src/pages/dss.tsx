@@ -666,6 +666,12 @@ function StreamViewer({
     return () => window.clearTimeout(timer);
   }, [linkOpen, isOverlay]);
 
+  // 手动切换链路模式后立即重连当前画面：切换本来就只对"下一次连接"生效，
+  // 不重连的话用户完全看不到变化（尤其直连冷启动时像没反应）。
+  const handleLinkModeChanged = useCallback(() => {
+    setNonce((n) => n + 1);
+  }, []);
+
   useEffect(() => {
     if (!isOverlay) return;
     const els = Array.from(document.querySelectorAll<HTMLElement>(".page-enter"));
@@ -936,7 +942,7 @@ function StreamViewer({
             flush={false}
             actions={<Button variant="outline" size="sm" onClick={() => setLinkOpen(false)}>收起</Button>}
           >
-            <DssLinkTopology cid={cam.id} />
+            <DssLinkTopology cid={cam.id} onModeChanged={handleLinkModeChanged} />
           </Panel>
         </div>
       ) : null}
