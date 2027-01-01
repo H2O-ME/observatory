@@ -347,7 +347,8 @@ function StreamViewer({
   const [scale, setScale] = useState(1);
   const [tx, setTx] = useState(0);
   const [ty, setTy] = useState(0);
-  const [size, setSize] = useState("");
+  const [dims, setDims] = useState<{ w: number; h: number } | null>(null);
+  const size = dims ? `${dims.w} × ${dims.h}` : "";
   const [nonce, setNonce] = useState(0);
   const [fs, setFs] = useState(false);
   const [fallbackFs, setFallbackFs] = useState(false);
@@ -585,11 +586,11 @@ function StreamViewer({
   const markImage = useCallback(() => {
     const image = imgRef.current;
     if (!image?.naturalWidth) return;
-    setSize(`${image.naturalWidth} × ${image.naturalHeight}`);
+    setDims({ w: image.naturalWidth, h: image.naturalHeight });
     setImageNotice(null);
   }, []);
   useEffect(() => {
-    setSize("");
+    setDims(null);
   }, [query, cam.id, mode]);
   useEffect(() => {
     setImageRetry(0);
@@ -622,6 +623,48 @@ function StreamViewer({
 
   const notice = mode === "hd-low" ? videoNotice : imageNotice;
   const isOverlay = fs || fallbackFs;
+  const stageHostRef = useRef<HTMLDivElement | null>(null);
+  const linkPanelRef = useRef<HTMLDivElement | null>(null);
+  const [fit, setFit] = useState<{ w: number; h: number } | null>(null);
+  const frameRatio = dims && dims.h > 0 ? dims.w / dims.h : 16 / 9;
+
+  // Desktop live player: fit the stage to the frame's real aspect ratio inside
+  // the space between header and controls, instead of stretching the black
+  // surface across the full card width (which left a 4:3 feed as a thin strip
+  // in an ultra-wide letterbox).
+  useLayoutEffect(() => {
+    if (!desktop || isOverlay) return;
+    const host = stageHostRef.current;
+    if (!host) return;
+    const update = () => {
+      const cw = host.clientWidth;
+      const ch = host.clientHeight;
+      if (cw <= 0 || ch <= 0) return;
+      let w = cw;
+      let h = cw / frameRatio;
+      if (h > ch) {
+        h = ch;
+        w = ch * frameRatio;
+      }
+      setFit({ w: Math.floor(w), h: Math.floor(h) });
+    };
+    update();
+    if (typeof ResizeObserver === "undefined") {
+      window.addEventListener("resize", update);
+      return () => window.removeEventListener("resize", update);
+    }
+    const ro = new ResizeObserver(update);
+    ro.observe(host);
+    return () => ro.disconnect();
+  }, [desktop, isOverlay, frameRatio]);
+
+  useEffect(() => {
+    if (!linkOpen || isOverlay) return;
+    const timer = window.setTimeout(() => {
+      linkPanelRef.current?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+    }, 60);
+    return () => window.clearTimeout(timer);
+  }, [linkOpen, isOverlay]);
 
   useEffect(() => {
     if (!isOverlay) return;
@@ -679,20 +722,8 @@ function StreamViewer({
     </div>
   );
 
-  const mediaSurface = (
-    <div
-      ref={wrapRef}
-      className={cn(
-        "relative overflow-hidden bg-black select-none",
-        isOverlay ? "h-full w-full flex-1" : desktop ? "min-h-0 w-full flex-1" : "ratio-16-9 w-full shrink-0",
-      )}
-      style={{
-        touchAction: isWatch && !isOverlay ? "pan-y pinch-zoom" : "none",
-        aspectRatio: !isOverlay ? "16 / 9" : undefined,
-        height: !isOverlay && !desktop ? undefined : isOverlay ? "100%" : undefined,
-        maxHeight: !isOverlay && isWatch ? "172px" : undefined,
-      }}
-    >
+  const mediaChildren = (
+    <>
       {useVideo ? (
         <video
           ref={videoRef}
@@ -703,7 +734,7 @@ function StreamViewer({
           aria-label={`监控 ${shortName(cam)}`}
           onResize={(ev) => {
             const { videoWidth, videoHeight } = ev.currentTarget;
-            if (videoWidth > 0) setSize(`${videoWidth} × ${videoHeight}`);
+            if (videoWidth > 0) setDims({ w: videoWidth, h: videoHeight });
           }}
           onClick={() => {
             if (videoRef.current && videoRef.current.paused) {
@@ -734,6 +765,34 @@ function StreamViewer({
         </span>
       </div>
       {captionOverlay}
+    </>
+  );
+
+  const desktopStage = desktop && !isOverlay;
+  const mediaSurface = (
+    <div
+      ref={stageHostRef}
+      className={desktopStage ? "relative flex min-h-0 w-full flex-1 items-center justify-center overflow-hidden" : "contents"}
+    >
+      <div
+        ref={wrapRef}
+        className={cn(
+          "relative overflow-hidden bg-black select-none",
+          desktopStage ? "rounded-lg" : isOverlay ? "h-full w-full flex-1" : "ratio-16-9 w-full shrink-0",
+        )}
+        style={desktopStage ? {
+          width: fit?.w,
+          height: fit?.h,
+          touchAction: "none",
+        } : {
+          touchAction: isWatch && !isOverlay ? "pan-y pinch-zoom" : "none",
+          aspectRatio: !isOverlay ? "16 / 9" : undefined,
+          height: isOverlay ? "100%" : undefined,
+          maxHeight: !isOverlay && isWatch ? "172px" : undefined,
+        }}
+      >
+        {mediaChildren}
+      </div>
     </div>
   );
 
@@ -814,64 +873,73 @@ function StreamViewer({
   }
 
   return (
-    <Card size="sm" data-dss-player className="h-full min-h-0 gap-0 overflow-hidden py-0" data-testid="dss-player">
-      <div ref={playerRef} className="flex min-w-0 items-center gap-2 border-b border-border px-2 py-1.5">
-        <Button variant="ghost" size="icon-sm" onClick={onClose} aria-label="返回列表" title="返回列表">
-          <ChevronLeft />
-        </Button>
-        <div className="flex min-w-0 flex-col sm:flex-row sm:items-baseline sm:gap-2">
-          <span className="truncate text-sm font-semibold" title={shortName(cam)}>{shortName(cam)}</span>
-          <span className="truncate text-xs text-muted-foreground" title={branchOf(cam)}>{branchOf(cam)}</span>
-        </div>
-        <div className="ml-auto flex items-center gap-1">
-          <Button
-            variant={captionOn ? "default" : "outline"} size="icon-sm"
-            aria-label={captionOn ? "关闭字幕" : "开启字幕"} title="实时语音字幕" aria-pressed={captionOn}
-            onClick={() => setCaptionOn((v) => !v)}
-          >
-            <Captions />
+    <div className="h-full min-h-0">
+      <Card size="sm" data-dss-player className="h-full min-h-0 gap-0 overflow-hidden py-0" data-testid="dss-player">
+        <div ref={playerRef} className="flex min-w-0 items-center gap-2 border-b border-border px-2 py-1.5">
+          <Button variant="ghost" size="icon-sm" onClick={onClose} aria-label="返回列表" title="返回列表">
+            <ChevronLeft />
           </Button>
-          <Button variant="ghost" size="icon-sm" aria-label={isOverlay ? "退出全屏" : "全屏"} title="网页全屏" onClick={() => void toggleFullscreen()}>
-            <Maximize />
-          </Button>
+          <div className="flex min-w-0 flex-col sm:flex-row sm:items-baseline sm:gap-2">
+            <span className="truncate text-sm font-semibold" title={shortName(cam)}>{shortName(cam)}</span>
+            <span className="truncate text-xs text-muted-foreground" title={branchOf(cam)}>{branchOf(cam)}</span>
+          </div>
+          <div className="ml-auto flex items-center gap-1">
+            <Button
+              variant={captionOn ? "default" : "outline"} size="icon-sm"
+              aria-label={captionOn ? "关闭字幕" : "开启字幕"} title="实时语音字幕" aria-pressed={captionOn}
+              onClick={() => setCaptionOn((v) => !v)}
+            >
+              <Captions />
+            </Button>
+            <Button variant="ghost" size="icon-sm" aria-label={isOverlay ? "退出全屏" : "全屏"} title="网页全屏" onClick={() => void toggleFullscreen()}>
+              <Maximize />
+            </Button>
+          </div>
         </div>
-      </div>
 
-      {mediaSurface}
+        {mediaSurface}
 
-      <div className="flex shrink-0 flex-wrap items-center gap-1.5 px-2 py-1.5 sm:gap-2 sm:px-2 sm:py-2">
-        <DssAudioControl camId={cam.id} active={true} overlay={false} initialEnabled={soundOn} onEnabledChange={setSoundOn} />
-        <DssQuickRecordButton key={cam.id} cid={cam.id} isWatch={isWatch} />
-        {qualityControl()}
-        {supportsDssMse() ? (
-          <Button
-            variant="outline" size="sm" onClick={() => onModeChange(mode === "hd-low" ? "mjpeg" : "hd-low")}
-            title={mode === "hd-low" ? "切换到兼容模式（MJPEG 画面，仍可独立开声音）" : "切换到低延迟模式"}
-            className="px-2"
-          >
-            {mode === "hd-low" ? "兼容模式" : "低延迟"}
-          </Button>
-        ) : null}
-        <div className="ml-auto flex items-center gap-0.5 sm:gap-1">
-          <Button variant={linkOpen ? "secondary" : "outline"} size="sm" className="px-2" aria-pressed={linkOpen} onClick={() => setLinkOpen((v) => !v)}>
-            链路
-          </Button>
-          {zoomControls(false)}
-          <Button variant="outline" size="icon-sm" aria-label="重连" title="重新连接" onClick={() => setNonce((n) => n + 1)}><RefreshCw /></Button>
+        <div className="flex shrink-0 flex-wrap items-center gap-1.5 px-2 py-1.5 sm:gap-2 sm:px-2 sm:py-2">
+          <DssAudioControl camId={cam.id} active={true} overlay={false} initialEnabled={soundOn} onEnabledChange={setSoundOn} />
+          <DssQuickRecordButton key={cam.id} cid={cam.id} isWatch={isWatch} />
+          {qualityControl()}
+          {supportsDssMse() ? (
+            <Button
+              variant="outline" size="sm" onClick={() => onModeChange(mode === "hd-low" ? "mjpeg" : "hd-low")}
+              title={mode === "hd-low" ? "切换到兼容模式（MJPEG 画面，仍可独立开声音）" : "切换到低延迟模式"}
+              className="px-2"
+            >
+              {mode === "hd-low" ? "兼容模式" : "低延迟"}
+            </Button>
+          ) : null}
+          <div className="ml-auto flex items-center gap-0.5 sm:gap-1">
+            <Button variant={linkOpen ? "secondary" : "outline"} size="sm" className="px-2" aria-pressed={linkOpen} onClick={() => setLinkOpen((v) => !v)}>
+              链路
+            </Button>
+            {zoomControls(false)}
+            <Button variant="outline" size="icon-sm" aria-label="重连" title="重新连接" onClick={() => setNonce((n) => n + 1)}><RefreshCw /></Button>
+          </div>
         </div>
-      </div>
+
+        {(() => {
+          const s = renderSiblingStrip(false);
+          return s ? <div className="border-t border-border px-2 py-1.5">{s}</div> : null;
+        })()}
+        <CardContent className="hidden" />
+      </Card>
 
       {linkOpen ? (
-        <div className="border-t border-border px-3 py-3" data-dss-live-link>
-          <DssLinkTopology cid={cam.id} />
+        <div ref={linkPanelRef} className="mt-3" data-dss-live-link>
+          <Panel
+            title="监控链路拓扑"
+            hint="实时展示当前画面来自校内推流器还是云端直连；推流器频繁掉线时会自动回退到云端直连。"
+            flush={false}
+            actions={<Button variant="outline" size="sm" onClick={() => setLinkOpen(false)}>收起</Button>}
+          >
+            <DssLinkTopology cid={cam.id} />
+          </Panel>
         </div>
       ) : null}
-
-      {(() => {
-        const s = renderSiblingStrip(false);
-        return s ? <div className="border-t border-border px-2 py-1.5">{s}</div> : null;
-      })()}
-      <CardContent className="hidden" />
-    </Card>
+    </div>
   );
 }
